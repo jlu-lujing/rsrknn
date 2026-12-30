@@ -64,6 +64,16 @@ pub enum CpuOp {
     Abs,
     Neg,
     MaxEl,
+    BatchNorm {
+        g: Vec<f32>,
+        b: Vec<f32>,
+        m: Vec<f32>,
+        v: Vec<f32>,
+        eps: f32,
+    },
+    Identity,
+    Pad { pads: [usize; 4] },
+    ResizeNearest { fy: usize, fx: usize },
     Transpose { perm: Vec<usize> },
     ReduceMean { axes: Vec<usize>, keepdims: bool },
     ReduceSum { axes: Vec<usize>, keepdims: bool },
@@ -679,6 +689,194 @@ impl<'a> Compiler<'a> {
                     );
                 }
             }
+            "BatchNormalization" => {
+                // Fold constant BatchNorm into the producing Conv.
+                let x = &node.inputs[0];
+                let eps = node.attr_float("epsilon").unwrap_or(1e-5);
+                let get = |idx: usize| -> Option<Vec<f32>> {
+                    if idx < node.inputs.len() && !node.inputs[idx].is_empty() {
+                        self.graph
+                            .initializers
+                            .get(&node.inputs[idx])
+                            .and_then(|t| t.as_f32().ok())
+                    } else {
+                        None
+                    }
+                };
+                let gamma = get(1);
+                let beta = get(2);
+                let mean = get(3);
+                let var = get(4);
+                let beta_v = get(2);
+                if let (Some(gamma), Some(mean), Some(var)) = (gamma, mean, var) {
+                    if let Some(pos) = self
+                        .layers
+                        .iter()
+                        .rposition(|l| &l.output == x && matches!(l.op, LayerOp::Conv { .. }))
+                    {
+                        let (w, b) = match &self.layers[pos].op {
+                            LayerOp::Conv {
+                                weight,
+                                bias,
+                                shape,
+                                ..
+                            } => {
+                                let out_c = shape.out_c;
+                                let atoms = shape.out_h() * shape.out_w();
+                                let wf32: Vec<f32> = weight.iter().map(|&x| to_f32(x)).collect();
+                                let mut folded_w = weight.clone();
+                                for oc in 0..out_c {
+                                    let f = gamma[oc] / (var[oc] + eps).sqrt();
+                                    for k in 0..(weight.len() / out_c) {
+                                        let idx = oc * (weight.len() / out_c) + k;
+                                        folded_w[idx] = from_f32(wf32[idx] * f);
+                                    }
+                                    let _ = atoms;
+                                }
+                                let mut folded_b = match bias {
+                                    Some(b) => b.clone(),
+                                    None => vec![0.0; out_c],
+                                };
+                                for oc in 0..out_c {
+                                    let f = gamma[oc] / (var[oc] + eps).sqrt();
+                                    let m = mean.get(oc).copied().unwrap_or(0.0);
+                                    let be = beta.as_ref().and_then(|v| v.get(oc)).copied().unwrap_or(0.0);
+                                    folded_b[oc] = (folded_b[oc] - m) * f + be;
+                                }
+                                (folded_w, folded_b)
+                            }
+                            _ => unreachable!(),
+                        };
+                        if let LayerOp::Conv {
+                            weight, bias, ..
+                        } = &mut self.layers[pos].op
+                        {
+                            *weight = w;
+                            *bias = Some(b);
+                        }
+                        // BN output dims = input dims
+                        let d = self.dims(x)?;
+                        self.shapes.insert(out0.clone(), d);
+                        // mark as identity by recording shape; layer list unchanged
+                        self.shapes.insert(out0.clone(), self.dims(x)?);
+                        // produce an explicit pass-through layer so the graph stays linear
+                        self.layers.push(Layer {
+                            op: LayerOp::Cpu { kind: CpuOp::Identity },
+                            inputs: vec![x.clone()],
+                            output: out0.clone(),
+                        });
+                    } else {
+                        let d = self.dims(x)?;
+                        let b = beta_v.unwrap_or_else(|| vec![0.0; gamma.len()]);
+                        self.emit(
+                            LayerOp::Cpu {
+                                kind: CpuOp::BatchNorm {
+                                    g: gamma,
+                                    b,
+                                    m: mean,
+                                    v: var,
+                                    eps,
+                                },
+                            },
+                            vec![x.clone()],
+                            out0,
+                            d,
+                        );
+                    }
+                } else {
+                    let d = self.dims(x)?;
+                    self.emit(
+                        LayerOp::Cpu { kind: CpuOp::Identity },
+                        vec![x.clone()],
+                        out0,
+                        d,
+                    );
+                }
+            }
+            "Pad" => {
+                let d = self.dims(&node.inputs[0])?;
+                let pads: Vec<i64> = if node.inputs.len() > 1 && !node.inputs[1].is_empty() {
+                    self.const_val(&node.inputs[1])?.vals
+                } else {
+                    node.attr_ints("pads").map(|p| p.to_vec()).unwrap_or_default()
+                };
+                // 4D NCHW: pads = [n1,c1,h1,w1, n2,c2,h2,w2]
+                let (pt, pl, pb, pr) = (
+                    pads[2] as usize,
+                    pads[3] as usize,
+                    pads[6] as usize,
+                    pads[7] as usize,
+                );
+                let mode = node
+                    .attr_ints("mode")
+                    .and_then(|m| m.first().copied())
+                    .unwrap_or(0);
+                if mode != 0 {
+                    return Err(err(format!("Pad {}: mode != constant unsupported", node.name)));
+                }
+                let out_dims = vec![d[0], d[1], d[2] + pt + pb, d[3] + pl + pr];
+                self.emit(
+                    LayerOp::Cpu {
+                        kind: CpuOp::Pad { pads: [pt, pl, pb, pr] },
+                    },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    out_dims,
+                );
+            }
+            "Resize" => {
+                let d = self.dims(&node.inputs[0])?;
+                // scales/sizes input
+                let mut fy = 1usize;
+                let mut fx = 1usize;
+                // inputs: [X, roi, scales(f32), sizes(i64)]
+                if node.inputs.len() > 3 && !node.inputs[3].is_empty() {
+                    let sizes = self.const_val(&node.inputs[3])?.vals;
+                    if sizes.len() == 4 {
+                        fy = (sizes[2] as usize) / d[2];
+                        fx = (sizes[3] as usize) / d[3];
+                    }
+                } else if node.inputs.len() > 2 && !node.inputs[2].is_empty() {
+                    let t = self
+                        .graph
+                        .initializers
+                        .get(&node.inputs[2])
+                        .ok_or_else(|| err("Resize: scales not initializer"))?;
+                    let sc = t.as_f32().map_err(err)?;
+                    fy = sc[2] as usize;
+                    fx = sc[3] as usize;
+                }
+                let out_dims = vec![d[0], d[1], d[2] * fy, d[3] * fx];
+                self.emit(
+                    LayerOp::Cpu {
+                        kind: CpuOp::ResizeNearest { fy, fx },
+                    },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    out_dims,
+                );
+            }
+            "Flatten" | "Identity" | "Dropout" | "Squeeze" => {
+                let d = self.dims(&node.inputs[0])?;
+                let mut out_dims = d.clone();
+                if node.op_type == "Squeeze" {
+                    let axes: Vec<usize> = if node.inputs.len() > 1 && !node.inputs[1].is_empty() {
+                        self.const_val(&node.inputs[1])?.vals.iter().map(|&x| x as usize).collect()
+                    } else {
+                        node.attr_ints("axes").map(|a| a.iter().map(|&x| x as usize).collect()).unwrap_or_default()
+                    };
+                    for a in axes {
+                        out_dims[a] = 1;
+                    }
+                    out_dims.retain(|&x| x != 1 || d.contains(&1));
+                }
+                self.emit(
+                    LayerOp::Cpu { kind: CpuOp::Identity },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    out_dims,
+                );
+            }
             "GlobalAveragePool" => {
                 let d = self.dims(&node.inputs[0])?;
                 if d.len() != 4 {
@@ -1082,6 +1280,54 @@ impl Program {
                                 }
                                 for j in 0..n {
                                     out[base + j * inner] /= sum;
+                                }
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::BatchNorm { g, b, m, v, eps } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let c = x.dims[1];
+                        let plane = x.numel() / c;
+                        let mut out = vec![0f32; x.numel()];
+                        for ch in 0..c {
+                            let f = g[ch] / (v[ch] + eps).sqrt();
+                            for i in 0..plane {
+                                out[ch * plane + i] = (x.data[ch * plane + i] - m[ch]) * f + b[ch];
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::Identity => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        x.data.clone()
+                    }
+                    CpuOp::Pad { pads } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let (pt, pl, pb, pr) = (pads[0], pads[1], pads[2], pads[3]);
+                        let (c, h, w) = (x.dims[1], x.dims[2], x.dims[3]);
+                        let (nh, nw) = (h + pt + pb, w + pl + pr);
+                        let mut out = vec![0f32; c * nh * nw];
+                        for ch in 0..c {
+                            for y in 0..h {
+                                for xx in 0..w {
+                                    out[ch * nh * nw + (y + pt) * nw + (xx + pl)] =
+                                        x.data[ch * h * w + y * w + xx];
+                                }
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::ResizeNearest { fy, fx } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let (c, h, w) = (x.dims[1], x.dims[2], x.dims[3]);
+                        let (nh, nw) = (h * fy, w * fx);
+                        let mut out = vec![0f32; c * nh * nw];
+                        for ch in 0..c {
+                            for y in 0..nh {
+                                for xx in 0..nw {
+                                    out[ch * nh * nw + y * nw + xx] =
+                                        x.data[ch * h * w + (y / fy) * w + (xx / fx)];
                                 }
                             }
                         }
