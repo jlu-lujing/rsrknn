@@ -11,7 +11,7 @@ use std::io;
 
 use crate::device::Device;
 use crate::half::{from_f32, to_f32};
-use crate::ops::conv::{conv_input_c1, ConvModel, Conv2dShape, DirectInput};
+use crate::ops::conv::{direct_input_c1, ConvModel, Conv2dShape, DirectInput};
 use crate::ops::gemm::GemmModel;
 use crate::ops::eltwise::EltwiseOp;
 use crate::program::{LayerOp, Program, Tensor};
@@ -366,35 +366,24 @@ impl FastPlan {
                     } else {
                         bias.is_some() || fused_clip.is_some()
                     };
-                    // Zero-copy: a 1x1 no-pad pointwise conv can read its
-                    // input straight from the producer conv's native output.
+                    // Zero-copy: read the input straight from the producer
+                    // conv's native fp16 output layout (CNA hardware padding
+                    // handles spatial convs when needed).
                     let mut direct: Option<DirectInput> = None;
-                    if std::env::var("RSRCNN_NO_DIRECT").is_ok() {
-                        // debugging knob: disable zero-copy input binding
-                    } else if let Some(sr) = input_src {
+                    if let Some(sr) = input_src {
                         if let NativeRef::Conv(a_idx) = sr.base {
-                            let eligible = sr.bias.is_none()
-                                && sr.clamp.is_none()
-                                && shape.kh == 1
-                                && shape.kw == 1
-                                && shape.stride_h == 1
-                                && shape.stride_w == 1
-                                && shape.groups == 1
-                                && shape.pad_top == 0
-                                && shape.pad_left == 0
-                                && shape.pad_bottom == 0
-                                && shape.pad_right == 0
-                                && shape.in_c >= 8;
-                            if eligible {
-                                let a = &models[a_idx];
-                                if conv_input_c1(shape) == a.out_c1()
-                                    && shape.in_w == a.out_w
-                                    && shape.in_h == a.out_h
-                                {
-                                    direct = Some(DirectInput {
-                                        dma: a.out_dma(),
-                                        plane_stride_atoms: a.out_ws(),
-                                    });
+                            if sr.bias.is_none() && sr.clamp.is_none() {
+                                if let Some(c1) = direct_input_c1(shape) {
+                                    let a = &models[a_idx];
+                                    if c1 == a.out_c1()
+                                        && shape.in_w == a.out_w
+                                        && shape.in_h == a.out_h
+                                    {
+                                        direct = Some(DirectInput {
+                                            dma: a.out_dma(),
+                                            plane_stride_atoms: a.out_ws(),
+                                        });
+                                    }
                                 }
                             }
                         }

@@ -91,6 +91,8 @@ const CNA_WEIGHT_SIZE2: u64 = 0x1038;
 const CNA_CBUF_CON0: u64 = 0x1040;
 const CNA_CBUF_CON1: u64 = 0x1044;
 const CNA_CVT_CON0: u64 = 0x104c;
+const CNA_PAD_CON0: u64 = 0x1068;
+const CNA_PAD_CON1: u64 = 0x1184;
 const CNA_CVT_CON1: u64 = 0x1050;
 const CNA_CVT_CON2: u64 = 0x1054;
 const CNA_CVT_CON3: u64 = 0x1058;
@@ -216,12 +218,23 @@ fn conv_align_c(in_c: usize) -> usize {
 
 
 fn conv_params(s: &Conv2dShape) -> ConvParams {
+    conv_params_hw(s, false)
+}
+
+/// When `hw_pad` is set the input layout uses the *real* (unpadded) input
+/// dimensions; padding is applied by the CNA unit via CNA_PAD_CON0/PAD_CON1.
+fn conv_params_hw(s: &Conv2dShape, hw_pad: bool) -> ConvParams {
     let is_depthwise = s.is_depthwise();
     let is_spatial = s.kh != 1 || s.kw != 1;
-    let in_h = s.padded_in_h();
-    let in_w = s.padded_in_w();
-    let out_h = (in_h - s.kh) / s.stride_h + 1;
-    let out_w = (in_w - s.kw) / s.stride_w + 1;
+    let in_h_p = s.padded_in_h();
+    let in_w_p = s.padded_in_w();
+    let out_h = (in_h_p - s.kh) / s.stride_h + 1;
+    let out_w = (in_w_p - s.kw) / s.stride_w + 1;
+    let (in_h, in_w) = if hw_pad {
+        (s.in_h, s.in_w)
+    } else {
+        (in_h_p, in_w_p)
+    };
     let align_c = if is_depthwise {
         let bl = if s.in_c <= 1 {
             0
@@ -268,11 +281,23 @@ fn conv_params(s: &Conv2dShape) -> ConvParams {
     }
 }
 
-/// Number of input C1 planes (8-channel blocks) a conv expects given its
-/// packed input layout.
-pub fn conv_input_c1(s: &Conv2dShape) -> usize {
-    let p = conv_params(s);
-    div_ceil(align_up(s.in_c, p.align_c), p.input_pack_c2)
+/// If the conv's input can be read directly from a producer conv's native
+/// `[c1][out_ws][8]` fp16 layout (unpadded rows of real width), returns the
+/// expected number of input C1 planes.
+pub fn direct_input_c1(s: &Conv2dShape) -> Option<usize> {
+    let p = conv_params_hw(s, true);
+    if p.use_nhwc {
+        return None;
+    }
+    if s.groups != 1 && !s.is_depthwise() {
+        return None;
+    }
+    // The direct row stride equals the real input width, so the packed
+    // width_stride (which may be padded for small channel counts) must match.
+    if p.width_stride != s.in_w {
+        return None;
+    }
+    Some(div_ceil(align_up(s.in_c, p.align_c), p.input_pack_c2))
 }
 
 fn dma_strides(in_h: usize, width_stride: usize, use_nhwc: bool) -> (u32, u32) {
@@ -326,7 +351,9 @@ fn feature_grains(
         return floor_grains as u32;
     }
     if is_depthwise && is_spatial {
-        return floor_grains.min(13) as u32;
+        // Depthwise spatial convs need the full window row count buffered;
+        // capping this lower (previously 13) causes sporadic stale rows.
+        return floor_grains as u32;
     }
     let even_rows_per_two_banks = (div_ceil(2 * CBUF_BANK_SIZE, row_bytes) + 1) & !1;
     floor_grains.min(even_rows_per_two_banks) as u32
@@ -398,6 +425,7 @@ pub fn make_conv2d_regs_ex(
         out_stride_override,
         None,
         None,
+        false,
     )
 }
 
@@ -412,8 +440,9 @@ pub fn make_conv2d_regs_fused(
     out_stride_override: Option<usize>,
     epilogue: Option<DpuEpilogue>,
     surf_stride_override: Option<u32>,
+    hw_pad: bool,
 ) -> Vec<u64> {
-    let p = conv_params(s);
+    let p = conv_params_hw(s, hw_pad);
     let out_stride = out_stride_override.unwrap_or(p.out_width_stride);
     let data_in_channel_aligned = align_up(s.in_c, p.align_c);
     let weight_bytes_per_kernel = s.kh * s.kw * data_in_channel_aligned * FP16_BYTES;
@@ -422,9 +451,10 @@ pub fn make_conv2d_regs_fused(
     } else {
         weight_bytes_per_kernel * s.out_c
     };
+    let floor_grains = if p.use_nhwc { p.in_h } else { p.in_h + s.kh };
     let mut feature_grains = feature_grains(
         p.width_stride * data_in_channel_aligned * FP16_BYTES,
-        if p.use_nhwc { p.in_h } else { p.in_h + s.kh },
+        floor_grains,
         p.use_nhwc,
         p.is_spatial,
         p.is_depthwise,
@@ -516,6 +546,17 @@ pub fn make_conv2d_regs_fused(
             CNA_CVT_CON0,
             ((p.use_nhwc as u32) << 3) | ((p.use_nhwc as u32) << 1) | 1,
         ),
+        e(
+            T_CNA,
+            CNA_PAD_CON0,
+            if hw_pad {
+                // bits 7:4 = pad_left, bits 3:0 = pad_top
+                (((s.pad_top as u32) & 0xf) | (((s.pad_left as u32) & 0xf) << 4))
+            } else {
+                0
+            },
+        ),
+        e(T_CNA, CNA_PAD_CON1, 0),
         e(T_CNA, CNA_CVT_CON1, 1 << 16),
         e(T_CNA, CNA_CVT_CON2, 1 << 16),
         e(T_CNA, CNA_CVT_CON3, 1 << 16),
@@ -1670,6 +1711,17 @@ impl ConvModel {
     ) -> io::Result<ConvModel> {
         assert_eq!(weight.len(), s.weight_len());
         let pg = conv_params(&s);
+        // Hardware padding (CNA_PAD_CON0) is used for direct-input spatial
+        // convs: the input stays in the producer's unpadded layout.
+        let hw_pad = direct.is_some()
+            && (s.kh != 1
+                || s.kw != 1
+                || s.stride_h != 1
+                || s.stride_w != 1
+                || s.pad_top != 0
+                || s.pad_left != 0
+                || s.pad_bottom != 0
+                || s.pad_right != 0);
         // Fast path always writes fp16 native output ([c1][ws][8]).
         let hw_out_fp16 = true;
         let out_c2 = if hw_out_fp16 {
@@ -1820,8 +1872,18 @@ impl ConvModel {
             };
             let src_c0 = if s.is_depthwise() { chans[sc.chan].c0 } else { 0 };
             let off = match direct {
-                // direct read: start at row oy0 of the producer plane
-                Some(_) => sc.oy0 * s.in_w * 16,
+                Some(d) => {
+                    // Direct read: start at the first real input row of this
+                    // tile window (producer plane offset + channel block).
+                    let iy_min = sc.oy0 as isize * s.stride_h as isize - s.pad_top as isize;
+                    let rs = iy_min.max(0) as usize;
+                    let c0_off = if s.is_depthwise() {
+                        (chans[sc.chan].c0 / 8) * d.plane_stride_atoms
+                    } else {
+                        0
+                    };
+                    (c0_off + rs * s.in_w) * 16
+                }
                 None => in_total,
             };
             slices.push(SliceGeom {
@@ -1975,8 +2037,8 @@ impl ConvModel {
                 None => in_buf.dma_addr() + sl.off as u64,
             };
             let surf_override = direct.map(|d| {
-                // Row stride = in_w atoms for 1x1 no-pad input; hardware's
-                // surface step is (plane_stride - 4 rows) (cf. dma_strides).
+                // Row stride = real in_w atoms; hardware's surface step is
+                // (plane_stride - 4 rows) (cf. dma_strides).
                 (d.plane_stride_atoms.saturating_sub(4 * s.in_w)) as u32
             });
             let regs = make_conv2d_regs_fused(
@@ -1988,6 +2050,7 @@ impl ConvModel {
                 Some(out_ws),
                 job_epilogue,
                 surf_override,
+                hw_pad,
             );
             regs_per_job.push(regs);
         }
