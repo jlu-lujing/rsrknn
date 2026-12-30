@@ -531,52 +531,93 @@ impl GemmModel {
                 }
             }
         }
-        let mut weight = dev.alloc(align_out * align_in * FP16_BYTES, data_flags)?;
+        // CNA weight DMA can over-read past the requested weight span; keep a
+        // guard tail (and below for the output surface) so a task whose slice
+        // ends exactly at the logical end never faults/hangs.
+        let mut weight = dev.alloc(align_out * align_in * FP16_BYTES + 65536, data_flags)?;
         {
             let bytes = unsafe {
                 std::slice::from_raw_parts(packed_w.as_ptr() as *const u8, packed_w.len() * 2)
             };
             weight.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         }
-        let mut output = dev.alloc(row_stride_bytes.max(256), data_flags)?;
+        let mut output = dev.alloc(row_stride_bytes.max(256) + 4096, data_flags)?;
         for x in output.as_mut_slice().iter_mut() {
             *x = 0;
         }
-        let regs = make_gemm_regs(1, n, k, input.dma_addr(), weight.dma_addr(), output.dma_addr(), false);
-        let regcmd_words = align_up(regs.len() + PC_CHAIN_TAIL_QWORDS, 2);
-        let mut regcmd = dev.alloc(regcmd_words * 8, data_flags)?;
-        let mut tasks = dev.alloc(std::mem::size_of::<RknpuTask>(), task_flags)?;
-        let mut words = vec![0u64; regcmd_words];
-        words[..regs.len()].copy_from_slice(&regs);
-        let enable = e(T_PC, PC_OPERATION_ENABLE, (6 << 1) | 1);
-        let tail = [
-            e(T_PC_REG, PC_BASE_ADDRESS, 0),
-            e(T_PC_REG, PC_REGISTER_AMOUNTS, 0),
-            e(T_VERSION, 0, 0),
-            enable,
-        ];
-        words[regs.len()..regs.len() + 4].copy_from_slice(&tail);
-        {
-            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
-            regcmd.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        // Split the output tiles across the 3 NPU cores (m=1 GEMM is memory
+        // bound on the weight stream; 3 cores read weight memory in parallel).
+        let total_tiles = align_out / 16;
+        let num_tasks = if total_tiles >= 3 && n >= 48 { 3 } else { 1 };
+        let mut tile_ranges: Vec<(usize, usize)> = Vec::new();
+        if num_tasks == 3 {
+            let base = total_tiles / 3;
+            let rem = total_tiles % 3;
+            let mut t0 = 0usize;
+            for ci in 0..3 {
+                let cnt = base + if ci < rem { 1 } else { 0 };
+                tile_ranges.push((t0, cnt));
+                t0 += cnt;
+            }
+        } else {
+            tile_ranges.push((0, total_tiles));
         }
-        let task = RknpuTask {
-            op_idx: 0,
-            enable_mask: 0xd,
-            int_mask: (1 << 8) | (1 << 9),
-            int_clear: 0x1ffff,
-            regcfg_amount: regs.len() as u32,
-            regcmd_addr: regcmd.dma_addr(),
-            ..Default::default()
-        };
-        {
+        let mut task_regs: Vec<Vec<u64>> = Vec::new();
+        for &(t0, cnt) in &tile_ranges {
+            let n_sub = cnt * 16;
+            let w_off = (t0 * 16 * align_in * FP16_BYTES) as u64;
+            let o_off = (t0 * 16 * FP32_BYTES) as u64;
+            task_regs.push(make_gemm_regs(
+                1,
+                n_sub,
+                k,
+                input.dma_addr(),
+                weight.dma_addr() + w_off,
+                output.dma_addr() + o_off,
+                false,
+            ));
+        }
+        let enable = e(T_PC, PC_OPERATION_ENABLE, (6 << 1) | 1);
+        let mut starts = Vec::with_capacity(num_tasks);
+        let mut total_words = 0usize;
+        for regs in &task_regs {
+            starts.push(total_words);
+            total_words += align_up(regs.len() + PC_CHAIN_TAIL_QWORDS, 2);
+        }
+        let mut regcmd = dev.alloc(total_words * 8, data_flags)?;
+        let mut tasks = dev.alloc(num_tasks * std::mem::size_of::<RknpuTask>(), task_flags)?;
+        let mut words = vec![0u64; total_words];
+        let tsize = std::mem::size_of::<RknpuTask>();
+        for (ti, regs) in task_regs.iter().enumerate() {
+            let base = starts[ti];
+            words[base..base + regs.len()].copy_from_slice(regs);
+            let tail: [u64; 4] = [
+                e(T_PC_REG, PC_BASE_ADDRESS, 0),
+                e(T_PC_REG, PC_REGISTER_AMOUNTS, 0),
+                e(T_VERSION, 0, 0),
+                enable,
+            ];
+            words[base + regs.len()..base + regs.len() + 4].copy_from_slice(&tail);
+            let task = RknpuTask {
+                op_idx: 1,
+                enable_mask: 0xd,
+                int_mask: (1 << 8) | (1 << 9),
+                int_clear: 0x1ffff,
+                regcfg_amount: regs.len() as u32,
+                regcmd_addr: regcmd.dma_addr() + (base * 8) as u64,
+                ..Default::default()
+            };
             let bytes = unsafe {
                 std::slice::from_raw_parts(
                     (&task as *const RknpuTask) as *const u8,
-                    std::mem::size_of::<RknpuTask>(),
+                    tsize,
                 )
             };
-            tasks.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+            tasks.as_mut_slice()[ti * tsize..ti * tsize + bytes.len()].copy_from_slice(bytes);
+        }
+        {
+            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
+            regcmd.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         }
         input.sync_to_device()?;
         weight.sync_to_device()?;
@@ -593,7 +634,7 @@ impl GemmModel {
             output,
             regcmd,
             tasks,
-            n_tasks,
+            n_tasks: num_tasks,
         })
     }
 
@@ -611,6 +652,29 @@ impl GemmModel {
         self.input.sync_to_device()?;
         super::ensure_family(dev, super::FAMILY_CNA)?;
         let n_tasks_u32 = self.n_tasks as u32;
+        let multi = self.n_tasks > 1;
+        let mut subcore = [
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+        ];
+        let core_mask = if multi {
+            for ci in 0..self.n_tasks {
+                subcore[2 + ci] = RknpuSubcoreTask {
+                    task_start: ci as u32,
+                    task_number: 1,
+                };
+            }
+            0x7u32
+        } else {
+            subcore[0] = RknpuSubcoreTask {
+                task_start: 0,
+                task_number: n_tasks_u32,
+            };
+            1u32
+        };
         let mut submit = RknpuSubmit {
             flags: RKNPU_JOB_PC | RKNPU_JOB_BLOCK | RKNPU_JOB_PINGPONG,
             timeout: 6000,
@@ -623,24 +687,9 @@ impl GemmModel {
             reserved: 0,
             task_base_addr: 0,
             hw_elapse_time: 0,
-            core_mask: 1,
+            core_mask,
             fence_fd: -1,
-            subcore_task: [
-                RknpuSubcoreTask {
-                    task_start: 0,
-                    task_number: n_tasks_u32,
-                },
-                RknpuSubcoreTask {
-                    task_start: n_tasks_u32,
-                    task_number: 0,
-                },
-                RknpuSubcoreTask {
-                    task_start: n_tasks_u32,
-                    task_number: 0,
-                },
-                RknpuSubcoreTask::default(),
-                RknpuSubcoreTask::default(),
-            ],
+            subcore_task: subcore,
         };
         dev.submit(&mut submit)?;
         self.output.sync_from_device()?;

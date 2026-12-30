@@ -9,8 +9,10 @@
 
 use std::io;
 
+use crate::buffer::Buffer;
 use crate::device::Device;
 use crate::half::{from_f32, to_f32};
+use crate::ioctl::{RKNPU_MEM_CACHEABLE, RKNPU_MEM_IOMMU, RKNPU_MEM_NON_CONTIGUOUS};
 use crate::ops::conv::{direct_input_c1, ConvModel, Conv2dShape, DirectInput};
 use crate::ops::gemm::GemmModel;
 use crate::ops::eltwise::EltwiseOp;
@@ -118,7 +120,7 @@ pub struct FastPlan {
     biases: Vec<Vec<f32>>,
     adds: Vec<AddStep>,
     add_infos: Vec<ConvInfo>,
-    add_bufs: Vec<Vec<u16>>,
+    add_bufs: Vec<Buffer>,
     gemms: Vec<GemmModel>,
     steps: Vec<Step>,
     input_dims: Vec<usize>,
@@ -315,6 +317,7 @@ impl FastPlan {
         let mut biases: Vec<Vec<f32>> = Vec::new();
         let mut adds: Vec<AddStep> = Vec::new();
         let mut add_infos: Vec<ConvInfo> = Vec::new();
+        let mut add_bufs: Vec<Buffer> = Vec::new();
         let mut steps: Vec<Step> = Vec::new();
         let mut gemms: Vec<GemmModel> = Vec::new();
         let mut vals: std::collections::HashMap<String, Val> = std::collections::HashMap::new();
@@ -398,17 +401,35 @@ impl FastPlan {
                     // handles spatial convs when needed).
                     let mut direct: Option<DirectInput> = None;
                     if let Some(sr) = input_src {
-                        if let NativeRef::Conv(a_idx) = sr.base {
-                            if sr.bias.is_none() && sr.clamp.is_none() {
-                                if let Some(c1) = direct_input_c1(shape) {
-                                    let a = &models[a_idx];
-                                    if c1 <= a.out_c1_alloc()
-                                        && shape.in_w == a.out_w
-                                        && shape.in_h == a.out_h
-                                    {
+                        if sr.bias.is_none() && sr.clamp.is_none() {
+                            if let Some(c1) = direct_input_c1(shape) {
+                                let src_layout = match sr.base {
+                                    NativeRef::Conv(a_idx) => {
+                                        let a = &models[a_idx];
+                                        Some((
+                                            a.out_dma(),
+                                            a.out_ws(),
+                                            a.out_c1_alloc(),
+                                            a.out_h,
+                                            a.out_w,
+                                        ))
+                                    }
+                                    NativeRef::Add(a_idx) => {
+                                        let info = &add_infos[a_idx];
+                                        Some((
+                                            add_bufs[a_idx].dma_addr(),
+                                            info.out_ws,
+                                            info.out_c1 + 2,
+                                            info.h,
+                                            info.w,
+                                        ))
+                                    }
+                                };
+                                if let Some((dma, ws, alloc_c1, h, w)) = src_layout {
+                                    if c1 <= alloc_c1 && shape.in_w == w && shape.in_h == h {
                                         direct = Some(DirectInput {
-                                            dma: a.out_dma(),
-                                            plane_stride_atoms: a.out_ws(),
+                                            dma,
+                                            plane_stride_atoms: ws,
                                         });
                                     }
                                 }
@@ -518,6 +539,17 @@ impl FastPlan {
                     let out_idx = adds.len();
                     let len = native_len(&ia);
                     adds.push(AddStep { a, b, out: out_idx, len });
+                    // Device buffer + 2 zero spare planes so a following
+                    // pointwise conv can read the Add result directly.
+                    let data_flags = RKNPU_MEM_NON_CONTIGUOUS
+                        | RKNPU_MEM_CACHEABLE
+                        | RKNPU_MEM_IOMMU;
+                    let mut abuf = dev.alloc((ia.out_c1 + 2) * ia.out_ws * 8 * 2, data_flags).ok()?;
+                    for by in abuf.as_mut_slice().iter_mut() {
+                        *by = 0;
+                    }
+                    abuf.sync_to_device().ok()?;
+                    add_bufs.push(abuf);
                     add_infos.push(ia.clone());
                     steps.push(Step::Add(out_idx));
                     vals.insert(
@@ -619,7 +651,6 @@ impl FastPlan {
             Val::Native(s) => (OutKind::Native(*s), vec![1, 0, 0, 0]),
             Val::F32 { .. } => (OutKind::F32, prog.output_dims.clone()),
         };
-        let add_bufs = add_infos.iter().map(|i| vec![0u16; native_len(i)]).collect();
         Some(FastPlan {
             models,
             infos,
@@ -645,11 +676,14 @@ impl FastPlan {
     fn src_slice<'a>(
         src: SrcRef,
         models: &'a [ConvModel],
-        add_bufs: &'a [Vec<u16>],
+        add_bufs: &'a [Buffer],
     ) -> &'a [u16] {
         match src.base {
             NativeRef::Conv(i) => models[i].out_u16(),
-            NativeRef::Add(i) => &add_bufs[i],
+            NativeRef::Add(i) => {
+                let raw = add_bufs[i].as_slice();
+                unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u16, raw.len() / 2) }
+            }
         }
     }
 
@@ -761,8 +795,12 @@ impl FastPlan {
                     let bb = astep.b.bias.map(|i| &self.biases[i][..]);
                     let ca = astep.a.clamp.map(|c| (c.lo, c.hi)).unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
                     let cb = astep.b.clamp.map(|c| (c.lo, c.hi)).unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
-                    let dst = &mut self.add_bufs[*out];
                     let per_block = info.out_ws * 8;
+                    {
+                    let raw_dst = self.add_bufs[*out].as_mut_slice();
+                    let dst: &mut [u16] = unsafe {
+                        std::slice::from_raw_parts_mut(raw_dst.as_mut_ptr() as *mut u16, raw_dst.len() / 2)
+                    };
                     #[cfg(target_arch = "aarch64")]
                     {
                         let ca_h = (from_f32(ca.0), from_f32(ca.1));
@@ -820,6 +858,10 @@ impl FastPlan {
                             dst[i] = from_f32(va + vb);
                         }
                     }
+                    }
+                    // Make the CPU-written Add result visible to NPU DMA
+                    // consumers (direct-input convs read this buffer).
+                    self.add_bufs[*out].sync_to_device()?;
                     if timing {
                         t_add += ta0.elapsed();
                     }
