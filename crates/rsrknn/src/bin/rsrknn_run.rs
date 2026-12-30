@@ -27,6 +27,7 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut model_path: Option<PathBuf> = None;
     let mut input_path: Option<PathBuf> = None;
+    let mut named_inputs: Vec<(String, PathBuf)> = Vec::new();
     let mut output_path: Option<PathBuf> = None;
     let mut repeats: usize = 1;
     let mut bench = false;
@@ -35,7 +36,12 @@ fn run() -> Result<(), String> {
         match args[i].as_str() {
             "-i" | "--input" => {
                 i += 1;
-                input_path = Some(PathBuf::from(&args[i]));
+                let a = &args[i];
+                if let Some((name, path)) = a.split_once('=') {
+                    named_inputs.push((name.to_string(), PathBuf::from(path)));
+                } else {
+                    input_path = Some(PathBuf::from(a));
+                }
             }
             "-o" | "--output" => {
                 i += 1;
@@ -66,16 +72,26 @@ fn run() -> Result<(), String> {
         prog.output_dims
     );
 
-    let input: Vec<f32> = match &input_path {
-        Some(p) => {
-            let bytes = std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
-            bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect()
-        }
-        None => {
-            let n: usize = prog.input_dims.iter().product();
+    let read_f32 = |p: &PathBuf| -> Result<Vec<f32>, String> {
+        let bytes = std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect())
+    };
+
+    let mut input_map: std::collections::HashMap<String, Tensor> = std::collections::HashMap::new();
+    for (name, dims) in &prog.inputs {
+        let data = if let Some((n, p)) = named_inputs.iter().find(|(n, _)| n == name) {
+            read_f32(p)?
+        } else if let Some(p) = &input_path {
+            if name == &prog.input_name {
+                read_f32(p)?
+            } else {
+                vec![0.0; dims.iter().product()]
+            }
+        } else if name == &prog.input_name {
+            let n: usize = dims.iter().product();
             let mut s: u64 = 0x1234_5678_9abc_def0;
             (0..n)
                 .map(|_| {
@@ -85,19 +101,24 @@ fn run() -> Result<(), String> {
                     ((s % 2001) as f32 - 1000.0) / 1000.0
                 })
                 .collect()
-        }
-    };
+        } else {
+            vec![0.0; dims.iter().product()]
+        };
+        input_map.insert(
+            name.clone(),
+            Tensor {
+                dims: dims.clone(),
+                data,
+            },
+        );
+    }
 
     let dev = Device::open_default().map_err(|e| format!("open npu: {e}"))?;
-    let tensor = Tensor {
-        dims: prog.input_dims.clone(),
-        data: input,
-    };
 
     let mut out = None;
     let t0 = std::time::Instant::now();
     for _ in 0..repeats {
-        out = Some(prog.run(&dev, &tensor).map_err(|e| format!("run: {e}"))?);
+        out = Some(prog.run_map(&dev, &input_map).map_err(|e| format!("run: {e}"))?);
     }
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     let out = out.unwrap();

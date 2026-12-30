@@ -93,6 +93,9 @@ pub struct Program {
     pub layers: Vec<Layer>,
     pub input_name: String,
     pub input_dims: Vec<usize>,
+    /// All graph inputs (name, dims); the first non-initializer one is
+    /// `input_name`.
+    pub inputs: Vec<(String, Vec<usize>)>,
     pub output_name: String,
     pub output_dims: Vec<usize>,
     pub shapes: HashMap<String, Vec<usize>>,
@@ -991,7 +994,12 @@ pub fn compile(model: &Model) -> io::Result<Program> {
         consts: HashMap::new(),
         layers: Vec::new(),
     };
-    c.shapes.insert(input.name.clone(), input_dims.clone());
+    let mut inputs: Vec<(String, Vec<usize>)> = Vec::new();
+    for vi in &g.inputs {
+        let dims: Vec<usize> = vi.dims.iter().map(|d| d.unwrap_or(1) as usize).collect();
+        c.shapes.insert(vi.name.clone(), dims.clone());
+        inputs.push((vi.name.clone(), dims));
+    }
     for node in &g.nodes {
         c.compile_node(node)?;
     }
@@ -1008,6 +1016,7 @@ pub fn compile(model: &Model) -> io::Result<Program> {
         output_dims,
         shapes: c.shapes,
         initializers: g.initializers.clone(),
+        inputs,
     })
 }
 
@@ -1022,25 +1031,60 @@ fn to_f32s(v: &[u16]) -> Vec<f32> {
 impl Program {
     /// Run the program on `input` (must match the graph input dims).
     pub fn run(&self, dev: &Device, input: &Tensor) -> io::Result<Tensor> {
-        self.run_observed(dev, input, |_, _, _| {})
+        let mut map = HashMap::new();
+        map.insert(self.input_name.clone(), input.clone());
+        self.run_map(dev, &map)
     }
 
-    /// Like [`run`](Self::run) but calls `observe` after every layer with the
-    /// produced tensor.
+    /// Run with explicit tensors for every graph input (missing ones are
+    /// zero-filled).
+    pub fn run_map(&self, dev: &Device, inputs: &HashMap<String, Tensor>) -> io::Result<Tensor> {
+        self.run_observed_map(dev, inputs, |_, _, _| {})
+    }
+
     pub fn run_observed(
         &self,
         dev: &Device,
         input: &Tensor,
+        observe: impl FnMut(usize, &Layer, &Tensor),
+    ) -> io::Result<Tensor> {
+        let mut map = HashMap::new();
+        map.insert(self.input_name.clone(), input.clone());
+        self.run_observed_map(dev, &map, observe)
+    }
+
+    /// Like [`run`](Self::run) but calls `observe` after every layer with the
+    /// produced tensor.
+    fn run_observed_map(
+        &self,
+        dev: &Device,
+        inputs: &HashMap<String, Tensor>,
         mut observe: impl FnMut(usize, &Layer, &Tensor),
     ) -> io::Result<Tensor> {
-        if input.dims != self.input_dims {
-            return Err(err(format!(
-                "input dims {:?} != expected {:?}",
-                input.dims, self.input_dims
-            )));
-        }
         let mut vals: HashMap<String, Tensor> = HashMap::new();
-        vals.insert(self.input_name.clone(), input.clone());
+        for (name, dims) in &self.inputs {
+            match inputs.get(name) {
+                Some(t) => {
+                    if &t.dims != dims {
+                        return Err(err(format!(
+                            "input {name} dims {:?} != expected {:?}",
+                            t.dims, dims
+                        )));
+                    }
+                    vals.insert(name.clone(), t.clone());
+                }
+                None => {
+                    let n: usize = dims.iter().product();
+                    vals.insert(
+                        name.clone(),
+                        Tensor {
+                            dims: dims.clone(),
+                            data: vec![0.0; n],
+                        },
+                    );
+                }
+            }
+        }
         // Seed constant tensors so binary ops can reference initializers.
         for (name, t) in &self.initializers {
             if vals.contains_key(name) {
