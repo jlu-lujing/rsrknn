@@ -2174,6 +2174,13 @@ impl ConvModel {
 
     /// Submit the prebuilt job (after the input buffer is filled).
     pub fn submit(&self, dev: &Device) -> io::Result<()> {
+        self.submit_with_sync(dev, true)
+    }
+
+    /// Submit this conv. `sync_out` controls whether the output buffer is
+    /// cache-invalidated for CPU reads afterwards (skippable when the next
+    /// consumer is another NPU task reading the buffer directly).
+    pub fn submit_with_sync(&self, dev: &Device, sync_out: bool) -> io::Result<()> {
         super::ensure_family(dev, super::FAMILY_CNA)?;
         let mut subcore = [
             RknpuSubcoreTask::default(),
@@ -2216,11 +2223,14 @@ impl ConvModel {
             subcore_task: subcore,
         };
         dev.submit(&mut submit)?;
-        let ts0 = std::time::Instant::now();
-        if self.cacheable {
+        if sync_out && self.cacheable {
+            let ts0 = std::time::Instant::now();
             self.out_buf.sync_from_device()?;
+            SUBMIT_SYNC_NS.fetch_add(
+                ts0.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
-        SUBMIT_SYNC_NS.fetch_add(ts0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 

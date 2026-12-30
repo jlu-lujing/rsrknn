@@ -121,6 +121,7 @@ pub struct FastPlan {
     adds: Vec<AddStep>,
     add_infos: Vec<ConvInfo>,
     add_bufs: Vec<Buffer>,
+    sync_needed: Vec<bool>,
     gemms: Vec<GemmModel>,
     steps: Vec<Step>,
     input_dims: Vec<usize>,
@@ -318,6 +319,7 @@ impl FastPlan {
         let mut adds: Vec<AddStep> = Vec::new();
         let mut add_infos: Vec<ConvInfo> = Vec::new();
         let mut add_bufs: Vec<Buffer> = Vec::new();
+        let mut sync_needed: Vec<bool> = Vec::new();
         let mut steps: Vec<Step> = Vec::new();
         let mut gemms: Vec<GemmModel> = Vec::new();
         let mut vals: std::collections::HashMap<String, Val> = std::collections::HashMap::new();
@@ -332,6 +334,11 @@ impl FastPlan {
             },
         );
 
+        let mark_cpu_read = |sync_needed: &mut Vec<bool>, src: SrcRef| {
+            if let NativeRef::Conv(i) = src.base {
+                sync_needed[i] = true;
+            }
+        };
         let src_info = |src: &SrcRef, infos: &Vec<ConvInfo>, add_infos: &Vec<ConvInfo>| -> ConvInfo {
             let i = match src.base {
                 NativeRef::Conv(i) => infos[i].clone(),
@@ -470,6 +477,7 @@ impl FastPlan {
                     }
                     models.push(model);
                     infos.push(info);
+                    sync_needed.push(false);
                     let bias_idx = if do_fuse {
                         None
                     } else {
@@ -481,6 +489,11 @@ impl FastPlan {
                             None => None,
                         }
                     };
+                    if direct.is_none() {
+                        if let Some(sr) = input_src {
+                            mark_cpu_read(&mut sync_needed, sr);
+                        }
+                    }
                     steps.push(Step::Conv {
                         model: model_idx,
                         input: if direct.is_some() { None } else { input_src },
@@ -536,6 +549,8 @@ impl FastPlan {
                     {
                         return None;
                     }
+                    mark_cpu_read(&mut sync_needed, a);
+                    mark_cpu_read(&mut sync_needed, b);
                     let out_idx = adds.len();
                     let len = native_len(&ia);
                     adds.push(AddStep { a, b, out: out_idx, len });
@@ -566,6 +581,7 @@ impl FastPlan {
                         Some(Val::Native(s)) => (*s, src_info(s, &infos, &add_infos)),
                         _ => return None,
                     };
+                    mark_cpu_read(&mut sync_needed, src);
                     steps.push(Step::Gap {
                         src,
                         out_c: info.c,
@@ -648,7 +664,10 @@ impl FastPlan {
 
         let out_val = vals.get(&prog.output_name)?;
         let (output_kind, output_dims) = match out_val {
-            Val::Native(s) => (OutKind::Native(*s), vec![1, 0, 0, 0]),
+            Val::Native(s) => {
+                mark_cpu_read(&mut sync_needed, *s);
+                (OutKind::Native(*s), vec![1, 0, 0, 0])
+            }
             Val::F32 { .. } => (OutKind::F32, prog.output_dims.clone()),
         };
         Some(FastPlan {
@@ -658,6 +677,7 @@ impl FastPlan {
             adds,
             add_infos,
             add_bufs,
+            sync_needed,
             gemms,
             steps,
             input_dims: prog.input_dims.clone(),
@@ -751,7 +771,7 @@ impl FastPlan {
                     }
                     }
                     let tt1 = std::time::Instant::now();
-                    self.models[mi].submit(dev)?;
+                    self.models[mi].submit_with_sync(dev, self.sync_needed[mi])?;
                     if timing && std::env::var("RSRCNN_TIMING_VERBOSE").is_ok() {
                         let m = &self.models[mi];
                         let sh = &m.shape;
@@ -988,9 +1008,12 @@ impl FastPlan {
         if timing {
             let (fl, fs, ss, fnchw) = crate::ops::conv::conv_stats();
             eprintln!(
-                "fast: convs={} fill={:?} (native={:?} nchw={:?}) submit={:?} add={:?} other={:?} wall={:?} [fill_loop={}ms fill_sync={}ms submit_sync={}ms fill_nchw={}ms]",
+                "fast: convs={} fill={:?} (native={:?} nchw={:?}) submit={:?} add={:?} other={:?} wall={:?} [fill_loop={:.0}us fill_sync={:.0}us submit_sync={:.0}us nchw={:.0}us]",
                 n_conv, t_fill, t_fill_native, t_fill_nchw, t_submit, t_add, t_other, t_all0.elapsed(),
-                fl / 1_000_000, fs / 1_000_000, ss / 1_000_000, fnchw / 1_000_000
+                fl as f64 / 1000.0,
+                fs as f64 / 1000.0,
+                ss as f64 / 1000.0,
+                fnchw as f64 / 1000.0
             );
             if std::env::var("RSRCNN_TIMING_VERBOSE").is_ok() {
                 eprintln!("  other breakdown: gap={:?} gemm={:?} rest={:?}", t_gap, t_gemm, t_other - t_gap - t_gemm);
