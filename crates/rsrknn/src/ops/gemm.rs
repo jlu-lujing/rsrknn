@@ -6,6 +6,7 @@
 
 use std::io;
 
+use crate::buffer::Buffer;
 use crate::device::Device;
 use crate::ioctl::*;
 
@@ -473,4 +474,179 @@ pub fn gemm_f16(
         }
     }
     Ok(result)
+}
+
+/// A GEMM (m = 1, fp16 inputs, fp32 output) prepared for repeated execution
+/// with persistent buffers and a prebuilt register program.
+pub struct GemmModel {
+    pub n: usize,
+    pub k: usize,
+    align_in: usize,
+    align_out: usize,
+    input: Buffer,
+    weight: Buffer,
+    output: Buffer,
+    regcmd: Buffer,
+    tasks: Buffer,
+    n_tasks: usize,
+}
+
+impl GemmModel {
+    /// Build from B in row-major `[k][n]` fp16 (already transposed if needed).
+    pub fn new(dev: &Device, n: usize, k: usize, b: &[u16]) -> io::Result<GemmModel> {
+        assert_eq!(b.len(), k * n);
+        let GemmLayout {
+            align_in,
+            align_out,
+            ..
+        } = gemm_layout(1, n, k);
+        let input_row_bytes = align_in * FP16_BYTES;
+        let row_stride_bytes = align_out * FP32_BYTES;
+        let m_tile = if align_in <= GEMM_MAX_ALIGN_IN {
+            (GEMM_INPUT_BANKS * CBUF_BANK_SIZE / input_row_bytes).max(1)
+        } else {
+            1
+        };
+        let n_tasks = 1usize;
+
+        let data_flags = RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU;
+        let task_flags = data_flags | RKNPU_MEM_KERNEL_MAPPING;
+
+        let mut input = dev.alloc(align_in * FP16_BYTES, data_flags)?;
+        for x in input.as_mut_slice().iter_mut() {
+            *x = 0;
+        }
+        // Pack B^T into the 16x32 output-tile layout.
+        let mut packed_w = vec![0u16; align_out * align_in];
+        let mut idx = 0usize;
+        for to in 0..align_out / 16 {
+            for ti in 0..align_in / 32 {
+                for oo in 0..16 {
+                    let o = to * 16 + oo;
+                    for ii in 0..32 {
+                        let i = ti * 32 + ii;
+                        packed_w[idx] = if o < n && i < k { b[i * n + o] } else { 0 };
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        let mut weight = dev.alloc(align_out * align_in * FP16_BYTES, data_flags)?;
+        {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(packed_w.as_ptr() as *const u8, packed_w.len() * 2)
+            };
+            weight.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        }
+        let mut output = dev.alloc(row_stride_bytes.max(256), data_flags)?;
+        for x in output.as_mut_slice().iter_mut() {
+            *x = 0;
+        }
+        let regs = make_gemm_regs(1, n, k, input.dma_addr(), weight.dma_addr(), output.dma_addr(), false);
+        let regcmd_words = align_up(regs.len() + PC_CHAIN_TAIL_QWORDS, 2);
+        let mut regcmd = dev.alloc(regcmd_words * 8, data_flags)?;
+        let mut tasks = dev.alloc(std::mem::size_of::<RknpuTask>(), task_flags)?;
+        let mut words = vec![0u64; regcmd_words];
+        words[..regs.len()].copy_from_slice(&regs);
+        let enable = e(T_PC, PC_OPERATION_ENABLE, (6 << 1) | 1);
+        let tail = [
+            e(T_PC_REG, PC_BASE_ADDRESS, 0),
+            e(T_PC_REG, PC_REGISTER_AMOUNTS, 0),
+            e(T_VERSION, 0, 0),
+            enable,
+        ];
+        words[regs.len()..regs.len() + 4].copy_from_slice(&tail);
+        {
+            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
+            regcmd.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        }
+        let task = RknpuTask {
+            op_idx: 0,
+            enable_mask: 0xd,
+            int_mask: (1 << 8) | (1 << 9),
+            int_clear: 0x1ffff,
+            regcfg_amount: regs.len() as u32,
+            regcmd_addr: regcmd.dma_addr(),
+            ..Default::default()
+        };
+        {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&task as *const RknpuTask) as *const u8,
+                    std::mem::size_of::<RknpuTask>(),
+                )
+            };
+            tasks.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        }
+        input.sync_to_device()?;
+        weight.sync_to_device()?;
+        output.sync_to_device()?;
+        regcmd.sync_to_device()?;
+        tasks.sync_to_device()?;
+        Ok(GemmModel {
+            n,
+            k,
+            align_in,
+            align_out,
+            input,
+            weight,
+            output,
+            regcmd,
+            tasks,
+            n_tasks,
+        })
+    }
+
+    /// Run m=1 GEMM: `a` has `k` fp16 words; returns `n` f32 outputs.
+    pub fn run(&self, dev: &Device, a: &[u16]) -> io::Result<Vec<f32>> {
+        assert_eq!(a.len(), self.k);
+        // the buffer is not &mut through &self; use a raw write
+        let ptr = self.input.as_slice().as_ptr() as *mut u8;
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, self.align_in * FP16_BYTES) };
+        let bytes = unsafe { std::slice::from_raw_parts(a.as_ptr() as *const u8, self.k * 2) };
+        dst[..bytes.len()].copy_from_slice(bytes);
+        for v in dst[self.k * 2..].iter_mut() {
+            *v = 0;
+        }
+        self.input.sync_to_device()?;
+        super::ensure_family(dev, super::FAMILY_CNA)?;
+        let n_tasks_u32 = self.n_tasks as u32;
+        let mut submit = RknpuSubmit {
+            flags: RKNPU_JOB_PC | RKNPU_JOB_BLOCK | RKNPU_JOB_PINGPONG,
+            timeout: 6000,
+            task_start: 0,
+            task_number: n_tasks_u32,
+            task_counter: 0,
+            priority: 0,
+            task_obj_addr: self.tasks.obj_addr(),
+            iommu_domain_id: 0,
+            reserved: 0,
+            task_base_addr: 0,
+            hw_elapse_time: 0,
+            core_mask: 1,
+            fence_fd: -1,
+            subcore_task: [
+                RknpuSubcoreTask {
+                    task_start: 0,
+                    task_number: n_tasks_u32,
+                },
+                RknpuSubcoreTask {
+                    task_start: n_tasks_u32,
+                    task_number: 0,
+                },
+                RknpuSubcoreTask {
+                    task_start: n_tasks_u32,
+                    task_number: 0,
+                },
+                RknpuSubcoreTask::default(),
+                RknpuSubcoreTask::default(),
+            ],
+        };
+        dev.submit(&mut submit)?;
+        self.output.sync_from_device()?;
+        let raw = self.output.as_slice();
+        let words32 = unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u32, raw.len() / 4) };
+        let _ = self.align_out;
+        Ok(words32[..self.n].iter().map(|&w| f32::from_bits(w)).collect())
+    }
 }

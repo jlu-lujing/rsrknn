@@ -330,7 +330,21 @@ pub fn make_conv2d_regs(
     out_dma: u64,
     hw_out_fp16: bool,
 ) -> Vec<u64> {
+    make_conv2d_regs_ex(s, in_dma, wt_dma, out_dma, hw_out_fp16, None)
+}
+
+/// Like [`make_conv2d_regs`], with an optional output surface stride override
+/// (used when tiled tasks write into one full-size output surface).
+pub fn make_conv2d_regs_ex(
+    s: &Conv2dShape,
+    in_dma: u64,
+    wt_dma: u64,
+    out_dma: u64,
+    hw_out_fp16: bool,
+    out_stride_override: Option<usize>,
+) -> Vec<u64> {
     let p = conv_params(s);
+    let out_stride = out_stride_override.unwrap_or(p.out_width_stride);
     let data_in_channel_aligned = align_up(s.in_c, p.align_c);
     let weight_bytes_per_kernel = s.kh * s.kw * data_in_channel_aligned * FP16_BYTES;
     let weight_total_bytes = if p.is_depthwise {
@@ -466,7 +480,7 @@ pub fn make_conv2d_regs(
             (out_precision << 29) | (2 << 26) | 2,
         ),
         e(T_DPU, DPU_DST_BASE_ADDR, out_dma as u32),
-        e(T_DPU, DPU_DST_SURF_STRIDE, (p.out_width_stride as u32) << 4),
+        e(T_DPU, DPU_DST_SURF_STRIDE, (out_stride as u32) << 4),
         e(T_DPU, DPU_DATA_CUBE_WIDTH, out_w - 1),
         e(T_DPU, DPU_DATA_CUBE_HEIGHT, out_h - 1),
         e(T_DPU, DPU_DATA_CUBE_NOTCH, 0),
@@ -498,7 +512,7 @@ pub fn make_conv2d_regs(
         e(
             T_DPU,
             DPU_SURFACE_ADD,
-            ((p.out_width_stride * 2.max(effective_align_out / 16)) as u32) << 4,
+            ((out_stride * 2.max(effective_align_out / 16)) as u32) << 4,
         ),
     ]
 }
@@ -1342,5 +1356,850 @@ fn tile_out_rows(s: &Conv2dShape) -> usize {
         out_h
     } else {
         max_rows
+    }
+}
+
+pub static FILL_LOOP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FILL_SYNC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SUBMIT_SYNC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FILL_NCHW_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn reset_conv_stats() {
+    FILL_LOOP_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+    FILL_SYNC_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+    SUBMIT_SYNC_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+    FILL_NCHW_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn conv_stats() -> (u64, u64, u64, u64) {
+    (FILL_LOOP_NS.load(std::sync::atomic::Ordering::Relaxed),
+     FILL_SYNC_NS.load(std::sync::atomic::Ordering::Relaxed),
+     SUBMIT_SYNC_NS.load(std::sync::atomic::Ordering::Relaxed),
+     FILL_NCHW_NS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+// ---------------------------------------------------------------------------
+// Prepared convolution: persistent buffers + prepacked weights + prebuilt
+// PC-chained register program, used by the fast graph executor.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct SliceGeom {
+    pub off: usize,
+    pub len: usize,
+    pub src_c0: usize,
+    pub ih_p: usize,
+    pub width_stride: usize,
+    pub c2: usize,
+    pub c1: usize,
+    pub use_nhwc: bool,
+    pub y_base: isize,
+    pub pad_left: isize,
+    pub in_w: usize,
+}
+
+/// A conv layer prepared for repeated execution with persistent buffers.
+pub struct ConvModel {
+    pub shape: Conv2dShape,
+    pub hw_out_fp16: bool,
+    pub out_c2: usize,
+    pub out_c1: usize,
+    pub out_ws: usize,
+    pub out_h: usize,
+    pub out_w: usize,
+    pub out_c: usize,
+    pub in_c: usize,
+    pub in_h: usize,
+    pub in_w: usize,
+    slices: Vec<SliceGeom>,
+    in_buf: Buffer,
+    out_buf: Buffer,
+    weight_buf: Buffer,
+    regcmd: Buffer,
+    tasks: Buffer,
+    n_tasks: usize,
+    multicore: bool,
+    segs: [(usize, usize); 3],
+    cacheable: bool,
+}
+
+fn clamp_f16(v: u16, clamp: Option<(f32, f32)>) -> u16 {
+    match clamp {
+        None => v,
+        Some((lo, hi)) => {
+            let x = half::to_f32(v);
+            let y = if x < lo {
+                lo
+            } else if x > hi {
+                hi
+            } else {
+                x
+            };
+            half::from_f32(y)
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+/// Convert 8 binary16 lanes -> f32, add per-lane bias, clamp to [lo, hi],
+/// convert back to binary16. `src`/`dst` lengths must be multiples of 8.
+unsafe fn epilogue_u16_row(src: &[u16], dst: &mut [u16], bias8: [f32; 8], lo: f32, hi: f32) {
+    use std::arch::aarch64::{float32x4_t, uint64x2_t};
+    let blo: float32x4_t = std::mem::transmute([bias8[0], bias8[1], bias8[2], bias8[3]]);
+    let bhi: float32x4_t = std::mem::transmute([bias8[4], bias8[5], bias8[6], bias8[7]]);
+    let vlo: float32x4_t = std::mem::transmute([lo; 4]);
+    let vhi: float32x4_t = std::mem::transmute([hi; 4]);
+    let n = src.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let raw = std::ptr::read_unaligned(src.as_ptr().add(i) as *const uint64x2_t);
+        let out: uint64x2_t;
+        std::arch::asm!(
+            "fcvtl {f0:v}.4s, {x:v}.4h",
+            "fcvtl2 {f1:v}.4s, {x:v}.8h",
+            "fadd {f0:v}.4s, {f0:v}.4s, {blo:v}.4s",
+            "fadd {f1:v}.4s, {f1:v}.4s, {bhi:v}.4s",
+            "fmax {f0:v}.4s, {f0:v}.4s, {vlo:v}.4s",
+            "fmax {f1:v}.4s, {f1:v}.4s, {vlo:v}.4s",
+            "fmin {f0:v}.4s, {f0:v}.4s, {vhi:v}.4s",
+            "fmin {f1:v}.4s, {f1:v}.4s, {vhi:v}.4s",
+            "fcvtn {o:v}.4h, {f0:v}.4s",
+            "fcvtn2 {o:v}.8h, {f1:v}.4s",
+            x = in(vreg) raw,
+            blo = in(vreg) blo,
+            bhi = in(vreg) bhi,
+            vlo = in(vreg) vlo,
+            vhi = in(vreg) vhi,
+            f0 = out(vreg) _,
+            f1 = out(vreg) _,
+            o = out(vreg) out,
+        );
+        std::ptr::write_unaligned(dst.as_mut_ptr().add(i) as *mut uint64x2_t, out);
+        i += 8;
+    }
+}
+
+impl ConvModel {
+    /// Build the model: pack weights, allocate persistent buffers, build the
+    /// register program and task descriptors.
+    pub fn new(dev: &Device, s: Conv2dShape, weight: &[u16]) -> io::Result<ConvModel> {
+        assert_eq!(weight.len(), s.weight_len());
+        let pg = conv_params(&s);
+        // Fast path always writes fp16 native output ([c1][ws][8]).
+        let hw_out_fp16 = true;
+        let out_c2 = if hw_out_fp16 {
+            FP16_ATOM_ELEMENTS / FP16_BYTES
+        } else {
+            FP16_ATOM_ELEMENTS / FP32_BYTES
+        };
+        let elem_bytes = if hw_out_fp16 { FP16_BYTES } else { FP32_BYTES };
+        let out_c1 = div_ceil(pg.out_channel_field + 1, out_c2);
+        let out_ws = pg.out_width_stride;
+        let out_h = pg.out_h;
+        let out_w = pg.out_w;
+
+        // Row tiles (balanced, no 1-row remainder).
+        let max_rows = tile_out_rows(&s);
+        let n_tiles = div_ceil(out_h, max_rows.max(1)).max(1);
+        let base_m = out_h / n_tiles;
+        let rem = out_h % n_tiles;
+        let mut row_tiles: Vec<(usize, usize)> = Vec::new();
+        let mut oy0 = 0usize;
+        for ti in 0..n_tiles {
+            let m = base_m + if ti < rem { 1 } else { 0 };
+            if m == 0 {
+                continue;
+            }
+            row_tiles.push((oy0, m));
+            oy0 += m;
+        }
+
+        // Channel blocks and their packed weights.
+        struct ChanBlock {
+            sub: Conv2dShape,
+            packed_weight: Vec<u16>,
+            c0: usize,
+        }
+        let mut chans: Vec<ChanBlock> = Vec::new();
+        if s.is_depthwise() {
+            let w_per_oc = s.kh * s.kw;
+            let mut c0 = 0usize;
+            while c0 < s.out_c {
+                let blk = 32.min(s.out_c - c0);
+                let hw = blk.max(32);
+                let sub = Conv2dShape {
+                    in_c: hw,
+                    out_c: hw,
+                    groups: hw,
+                    ..s
+                };
+                let mut sub_w = vec![0u16; hw * w_per_oc];
+                for i in 0..blk {
+                    let src = (c0 + i) * w_per_oc;
+                    sub_w[i * w_per_oc..(i + 1) * w_per_oc]
+                        .copy_from_slice(&weight[src..src + w_per_oc]);
+                }
+                let sp = conv_params(&sub);
+                let packed = pack_weights(&sub, &sp, &sub_w);
+                chans.push(ChanBlock {
+                    sub,
+                    packed_weight: packed,
+                    c0,
+                });
+                c0 += blk;
+            }
+        } else {
+            let w_per_oc = s.in_c * s.kh * s.kw;
+            let mut oc0 = 0usize;
+            while oc0 < s.out_c {
+                let oc_tile = 16.min(s.out_c - oc0);
+                let sub = Conv2dShape {
+                    out_c: oc_tile,
+                    ..s
+                };
+                let sp = conv_params(&sub);
+                let packed = pack_weights(
+                    &sub,
+                    &sp,
+                    &weight[oc0 * w_per_oc..(oc0 + oc_tile) * w_per_oc],
+                );
+                chans.push(ChanBlock {
+                    sub,
+                    packed_weight: packed,
+                    c0: oc0,
+                });
+                oc0 += oc_tile;
+            }
+        }
+
+        // Input slices: depthwise blocks have per-block slices (channel subset);
+        // other convs share one slice set per row tile across output-channel
+        // blocks.
+        struct SliceCfg {
+            chan: usize, // channel block index (0 for shared)
+            shared: bool,
+            oy0: usize,
+            m: usize,
+        }
+        let mut slice_cfgs: Vec<SliceCfg> = Vec::new();
+        if s.is_depthwise() {
+            for ci in 0..chans.len() {
+                for &(oy0, m) in &row_tiles {
+                    slice_cfgs.push(SliceCfg {
+                        chan: ci,
+                        shared: false,
+                        oy0,
+                        m,
+                    });
+                }
+            }
+        } else {
+            for &(oy0, m) in &row_tiles {
+                slice_cfgs.push(SliceCfg {
+                    chan: 0,
+                    shared: true,
+                    oy0,
+                    m,
+                });
+            }
+        }
+
+        let mut slices: Vec<SliceGeom> = Vec::new();
+        let mut in_total = 0usize;
+        for sc in &slice_cfgs {
+            let cj = ChanJob {
+                sub: chans[sc.chan].sub,
+                weight: Vec::new(),
+                c0: chans[sc.chan].c0,
+            };
+            let sub = tile_sub_shape(&s, &cj, sc.oy0, sc.m);
+            let sp = conv_params(&sub);
+            let ih_p = sub.padded_in_h();
+            let aligned = align_up(sub.in_c, sp.align_c);
+            let c2 = sp.input_pack_c2;
+            let c1 = div_ceil(aligned, c2);
+            let len = if sp.use_nhwc {
+                ih_p * sp.width_stride * sub.in_c
+            } else {
+                c1 * ih_p * sp.width_stride * c2
+            };
+            let src_c0 = if s.is_depthwise() { chans[sc.chan].c0 } else { 0 };
+            slices.push(SliceGeom {
+                off: in_total,
+                len,
+                src_c0,
+                ih_p,
+                width_stride: sp.width_stride,
+                c2,
+                c1,
+                use_nhwc: sp.use_nhwc,
+                y_base: sc.oy0 as isize * s.stride_h as isize - s.pad_top as isize,
+                pad_left: s.pad_left as isize,
+                in_w: s.in_w,
+            });
+            in_total += align_up(len * FP16_BYTES, 16);
+        }
+
+        // Build job list: (slice index, channel block index, oy0, m).
+        struct JobDef {
+            slice: usize,
+            chan: usize,
+            oy0: usize,
+            m: usize,
+        }
+        let mut jobs: Vec<JobDef> = Vec::new();
+        if s.is_depthwise() {
+            let mut si = 0usize;
+            for ci in 0..chans.len() {
+                for &(oy0, m) in &row_tiles {
+                    jobs.push(JobDef {
+                        slice: si,
+                        chan: ci,
+                        oy0,
+                        m,
+                    });
+                    si += 1;
+                }
+            }
+        } else {
+            for ci in 0..chans.len() {
+                for (ti, &(oy0, m)) in row_tiles.iter().enumerate() {
+                    jobs.push(JobDef {
+                        slice: ti,
+                        chan: ci,
+                        oy0,
+                        m,
+                    });
+                }
+            }
+        }
+        let n_tasks = jobs.len();
+
+        // Allocate persistent buffers.
+        let cacheable = true;
+        let data_flags = RKNPU_MEM_NON_CONTIGUOUS
+            | if cacheable { RKNPU_MEM_CACHEABLE } else { 0 }
+            | RKNPU_MEM_IOMMU;
+        let task_flags = data_flags | RKNPU_MEM_KERNEL_MAPPING;
+        let mut in_buf = dev.alloc(in_total.max(16), data_flags)?;
+        for b in in_buf.as_mut_slice().iter_mut() {
+            *b = 0;
+        }
+        if cacheable {
+            in_buf.sync_to_device()?;
+        }
+
+        let out_bytes = (out_c1 * out_ws * out_c2 * elem_bytes).max(16);
+        let mut out_buf = dev.alloc(out_bytes, data_flags)?;
+        for b in out_buf.as_mut_slice().iter_mut() {
+            *b = 0;
+        }
+        if cacheable {
+            out_buf.sync_to_device()?;
+        }
+
+        let mut w_total = 0usize;
+        let mut w_offs = Vec::with_capacity(chans.len());
+        for cb in &chans {
+            w_offs.push(w_total);
+            w_total += align_up(cb.packed_weight.len() * FP16_BYTES, 16);
+        }
+        let mut weight_buf = dev.alloc(w_total.max(16), data_flags)?;
+        for (ci, cb) in chans.iter().enumerate() {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    cb.packed_weight.as_ptr() as *const u8,
+                    cb.packed_weight.len() * FP16_BYTES,
+                )
+            };
+            let dst = &mut weight_buf.as_mut_slice()[w_offs[ci]..w_offs[ci] + bytes.len()];
+            dst.copy_from_slice(bytes);
+        }
+        if cacheable {
+            weight_buf.sync_to_device()?;
+        }
+
+        // Register programs and task descriptors.
+        let mut regs_per_job: Vec<Vec<u64>> = Vec::with_capacity(n_tasks);
+        for jd in &jobs {
+            let cb = &chans[jd.chan];
+            let cj = ChanJob {
+                sub: cb.sub,
+                weight: Vec::new(),
+                c0: cb.c0,
+            };
+            let sub = tile_sub_shape(&s, &cj, jd.oy0, jd.m);
+            let sl = &slices[jd.slice];
+            let c1_start = cb.c0 / out_c2;
+            let out_dma = out_buf.dma_addr()
+                + (c1_start * out_ws * out_c2 * elem_bytes) as u64
+                + (jd.oy0 * out_w * out_c2 * elem_bytes) as u64;
+            let regs = make_conv2d_regs_ex(
+                &sub,
+                in_buf.dma_addr() + sl.off as u64,
+                weight_buf.dma_addr() + w_offs[jd.chan] as u64,
+                out_dma,
+                hw_out_fp16,
+                Some(out_ws),
+            );
+            regs_per_job.push(regs);
+        }
+        let mut bases = Vec::with_capacity(n_tasks);
+        let mut regcmd_words = 0usize;
+        for regs in &regs_per_job {
+            bases.push(regcmd_words);
+            regcmd_words += align_up(regs.len() + PC_CHAIN_TAIL_QWORDS, 2);
+        }
+        // Multi-core: split the task list into 3 contiguous segments; each
+        // core's PC chain terminates at its segment end.
+        let multicore = n_tasks >= 3
+            && std::env::var("RSRCNN_MULTICORE").as_deref() != Ok("0");
+        let mut segs = [(0usize, 0usize); 3];
+        if multicore {
+            let base = n_tasks / 3;
+            let rem = n_tasks % 3;
+            let mut st = 0usize;
+            for ci in 0..3 {
+                let cnt = base + if ci < rem { 1 } else { 0 };
+                segs[ci] = (st, cnt);
+                st += cnt;
+            }
+        } else {
+            segs[0] = (0, n_tasks);
+        }
+        let is_seg_end = |ji: usize| -> bool {
+            if !multicore {
+                ji + 1 == n_tasks
+            } else {
+                segs.iter().any(|&(st, cnt)| cnt > 0 && ji + 1 == st + cnt)
+            }
+        };
+        let mut regcmd = dev.alloc(regcmd_words.max(16) * 8, data_flags)?;
+        let mut tasks = dev.alloc(n_tasks * std::mem::size_of::<RknpuTask>(), task_flags)?;
+        let mut words = vec![0u64; regcmd_words];
+        let enable = e(T_PC, PC_OPERATION_ENABLE, (6 << 1) | 1);
+        let tsize = std::mem::size_of::<RknpuTask>();
+        for (ji, regs) in regs_per_job.iter().enumerate() {
+            let base = bases[ji];
+            words[base..base + regs.len()].copy_from_slice(regs);
+            let tail: [u64; 4] = if !is_seg_end(ji) {
+                let next_addr = regcmd.dma_addr() + (bases[ji + 1] * 8) as u64;
+                let next_len = regs_per_job[ji + 1].len();
+                [
+                    e(T_PC_REG, PC_BASE_ADDRESS, (next_addr & 0xffff_fff0) as u32),
+                    e(
+                        T_PC_REG,
+                        PC_REGISTER_AMOUNTS,
+                        (div_ceil(next_len, 2) + 1) as u32,
+                    ),
+                    e(T_VERSION, 0, 0),
+                    enable,
+                ]
+            } else {
+                [
+                    e(T_PC_REG, PC_BASE_ADDRESS, 0),
+                    e(T_PC_REG, PC_REGISTER_AMOUNTS, 0),
+                    e(T_VERSION, 0, 0),
+                    enable,
+                ]
+            };
+            words[base + regs.len()..base + regs.len() + 4].copy_from_slice(&tail);
+            let task = RknpuTask {
+                op_idx: 1,
+                enable_mask: 0xd,
+                int_mask: (1 << 8) | (1 << 9),
+                int_clear: 0x1ffff,
+                regcfg_amount: regs.len() as u32,
+                regcmd_addr: regcmd.dma_addr() + (base * 8) as u64,
+                ..Default::default()
+            };
+            let bytes = unsafe {
+                std::slice::from_raw_parts((&task as *const RknpuTask) as *const u8, tsize)
+            };
+            tasks.as_mut_slice()[ji * tsize..ji * tsize + bytes.len()].copy_from_slice(bytes);
+        }
+        write_u64_slice(&mut regcmd, &words);
+        if cacheable {
+            regcmd.sync_to_device()?;
+            tasks.sync_to_device()?;
+        }
+
+        Ok(ConvModel {
+            shape: s,
+            hw_out_fp16,
+            out_c2,
+            out_c1,
+            out_ws,
+            out_h,
+            out_w,
+            out_c: s.out_c,
+            in_c: s.in_c,
+            in_h: s.in_h,
+            in_w: s.in_w,
+            slices,
+            in_buf,
+            out_buf,
+            weight_buf,
+            regcmd,
+            tasks,
+            n_tasks,
+            multicore,
+            segs,
+            cacheable,
+        })
+    }
+
+    /// Submit the prebuilt job (after the input buffer is filled).
+    pub fn submit(&self, dev: &Device) -> io::Result<()> {
+        super::ensure_family(dev, super::FAMILY_CNA)?;
+        let mut subcore = [
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+        ];
+        let core_mask = if self.multicore {
+            // 3-core vendor ABI: subcore_task[2..5] for cores 0..2
+            for ci in 0..3 {
+                let (st, cnt) = self.segs[ci];
+                subcore[2 + ci] = RknpuSubcoreTask {
+                    task_start: st as u32,
+                    task_number: cnt as u32,
+                };
+            }
+            0x7u32
+        } else {
+            subcore[0] = RknpuSubcoreTask {
+                task_start: 0,
+                task_number: self.n_tasks as u32,
+            };
+            1u32
+        };
+        let mut submit = RknpuSubmit {
+            flags: RKNPU_JOB_PC | RKNPU_JOB_BLOCK,
+            timeout: 6000,
+            task_start: 0,
+            task_number: self.n_tasks as u32,
+            task_counter: 0,
+            priority: 0,
+            task_obj_addr: self.tasks.obj_addr(),
+            iommu_domain_id: 0,
+            reserved: 0,
+            task_base_addr: 0,
+            hw_elapse_time: 0,
+            core_mask,
+            fence_fd: -1,
+            subcore_task: subcore,
+        };
+        dev.submit(&mut submit)?;
+        let ts0 = std::time::Instant::now();
+        if self.cacheable {
+            self.out_buf.sync_from_device()?;
+        }
+        SUBMIT_SYNC_NS.fetch_add(ts0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Fill the input buffer from a full NCHW fp32 tensor (e.g. graph input).
+    pub fn fill_from_nchw_f32(
+        &mut self,
+        src: &[f32],
+        h: usize,
+        w: usize,
+        clamp: Option<(f32, f32)>,
+    ) -> io::Result<()> {
+        let t0 = std::time::Instant::now();
+        let all = self.in_buf.as_mut_slice();
+        let words: &mut [u16] =
+            unsafe { std::slice::from_raw_parts_mut(all.as_mut_ptr() as *mut u16, all.len() / 2) };
+        let plane = h * w;
+        for sl in &self.slices {
+            let dst = &mut words[sl.off / 2..sl.off / 2 + sl.len];
+            let hh_start = (-sl.y_base).max(0) as usize;
+            let hh_end = (h as isize - sl.y_base).clamp(0, sl.ih_p as isize) as usize;
+            if hh_start >= hh_end {
+                continue;
+            }
+            if sl.use_nhwc {
+                let nc = self.in_c;
+                let pad_l = sl.pad_left.max(0) as usize;
+                for hh in hh_start..hh_end {
+                    let oy = (sl.y_base + hh as isize) as usize;
+                    let dst_row = &mut dst[hh * sl.width_stride * nc..];
+                    if clamp.is_none() {
+                        match nc {
+                            3 => {
+                                for ox in 0..w {
+                                    let d = (ox + pad_l) * 3;
+                                    dst_row[d] = half::from_f32(src[oy * w + ox]);
+                                    dst_row[d + 1] = half::from_f32(src[plane + oy * w + ox]);
+                                    dst_row[d + 2] = half::from_f32(src[2 * plane + oy * w + ox]);
+                                }
+                            }
+                            _ => {
+                                for ox in 0..w {
+                                    let d = (ox + pad_l) * nc;
+                                    for c in 0..nc {
+                                        dst_row[d + c] =
+                                            half::from_f32(src[c * plane + oy * w + ox]);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let (lo, hi) = clamp.unwrap();
+                        for ox in 0..w {
+                            let d = (ox + pad_l) * nc;
+                            for c in 0..nc {
+                                let v = src[c * plane + oy * w + ox].clamp(lo, hi);
+                                dst_row[d + c] = half::from_f32(v);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let c2 = sl.c2;
+                for hh in hh_start..hh_end {
+                    let oy = (sl.y_base + hh as isize) as usize;
+                    for ox in 0..w {
+                        let ww = ox + sl.pad_left.max(0) as usize;
+                        if ww >= sl.width_stride {
+                            continue;
+                        }
+                        let dst_base = (hh * sl.width_stride + ww) * c2;
+                        let local_c_max = (self.in_c - sl.src_c0).min(sl.c1 * c2);
+                        for c in 0..local_c_max {
+                            let sc = sl.src_c0 + c;
+                            let mut v = src[sc * plane + oy * w + ox];
+                            if let Some((lo, hi)) = clamp {
+                                v = v.clamp(lo, hi);
+                            }
+                            let idx = (c / c2) * sl.ih_p * sl.width_stride * c2 + dst_base + (c % c2);
+                            dst[idx] = half::from_f32(v);
+                        }
+                    }
+                }
+            }
+        }
+        if self.cacheable {
+            self.in_buf.sync_to_device()?;
+        }
+        FILL_NCHW_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Fill the input buffer from a previous conv's native fp16 output
+    /// (layout `[c1][src_ws][8]`, rows at `y * src_w`). Optional per-channel
+    /// bias (source channels) and clamp are applied while copying.
+    pub fn fill_from_native(
+        &mut self,
+        src: &[u16],
+        src_h: usize,
+        src_w: usize,
+        src_ws: usize,
+        bias: Option<&[f32]>,
+        clamp: Option<(f32, f32)>,
+    ) -> io::Result<()> {
+        if src_w != self.in_w || src_h != self.in_h {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fill_from_native: source {}x{} != conv input {}x{}",
+                    src_h, src_w, self.in_h, self.in_w
+                ),
+            ));
+        }
+        let tl0 = std::time::Instant::now();
+        let actual_ws = src.len() / (src_ws.max(1) * 8).max(1);
+        let src_c1 = if src_ws > 0 {
+            src.len() / (src_ws * 8)
+        } else {
+            0
+        };
+        let _ = actual_ws;
+        let all = self.in_buf.as_mut_slice();
+        let words: &mut [u16] =
+            unsafe { std::slice::from_raw_parts_mut(all.as_mut_ptr() as *mut u16, all.len() / 2) };
+        for sl in &self.slices {
+            if sl.use_nhwc || sl.c2 != 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "fill_from_native: unsupported input layout (nhwc / c2 != 8)",
+                ));
+            }
+            let dst = &mut words[sl.off / 2..sl.off / 2 + sl.len];
+            let src_block0 = sl.src_c0 / 8;
+            let plain = bias.is_none() && clamp.is_none();
+            // Valid row range of this slice in the source tensor.
+            let hh_start = (-sl.y_base).max(0) as usize;
+            let hh_end = (src_h as isize - sl.y_base).clamp(0, sl.ih_p as isize) as usize;
+            if hh_start >= hh_end {
+                continue;
+            }
+            let colpad = sl.pad_left != 0 || sl.width_stride != src_w;
+            if !colpad {
+                // Rows are contiguous within each block: one pass per block.
+                let rows = hh_end - hh_start;
+                let n = rows * src_w * 8;
+                for bb in 0..sl.c1 {
+                    let sb = src_block0 + bb;
+                    if sb >= src_c1 {
+                        continue;
+                    }
+                    let oy0 = sl.y_base + hh_start as isize;
+                    let src_off = (sb * src_ws + oy0 as usize * src_w) * 8;
+                    let dst_off = ((bb * sl.ih_p + hh_start) * sl.width_stride) * 8;
+                    if src_off + n > src.len() || dst_off + n > dst.len() {
+                        continue;
+                    }
+                    let srow = &src[src_off..src_off + n];
+                    let drow = &mut dst[dst_off..dst_off + n];
+                    if plain {
+                        drow.copy_from_slice(srow);
+                    } else {
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            let base_c = sl.src_c0 + bb * 8;
+                            let mut b8 = [0f32; 8];
+                            if let Some(b) = bias {
+                                for l in 0..8 {
+                                    let c = base_c + l;
+                                    if c < b.len() {
+                                        b8[l] = b[c];
+                                    }
+                                }
+                            }
+                            let (lo, hi) =
+                                clamp.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
+                            unsafe {
+                                epilogue_u16_row(srow, drow, b8, lo, hi);
+                            }
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            let base_c = sl.src_c0 + bb * 8;
+                            for i in 0..n {
+                                let lane = i & 7;
+                                let mut v = half::to_f32(srow[i]);
+                                if let Some(b) = bias {
+                                    let c = base_c + lane;
+                                    if c < b.len() {
+                                        v += b[c];
+                                    }
+                                }
+                                if let Some((lo, hi)) = clamp {
+                                    v = v.clamp(lo, hi);
+                                }
+                                drow[i] = half::from_f32(v);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            for hh in hh_start..hh_end {
+                let oy = (sl.y_base + hh as isize) as usize;
+                for bb in 0..sl.c1 {
+                    let sb = src_block0 + bb;
+                    if sb >= src_c1 {
+                        continue;
+                    }
+                    let src_off = (sb * src_ws + oy * src_w) * 8;
+                    let dst_off = ((bb * sl.ih_p + hh) * sl.width_stride
+                        + sl.pad_left.max(0) as usize)
+                        * 8;
+                    let dcol = sl.width_stride.saturating_sub(sl.pad_left.max(0) as usize);
+                    let n = src_w.min(dcol) * 8;
+                    if src_off + n > src.len() || dst_off + n > dst.len() {
+                        continue;
+                    }
+                    let srow = &src[src_off..src_off + n];
+                    let drow = &mut dst[dst_off..dst_off + n];
+                    if plain {
+                        drow.copy_from_slice(srow);
+                    } else {
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            let base_c = sl.src_c0 + bb * 8;
+                            let mut b8 = [0f32; 8];
+                            if let Some(b) = bias {
+                                for l in 0..8 {
+                                    let c = base_c + l;
+                                    if c < b.len() {
+                                        b8[l] = b[c];
+                                    }
+                                }
+                            }
+                            let (lo, hi) =
+                                clamp.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
+                            unsafe {
+                                epilogue_u16_row(srow, drow, b8, lo, hi);
+                            }
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            let base_c = sl.src_c0 + bb * 8;
+                            for i in 0..n {
+                                let lane = i & 7;
+                                let mut v = half::to_f32(srow[i]);
+                                if let Some(b) = bias {
+                                    let c = base_c + lane;
+                                    if c < b.len() {
+                                        v += b[c];
+                                    }
+                                }
+                                if let Some((lo, hi)) = clamp {
+                                    v = v.clamp(lo, hi);
+                                }
+                                drow[i] = half::from_f32(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tl1 = std::time::Instant::now();
+        if self.cacheable {
+            self.in_buf.sync_to_device()?;
+        }
+        if self.cacheable {
+            FILL_LOOP_NS.fetch_add((tl1 - tl0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            FILL_SYNC_NS.fetch_add(tl1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Read the output as fp16 native words (only for fp16 outputs).
+    pub fn out_u16(&self) -> &[u16] {
+        let raw = self.out_buf.as_slice();
+        unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u16, raw.len() / 2) }
+    }
+
+    /// Unpack the output surface into `[out_c][out_h][out_w]` f32.
+    pub fn read_out_f32(&self) -> Vec<f32> {
+        let raw = self.out_buf.as_slice();
+        let mut out = vec![0f32; self.out_c * self.out_h * self.out_w];
+        for c in 0..self.out_c {
+            let c1_idx = c / self.out_c2;
+            let lane = c % self.out_c2;
+            for y in 0..self.out_h {
+                for x in 0..self.out_w {
+                    let atom = y * self.out_w + x;
+                    let idx = (c1_idx * self.out_ws + atom) * self.out_c2 + lane;
+                    out[(c * self.out_h + y) * self.out_w + x] = if self.hw_out_fp16 {
+                        let w16 = unsafe {
+                            std::slice::from_raw_parts(raw.as_ptr() as *const u16, raw.len() / 2)
+                        };
+                        half::to_f32(w16[idx])
+                    } else {
+                        let w32 = unsafe {
+                            std::slice::from_raw_parts(raw.as_ptr() as *const u32, raw.len() / 4)
+                        };
+                        f32::from_bits(w32[idx])
+                    };
+                }
+            }
+        }
+        out
     }
 }

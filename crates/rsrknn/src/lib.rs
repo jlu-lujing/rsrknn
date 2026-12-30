@@ -6,6 +6,7 @@
 //! compiler on top of it.
 
 pub mod half;
+pub mod fast;
 pub mod ioctl;
 pub mod onnx;
 pub mod ops;

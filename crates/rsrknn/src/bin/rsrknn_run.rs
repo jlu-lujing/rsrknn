@@ -116,6 +116,10 @@ fn run() -> Result<(), String> {
     let dev = Device::open_default().map_err(|e| format!("open npu: {e}"))?;
 
     let mut out = None;
+    if repeats > 1 {
+        // one untimed warm-up run (lazy plan build, caches)
+        let _ = prog.run_map(&dev, &input_map).map_err(|e| format!("run: {e}"))?;
+    }
     let t0 = std::time::Instant::now();
     for _ in 0..repeats {
         out = Some(prog.run_map(&dev, &input_map).map_err(|e| format!("run: {e}"))?);

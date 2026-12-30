@@ -60,9 +60,10 @@ cargo test
   synthetic op-chain model (conv/relu/maxpool/concat/sigmoid/transpose/
   reduce/matmul/softmax/mul/sub/leakyrelu/reduce-sum/reshape/gemm) with every
   intermediate within 0.003 of ONNX Runtime.
-- Performance: `RKNPU_ACT_RESET` costs ~107 ms, so resets happen only when the
-  op family changes (CNA / DPU-EW / PPU), and global average pooling runs on
-  the CPU. MobileNetV2-12 now runs in ~2.6 s (was ~118 s); a 32-channel conv
-  submit is ~0.3 ms.
+- Fast path: a compiled plan of persistent `ConvModel`s / `GemmModel`
+  (prepacked weights, prebuilt PC chains, native fp16 inter-layer layout,
+  NEON bias/relu6 epilogue, 3-core task split). MobileNetV2-12 runs in
+  ~15 ms per inference (was 118 s -> 2.6 s -> 15 ms). RKNN lite2 on the same
+  board measures ~7.9 ms.
 - Next: quantized (W8A8) conv, multi-core task submission, more graph-level
   fusion.

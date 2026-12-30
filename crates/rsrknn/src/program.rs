@@ -88,7 +88,7 @@ pub struct Layer {
     pub output: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Program {
     pub layers: Vec<Layer>,
     pub input_name: String,
@@ -100,6 +100,7 @@ pub struct Program {
     pub output_dims: Vec<usize>,
     pub shapes: HashMap<String, Vec<usize>>,
     pub initializers: HashMap<String, OnnxTensor>,
+    pub fast: std::sync::Mutex<crate::fast::FastCache>,
 }
 
 fn err(msg: impl Into<String>) -> io::Error {
@@ -1017,6 +1018,7 @@ pub fn compile(model: &Model) -> io::Result<Program> {
         shapes: c.shapes,
         initializers: g.initializers.clone(),
         inputs,
+        fast: std::sync::Mutex::new(crate::fast::FastCache::Unbuilt),
     })
 }
 
@@ -1027,6 +1029,24 @@ fn to_u16(v: &[f32]) -> Vec<u16> {
 impl Program {
     /// Run the program on `input` (must match the graph input dims).
     pub fn run(&self, dev: &Device, input: &Tensor) -> io::Result<Tensor> {
+        if input.dims != self.input_dims {
+            return Err(err(format!(
+                "input dims {:?} != expected {:?}",
+                input.dims, self.input_dims
+            )));
+        }
+        if self.inputs.len() == 1 {
+            let mut cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*cache, crate::fast::FastCache::Unbuilt) {
+                match crate::fast::FastPlan::build(self, dev) {
+                    Some(p) => *cache = crate::fast::FastCache::Ready(p),
+                    None => *cache = crate::fast::FastCache::Unavailable,
+                }
+            }
+            if let crate::fast::FastCache::Ready(plan) = &mut *cache {
+                return plan.run(dev, &input.data);
+            }
+        }
         let mut map = HashMap::new();
         map.insert(self.input_name.clone(), input.clone());
         self.run_map(dev, &map)
@@ -1035,6 +1055,18 @@ impl Program {
     /// Run with explicit tensors for every graph input (missing ones are
     /// zero-filled).
     pub fn run_map(&self, dev: &Device, inputs: &HashMap<String, Tensor>) -> io::Result<Tensor> {
+        if self.inputs.len() == 1 && inputs.len() == 1 {
+            let (name, dims) = &self.inputs[0];
+            if let Some(t) = inputs.get(name) {
+                return self.run(dev, t);
+            }
+            let n: usize = dims.iter().product();
+            let t = Tensor {
+                dims: dims.clone(),
+                data: vec![0.0; n],
+            };
+            return self.run(dev, &t);
+        }
         self.run_observed_map(dev, inputs, |_, _, _| {})
     }
 

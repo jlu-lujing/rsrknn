@@ -62,24 +62,18 @@ Constant folding covers Shape/Gather/Unsqueeze/Concat/Constant.
   fp32 in Rust. Verified against ONNX Runtime: MobileNetV2-12 top-1 match,
   cosine 0.9996; a synthetic op-chain model matches every intermediate
   within 0.0035.
-- **Performance**: MobileNetV2-12 runs in ~0.58 s per inference (was 118 s ->
-  2.6 s -> 0.58 s). Wins so far: reset only on NPU op-family change
-  (~107 ms each), CPU GlobalAveragePool / elementwise (avoiding family
-  switches), one submit per conv with PC-chained tasks and per-tile outputs
-  merged from one buffer, one shared input buffer per conv, direct slice
-  packing (no intermediate buffers), balanced row tiles (no 1-row remainder:
-  out_h == 1 tiles are not supported by the kernel config).
-  Still ~40-100x slower than RKNN's compiled pipeline (~6-15 ms): the
-  remaining time is mostly CPU-side glue per conv (input slice packing,
-  register program/task building, fp16->f32 merging, buffer allocs, f32<->f16
-  conversions between layers) plus the per-conv NPU job time (~20 ms total).
-  See "Next steps".
-
-## Known limitations
-
-- fp16 only; no W8A8/INT8 quantized conv kernel yet.
-- One submit per op instance; no multi-core task split, no cross-op fusion.
-- Conv tiling budgets are empirical (e.g. odd channel counts such as 3 need
-  8-row tiles); some shapes outside the tested matrix may misbehave.
-- No dynamic shapes; batch 1 only for conv/pool.
-- ONNX ops outside the supported list are a compile error, not a fallback.
+- **Performance**: MobileNetV2-12 now runs in ~15 ms per inference (was 118 s
+  -> 2.6 s -> 0.58 s -> 15 ms), vs RKNN lite2 7.9 ms on the same board (T6,
+  CPU capped at 80%: A55 1.416 GHz / A76 1.8 GHz, performance governor).
+  Fast path (`fast.rs`): lazily compiled plan with per-conv `ConvModel`
+  (persistent buffers, prepacked weights, prebuilt PC-chained register
+  program/tasks), native fp16 `[c1][ws][8]` layout between layers, bias+clamp
+  applied with aarch64 NEON f16<->f32 epilogue during the pad/copy pass,
+  CPU elementwise add (NEON), persistent `GemmModel`, 3-core task split
+  (`subcore_task[2..5]` vendor ABI), balanced row tiles (no 1-row remainder).
+  Remaining time: fill ~7 ms (memory traffic for pad + bias/relu6 epilogue;
+  input conversion for layer 0), submit ~4.4 ms (52 convs, 3 cores),
+  add ~0.3 ms, gemm/gap ~0.6 ms.
+  To close the last ~2x to RKNN: move bias+relu6 into the NPU DPU (BN/EW
+  units) so the fill pass can be skipped / zero-copy chained, and reduce
+  per-conv submit overhead.

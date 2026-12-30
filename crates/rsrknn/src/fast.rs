@@ -1,0 +1,798 @@
+//! Fast executor: a compiled plan with persistent `ConvModel`s (prepacked
+//! weights, prebuilt register programs, persistent device buffers) and a
+//! native fp16 inter-layer layout (`[c1][ws][8]`), avoiding per-layer f32
+//! round-trips.
+//!
+//! Built lazily on first use for graphs that fit the supported template
+//! (single input, Conv/Clip/Add/GlobalAveragePool/Reshape/Gemm chains);
+//! anything else falls back to the generic executor in `program.rs`.
+
+use std::io;
+
+use crate::device::Device;
+use crate::half::{from_f32, to_f32};
+use crate::ops::conv::{ConvModel, Conv2dShape};
+use crate::ops::gemm::GemmModel;
+use crate::ops::eltwise::EltwiseOp;
+use crate::program::{LayerOp, Program, Tensor};
+
+#[derive(Debug, Clone, Copy)]
+struct Clamp {
+    lo: f32,
+    hi: f32,
+}
+
+fn combine_clamp(a: Option<Clamp>, lo: f32, hi: f32) -> Option<Clamp> {
+    Some(match a {
+        None => Clamp { lo, hi },
+        Some(c) => Clamp {
+            lo: c.lo.max(lo),
+            hi: c.hi.min(hi),
+        },
+    })
+}
+
+/// Reference to a native fp16 activation buffer plus pending transforms.
+#[derive(Clone, Copy)]
+enum NativeRef {
+    Conv(usize),
+    Add(usize),
+}
+
+#[derive(Clone, Copy)]
+struct SrcRef {
+    base: NativeRef,
+    bias: Option<usize>, // index into FastPlan::biases
+    clamp: Option<Clamp>,
+}
+
+impl SrcRef {
+    fn clamp_with(self, lo: f32, hi: f32) -> SrcRef {
+        SrcRef {
+            clamp: combine_clamp(self.clamp, lo, hi),
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Val {
+    Native(SrcRef),
+    F32 { len: usize, rank: usize },
+}
+
+#[derive(Clone, Copy)]
+struct AddStep {
+    a: SrcRef,
+    b: SrcRef,
+    out: usize,
+    len: usize,
+}
+
+enum Step {
+    Conv {
+        model: usize,
+        input: Option<SrcRef>, // None => graph input f32
+        is_reshape_noop: bool,
+    },
+    Add(usize),
+    Gap {
+        src: SrcRef,
+        out_c: usize,
+        h: usize,
+        w: usize,
+        out_ws: usize,
+        out_c1: usize,
+    },
+    Gemm {
+        model: usize,
+        k: usize,
+        n: usize,
+        bias: Option<Vec<f32>>,
+        alpha: f32,
+        beta: f32,
+    },
+    F32Pass,
+}
+
+pub enum FastCache {
+    Unbuilt,
+    Unavailable,
+    Ready(FastPlan),
+}
+
+impl std::fmt::Debug for FastCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FastCache::Unbuilt => write!(f, "Unbuilt"),
+            FastCache::Unavailable => write!(f, "Unavailable"),
+            FastCache::Ready(p) => write!(f, "Ready({p:?})"),
+        }
+    }
+}
+
+pub struct FastPlan {
+    models: Vec<ConvModel>,
+    infos: Vec<ConvInfo>,
+    biases: Vec<Vec<f32>>,
+    adds: Vec<AddStep>,
+    add_infos: Vec<ConvInfo>,
+    add_bufs: Vec<Vec<u16>>,
+    gemms: Vec<GemmModel>,
+    steps: Vec<Step>,
+    input_dims: Vec<usize>,
+    output_dims: Vec<usize>,
+    output_kind: OutKind,
+}
+
+#[derive(Clone, Copy)]
+enum OutKind {
+    Native(SrcRef),
+    F32,
+}
+
+impl std::fmt::Debug for FastPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastPlan")
+            .field("models", &self.models.len())
+            .field("steps", &self.steps.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ConvInfo {
+    c: usize,
+    h: usize,
+    w: usize,
+    out_c1: usize,
+    out_ws: usize,
+}
+
+fn native_len(info: &ConvInfo) -> usize {
+    info.out_c1 * info.out_ws * 8
+}
+
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+/// dst[i] = f16( clamp(f32(a[i]) + biasA, clampA) + clamp(f32(b[i]) + biasB, clampB) )
+/// for 8-lane groups (len multiple of 8).
+unsafe fn add_u16_row(
+    a: &[u16],
+    b: &[u16],
+    dst: &mut [u16],
+    bias_a: [f32; 8],
+    bias_b: [f32; 8],
+    clamp_a: (f32, f32),
+    clamp_b: (f32, f32),
+) {
+    use std::arch::aarch64::{float32x4_t, uint64x2_t};
+    let alo: float32x4_t = std::mem::transmute([bias_a[0], bias_a[1], bias_a[2], bias_a[3]]);
+    let ahi: float32x4_t = std::mem::transmute([bias_a[4], bias_a[5], bias_a[6], bias_a[7]]);
+    let blo: float32x4_t = std::mem::transmute([bias_b[0], bias_b[1], bias_b[2], bias_b[3]]);
+    let bhi: float32x4_t = std::mem::transmute([bias_b[4], bias_b[5], bias_b[6], bias_b[7]]);
+    let calo: float32x4_t = std::mem::transmute([clamp_a.0; 4]);
+    let cahi: float32x4_t = std::mem::transmute([clamp_a.1; 4]);
+    let cblo: float32x4_t = std::mem::transmute([clamp_b.0; 4]);
+    let cbhi: float32x4_t = std::mem::transmute([clamp_b.1; 4]);
+    let n = a.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let ra = std::ptr::read_unaligned(a.as_ptr().add(i) as *const uint64x2_t);
+        let rb = std::ptr::read_unaligned(b.as_ptr().add(i) as *const uint64x2_t);
+        let out: uint64x2_t;
+        std::arch::asm!(
+            "fcvtl {a0:v}.4s, {ra:v}.4h",
+            "fcvtl2 {a1:v}.4s, {ra:v}.8h",
+            "fcvtl {b0:v}.4s, {rb:v}.4h",
+            "fcvtl2 {b1:v}.4s, {rb:v}.8h",
+            "fadd {a0:v}.4s, {a0:v}.4s, {alo:v}.4s",
+            "fadd {a1:v}.4s, {a1:v}.4s, {ahi:v}.4s",
+            "fadd {b0:v}.4s, {b0:v}.4s, {blo:v}.4s",
+            "fadd {b1:v}.4s, {b1:v}.4s, {bhi:v}.4s",
+            "fmax {a0:v}.4s, {a0:v}.4s, {calo:v}.4s",
+            "fmax {a1:v}.4s, {a1:v}.4s, {calo:v}.4s",
+            "fmin {a0:v}.4s, {a0:v}.4s, {cahi:v}.4s",
+            "fmin {a1:v}.4s, {a1:v}.4s, {cahi:v}.4s",
+            "fmax {b0:v}.4s, {b0:v}.4s, {cblo:v}.4s",
+            "fmax {b1:v}.4s, {b1:v}.4s, {cblo:v}.4s",
+            "fmin {b0:v}.4s, {b0:v}.4s, {cbhi:v}.4s",
+            "fmin {b1:v}.4s, {b1:v}.4s, {cbhi:v}.4s",
+            "fadd {a0:v}.4s, {a0:v}.4s, {b0:v}.4s",
+            "fadd {a1:v}.4s, {a1:v}.4s, {b1:v}.4s",
+            "fcvtn {o:v}.4h, {a0:v}.4s",
+            "fcvtn2 {o:v}.8h, {a1:v}.4s",
+            ra = in(vreg) ra,
+            rb = in(vreg) rb,
+            alo = in(vreg) alo,
+            ahi = in(vreg) ahi,
+            blo = in(vreg) blo,
+            bhi = in(vreg) bhi,
+            calo = in(vreg) calo,
+            cahi = in(vreg) cahi,
+            cblo = in(vreg) cblo,
+            cbhi = in(vreg) cbhi,
+            a0 = out(vreg) _,
+            a1 = out(vreg) _,
+            b0 = out(vreg) _,
+            b1 = out(vreg) _,
+            o = out(vreg) out,
+        );
+        std::ptr::write_unaligned(dst.as_mut_ptr().add(i) as *mut uint64x2_t, out);
+        i += 8;
+    }
+}
+
+impl FastPlan {
+    pub fn build(prog: &Program, dev: &Device) -> Option<FastPlan> {
+        if prog.inputs.len() != 1 {
+            return None;
+        }
+        if prog.input_dims.len() != 4 || prog.input_dims[0] != 1 {
+            return None;
+        }
+        let mut models: Vec<ConvModel> = Vec::new();
+        let mut infos: Vec<ConvInfo> = Vec::new();
+        let mut biases: Vec<Vec<f32>> = Vec::new();
+        let mut adds: Vec<AddStep> = Vec::new();
+        let mut add_infos: Vec<ConvInfo> = Vec::new();
+        let mut steps: Vec<Step> = Vec::new();
+        let mut gemms: Vec<GemmModel> = Vec::new();
+        let mut vals: std::collections::HashMap<String, Val> = std::collections::HashMap::new();
+        let mut f32_len = 0usize; // length of the last F32 value (linear graphs)
+        let mut f32_rank = 0usize;
+        let input_name = prog.input_name.clone();
+        vals.insert(
+            input_name.clone(),
+            Val::F32 {
+                len: prog.input_dims.iter().product(),
+                rank: prog.input_dims.len(),
+            },
+        );
+
+        let src_info = |src: &SrcRef, infos: &Vec<ConvInfo>, add_infos: &Vec<ConvInfo>| -> ConvInfo {
+            let i = match src.base {
+                NativeRef::Conv(i) => infos[i].clone(),
+                NativeRef::Add(i) => add_infos[i].clone(),
+            };
+            i
+        };
+
+        for layer in &prog.layers {
+            let out = layer.output.clone();
+            match &layer.op {
+                LayerOp::Conv { shape, weight, bias } => {
+                    let in_name = &layer.inputs[0];
+                    let (input_src, dims_ok) = match vals.get(in_name) {
+                        Some(Val::Native(s)) => {
+                            let info = src_info(s, &infos, &add_infos);
+                            (
+                                Some(*s),
+                                (info.c, info.h, info.w)
+                                    == (shape.in_c, shape.in_h, shape.in_w),
+                            )
+                        }
+                        Some(Val::F32 { .. }) => {
+                            (None, in_name == &input_name)
+                        }
+                        None => return None,
+                    };
+                    if !dims_ok {
+                        return None;
+                    }
+                    // Bias source (if the producer conv has a bias it is in `bias` here
+                    // only for this layer; the *input* bias belongs to the source).
+                    let model = ConvModel::new(dev, *shape, weight).ok()?;
+                    let model_idx = models.len();
+                    let out_h = model.out_h;
+                    let out_w = model.out_w;
+                    let out_c = model.out_c;
+                    let info = ConvInfo {
+                        c: out_c,
+                        h: out_h,
+                        w: out_w,
+                        out_c1: model.out_c1,
+                        out_ws: model.out_ws,
+                    };
+                    let _ = &info;
+                    if !model.hw_out_fp16 {
+                        // fp32 conv outputs are not supported in the native path
+                        return None;
+                    }
+                    models.push(model);
+                    infos.push(info);
+                    let bias_idx = match bias {
+                        Some(b) => {
+                            biases.push(b.clone());
+                            Some(biases.len() - 1)
+                        }
+                        None => None,
+                    };
+                    steps.push(Step::Conv {
+                        model: model_idx,
+                        input: input_src,
+                        is_reshape_noop: false,
+                    });
+                    vals.insert(
+                        out,
+                        Val::Native(SrcRef {
+                            base: NativeRef::Conv(model_idx),
+                            bias: bias_idx,
+                            clamp: None,
+                        }),
+                    );
+                    let _ = (&input_src, dims_ok);
+                    let _ = zeros_guard();
+                }
+                LayerOp::Clip { min, max } => {
+                    match vals.get(&layer.inputs[0]).cloned() {
+                        Some(Val::Native(s)) => {
+                            let s2 = if min.is_finite() && max.is_finite() {
+                                s.clamp_with(*min, *max)
+                            } else if min.is_finite() {
+                                s.clamp_with(*min, f32::INFINITY)
+                            } else {
+                                s.clamp_with(f32::NEG_INFINITY, *max)
+                            };
+                            vals.insert(out, Val::Native(s2));
+                        }
+                        Some(Val::F32 { .. }) => {
+                            // fold into a pending clamp is not tracked for F32; bail
+                            return None;
+                        }
+                        None => return None,
+                    }
+                }
+                LayerOp::Eltwise { op } => {
+                    if !matches!(op, EltwiseOp::Add) {
+                        return None;
+                    }
+                    let a = match vals.get(&layer.inputs[0]) {
+                        Some(Val::Native(s)) => *s,
+                        _ => return None,
+                    };
+                    let b = match vals.get(&layer.inputs[1]) {
+                        Some(Val::Native(s)) => *s,
+                        _ => return None,
+                    };
+                    let ia = src_info(&a, &infos, &add_infos);
+                    let ib = src_info(&b, &infos, &add_infos);
+                    if (ia.c, ia.h, ia.w) != (ib.c, ib.h, ib.w)
+                        || (ia.out_c1, ia.out_ws) != (ib.out_c1, ib.out_ws)
+                    {
+                        return None;
+                    }
+                    let out_idx = adds.len();
+                    let len = native_len(&ia);
+                    adds.push(AddStep { a, b, out: out_idx, len });
+                    add_infos.push(ia.clone());
+                    steps.push(Step::Add(out_idx));
+                    vals.insert(
+                        out,
+                        Val::Native(SrcRef {
+                            base: NativeRef::Add(out_idx),
+                            bias: None,
+                            clamp: None,
+                        }),
+                    );
+                }
+                LayerOp::GlobalAveragePool => {
+                    let (src, info) = match vals.get(&layer.inputs[0]) {
+                        Some(Val::Native(s)) => (*s, src_info(s, &infos, &add_infos)),
+                        _ => return None,
+                    };
+                    steps.push(Step::Gap {
+                        src,
+                        out_c: info.c,
+                        h: info.h,
+                        w: info.w,
+                        out_ws: info.out_ws,
+                        out_c1: info.out_c1,
+                    });
+                    f32_len = info.c;
+                    f32_rank = 4;
+                    vals.insert(
+                        out,
+                        Val::F32 {
+                            len: info.c,
+                            rank: 4,
+                        },
+                    );
+                }
+                LayerOp::Reshape { dims } => {
+                    if !matches!(vals.get(&layer.inputs[0]), Some(Val::F32 { .. })) {
+                        return None;
+                    }
+                    let len: usize = dims.iter().product();
+                    steps.push(Step::F32Pass);
+                    f32_len = len;
+                    f32_rank = dims.len();
+                    vals.insert(
+                        out,
+                        Val::F32 {
+                            len,
+                            rank: dims.len(),
+                        },
+                    );
+                }
+                LayerOp::Gemm {
+                    k,
+                    n,
+                    weight_t,
+                    bias,
+                    alpha,
+                    beta,
+                } => {
+                    if !matches!(vals.get(&layer.inputs[0]), Some(Val::F32 { .. })) {
+                        return None;
+                    }
+                    if f32_len != *k && f32_len != 0 {
+                        // allow reshape mismatch? check via shapes map
+                    }
+                    let gm = GemmModel::new(dev, *n, *k, weight_t).ok()?;
+                    gemms.push(gm);
+                    steps.push(Step::Gemm {
+                        model: gemms.len() - 1,
+                        k: *k,
+                        n: *n,
+                        bias: bias.clone(),
+                        alpha: *alpha,
+                        beta: *beta,
+                    });
+                    f32_len = *n;
+                    f32_rank = 2;
+                    vals.insert(
+                        out,
+                        Val::F32 {
+                            len: *n,
+                            rank: 2,
+                        },
+                    );
+                }
+                LayerOp::Cpu { kind } => match kind {
+                    crate::program::CpuOp::Identity => {
+                        let v = vals.get(&layer.inputs[0]).cloned()?;
+                        steps.push(Step::F32Pass);
+                        vals.insert(out, v);
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+
+        let out_val = vals.get(&prog.output_name)?;
+        let (output_kind, output_dims) = match out_val {
+            Val::Native(s) => (OutKind::Native(*s), vec![1, 0, 0, 0]),
+            Val::F32 { .. } => (OutKind::F32, prog.output_dims.clone()),
+        };
+        let add_bufs = add_infos.iter().map(|i| vec![0u16; native_len(i)]).collect();
+        Some(FastPlan {
+            models,
+            infos,
+            biases,
+            adds,
+            add_infos,
+            add_bufs,
+            gemms,
+            steps,
+            input_dims: prog.input_dims.clone(),
+            output_dims,
+            output_kind,
+        })
+    }
+
+    fn info_of(&self, src: SrcRef) -> ConvInfo {
+        match src.base {
+            NativeRef::Conv(i) => self.infos[i],
+            NativeRef::Add(i) => self.add_infos[i],
+        }
+    }
+
+    fn src_slice<'a>(
+        src: SrcRef,
+        models: &'a [ConvModel],
+        add_bufs: &'a [Vec<u16>],
+    ) -> &'a [u16] {
+        match src.base {
+            NativeRef::Conv(i) => models[i].out_u16(),
+            NativeRef::Add(i) => &add_bufs[i],
+        }
+    }
+
+    pub fn run(&mut self, dev: &Device, input: &[f32]) -> io::Result<Tensor> {
+        let timing = std::env::var("RSRCNN_TIMING").as_deref() == Ok("1");
+        if timing {
+            crate::ops::conv::reset_conv_stats();
+        }
+        let t_all0 = std::time::Instant::now();
+        let mut t_fill = std::time::Duration::ZERO;
+        let mut t_submit = std::time::Duration::ZERO;
+        let mut t_add = std::time::Duration::ZERO;
+        let mut t_other = std::time::Duration::ZERO;
+        let mut n_conv = 0usize;
+        // Per-run state: last F32 vector.
+        let mut f32_buf: Vec<f32> = Vec::new();
+        let mut f32_take: Option<Vec<f32>> = Some(input.to_vec());
+        let mut f32_rank = self.input_dims.len();
+        let _ = &mut f32_rank;
+        let mut last_dims: Vec<usize> = self.input_dims.clone();
+
+        for si in 0..self.steps.len() {
+            match &self.steps[si] {
+                Step::Conv { model, input, .. } => {
+                    let mi = *model;
+                    let tt0 = std::time::Instant::now();
+                    match input {
+                        None => {
+                            let data = f32_take.take().ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::InvalidInput, "missing f32 input")
+                            })?;
+                            let h = self.models[mi].in_h;
+                            let w = self.models[mi].in_w;
+                            self.models[mi].fill_from_nchw_f32(&data, h, w, None)?;
+                        }
+                        Some(src) => {
+                            let info = self.info_of(*src);
+                            let (ptr, len) = {
+                                let s = Self::src_slice(*src, &self.models, &self.add_bufs);
+                                (s.as_ptr(), s.len())
+                            };
+                            let src_data = unsafe { std::slice::from_raw_parts(ptr, len) };
+                            let bias = src.bias.map(|bi| &self.biases[bi][..]);
+                            let clamp = src.clamp.map(|c| (c.lo, c.hi));
+                            self.models[mi].fill_from_native(
+                                src_data, info.h, info.w, info.out_ws, bias, clamp,
+                            )?;
+                        }
+                    }
+                    let tt1 = std::time::Instant::now();
+                    self.models[mi].submit(dev)?;
+                    if timing {
+                        let t2 = std::time::Instant::now();
+                        t_fill += tt1 - tt0;
+                        t_submit += t2 - tt1;
+                        n_conv += 1;
+                    }
+                }
+                Step::Add(out) => {
+                    let ta0 = std::time::Instant::now();
+                    let astep = self.adds[*out];
+                    let info = self.add_infos[*out];
+                    let (pa, na) = {
+                        let s = Self::src_slice(astep.a, &self.models, &self.add_bufs);
+                        (s.as_ptr(), s.len())
+                    };
+                    let (pb, nb) = {
+                        let s = Self::src_slice(astep.b, &self.models, &self.add_bufs);
+                        (s.as_ptr(), s.len())
+                    };
+                    let la = unsafe { std::slice::from_raw_parts(pa, na) };
+                    let lb = unsafe { std::slice::from_raw_parts(pb, nb) };
+                    let ba = astep.a.bias.map(|i| &self.biases[i][..]);
+                    let bb = astep.b.bias.map(|i| &self.biases[i][..]);
+                    let ca = astep.a.clamp.map(|c| (c.lo, c.hi)).unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
+                    let cb = astep.b.clamp.map(|c| (c.lo, c.hi)).unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
+                    let dst = &mut self.add_bufs[*out];
+                    let per_block = info.out_ws * 8;
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        for c1 in 0..info.out_c1 {
+                            let base_c = c1 * 8;
+                            let mut b8a = [0f32; 8];
+                            let mut b8b = [0f32; 8];
+                            if let Some(b) = ba {
+                                for l in 0..8 {
+                                    if base_c + l < b.len() {
+                                        b8a[l] = b[base_c + l];
+                                    }
+                                }
+                            }
+                            if let Some(b) = bb {
+                                for l in 0..8 {
+                                    if base_c + l < b.len() {
+                                        b8b[l] = b[base_c + l];
+                                    }
+                                }
+                            }
+                            let s = c1 * per_block;
+                            let e = ((c1 + 1) * per_block).min(dst.len()).min(la.len()).min(lb.len());
+                            if e > s {
+                                unsafe {
+                                    add_u16_row(&la[s..e], &lb[s..e], &mut dst[s..e], b8a, b8b, ca, cb);
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let n = astep.len.min(dst.len()).min(la.len()).min(lb.len());
+                        for i in 0..n {
+                            let lane = i & 7;
+                            let mut va = to_f32(la[i]);
+                            if let Some(b) = ba {
+                                if lane < b.len() {
+                                    va += b[lane];
+                                }
+                            }
+                            if ca.0 > f32::NEG_INFINITY || ca.1 < f32::INFINITY {
+                                va = va.clamp(ca.0, ca.1);
+                            }
+                            let mut vb = to_f32(lb[i]);
+                            if let Some(b) = bb {
+                                if lane < b.len() {
+                                    vb += b[lane];
+                                }
+                            }
+                            if cb.0 > f32::NEG_INFINITY || cb.1 < f32::INFINITY {
+                                vb = vb.clamp(cb.0, cb.1);
+                            }
+                            dst[i] = from_f32(va + vb);
+                        }
+                    }
+                    if timing {
+                        t_add += ta0.elapsed();
+                    }
+                }
+                Step::Gap {
+                    src,
+                    out_c,
+                    h,
+                    w,
+                    out_ws,
+                    out_c1,
+                } => {
+                    let tg0 = std::time::Instant::now();
+                    let (ptr, len) =
+                        {
+                            let s = Self::src_slice(*src, &self.models, &self.add_bufs);
+                            (s.as_ptr(), s.len())
+                        };
+                    let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    let bias = src.bias.map(|i| &self.biases[i][..]);
+                    let clamp = src.clamp.map(|c| (c.lo, c.hi));
+                    let plane = h * w;
+                    let mut out = vec![0f32; *out_c];
+                    for c1 in 0..*out_c1 {
+                        let block = &data[c1 * out_ws * 8..(c1 + 1) * out_ws * 8];
+                        for lane in 0..8 {
+                            let c = c1 * 8 + lane;
+                            if c >= *out_c {
+                                break;
+                            }
+                            let mut sum = 0f64;
+                            for a in 0..plane {
+                                let mut v = to_f32(block[a * 8 + lane]);
+                                if let Some(b) = bias {
+                                    if c < b.len() {
+                                        v += b[c];
+                                    }
+                                }
+                                if let Some((lo, hi)) = clamp {
+                                    v = v.clamp(lo, hi);
+                                }
+                                sum += v as f64;
+                            }
+                            out[c] = (sum / plane as f64) as f32;
+                        }
+                    }
+                    f32_buf = out;
+                    last_dims = vec![1, *out_c, 1, 1];
+                    f32_take = None;
+                    if timing {
+                        t_other += tg0.elapsed();
+                    }
+                }
+                Step::Gemm {
+                    model,
+                    k,
+                    n,
+                    bias,
+                    alpha,
+                    beta,
+                } => {
+                    let tg0 = std::time::Instant::now();
+                    let src_f32 = if !f32_buf.is_empty() {
+                        std::mem::take(&mut f32_buf)
+                    } else {
+                        f32_take.take().unwrap_or_default()
+                    };
+                    if src_f32.len() != *k {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("Gemm input len {} != k {}", src_f32.len(), k),
+                        ));
+                    }
+                    let a16: Vec<u16> = src_f32.iter().map(|&x| from_f32(x)).collect();
+                    let mut out = self.gemms[*model].run(dev, &a16)?;
+                    for (o, v) in out.iter_mut().enumerate() {
+                        let mut y = *v * *alpha;
+                        if let Some(b) = bias {
+                            y += *beta * b[o];
+                        }
+                        *v = y;
+                    }
+                    f32_buf = out;
+                    last_dims = vec![1, *n];
+                    f32_take = None;
+                    if timing {
+                        t_other += tg0.elapsed();
+                    }
+                }
+                Step::F32Pass => {}
+            }
+        }
+
+        if timing {
+            let (fl, fs, ss, fnchw) = crate::ops::conv::conv_stats();
+            eprintln!(
+                "fast: convs={} fill={:?} submit={:?} add={:?} other={:?} wall={:?} [fill_loop={}ms fill_sync={}ms submit_sync={}ms fill_nchw={}ms]",
+                n_conv, t_fill, t_submit, t_add, t_other, t_all0.elapsed(),
+                fl / 1_000_000, fs / 1_000_000, ss / 1_000_000, fnchw / 1_000_000
+            );
+        }
+        let dims = match self.output_kind {
+            OutKind::F32 => {
+                if self.output_dims.len() >= 2 && self.output_dims[1] == 0 {
+                    last_dims
+                } else {
+                    self.output_dims.clone()
+                }
+            }
+            OutKind::Native(_) => vec![1, 0, 0, 0],
+        };
+        match self.output_kind {
+            OutKind::F32 => {
+                let data = if !f32_buf.is_empty() {
+                    std::mem::take(&mut f32_buf)
+                } else {
+                    f32_take.take().unwrap_or_default()
+                };
+                Ok(Tensor { dims, data })
+            }
+            OutKind::Native(src) => {
+                // Materialize the final native value to f32.
+                let info = self.info_of(src);
+                let (c, h, w, ws, c1) = (info.c, info.h, info.w, info.out_ws, info.out_c1);
+                let (ptr, len) = {
+                    let s = Self::src_slice(src, &self.models, &self.add_bufs);
+                    (s.as_ptr(), s.len())
+                };
+                let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+                let bias = src.bias.map(|i| &self.biases[i][..]);
+                let clamp = src.clamp.map(|cl| (cl.lo, cl.hi));
+                let mut out = vec![0f32; c * h * w];
+                for cc in 0..c {
+                    let c1i = cc / 8;
+                    let lane = cc % 8;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let atom = y * w + x;
+                            let idx = (c1i * ws + atom) * 8 + lane;
+                            let _ = c1;
+                            let mut v = to_f32(data[idx]);
+                            if let Some(b) = bias {
+                                if cc < b.len() {
+                                    v += b[cc];
+                                }
+                            }
+                            if let Some((lo, hi)) = clamp {
+                                v = v.clamp(lo, hi);
+                            }
+                            out[(cc * h + y) * w + x] = v;
+                        }
+                    }
+                }
+                Ok(Tensor {
+                    dims: vec![1, c, h, w],
+                    data: out,
+                })
+            }
+        }
+    }
+}
+
+fn zeros_guard() -> usize {
+    0
+}
