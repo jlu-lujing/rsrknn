@@ -25,6 +25,9 @@ static LAST_FAMILY: AtomicU8 = AtomicU8::new(FAMILY_NONE);
 /// Reset the NPU when the op family changes (first submit always resets).
 pub(crate) fn ensure_family(dev: &Device, family: u8) -> io::Result<()> {
     if LAST_FAMILY.swap(family, Ordering::AcqRel) != family {
+        if std::env::var("RSRCNN_NO_RESET").as_deref() == Ok("1") {
+            return Ok(());
+        }
         dev.reset()?;
     }
     Ok(())

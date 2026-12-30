@@ -82,7 +82,7 @@ fn run() -> Result<(), String> {
 
     let mut input_map: std::collections::HashMap<String, Tensor> = std::collections::HashMap::new();
     for (name, dims) in &prog.inputs {
-        let data = if let Some((n, p)) = named_inputs.iter().find(|(n, _)| n == name) {
+        let data = if let Some((_n, p)) = named_inputs.iter().find(|(n, _)| n == name) {
             read_f32(p)?
         } else if let Some(p) = &input_path {
             if name == &prog.input_name {

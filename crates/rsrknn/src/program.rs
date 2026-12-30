@@ -8,7 +8,7 @@ use crate::device::Device;
 use crate::half::{from_f32, to_f32};
 use crate::onnx::{Attr, Model, Tensor as OnnxTensor, ValueInfo};
 use crate::ops::conv::{conv2d_f16, Conv2dShape};
-use crate::ops::eltwise::{eltwise_f16, EltwiseOp};
+use crate::ops::eltwise::EltwiseOp;
 use crate::ops::pool::{pool_f16, PoolMethod};
 use crate::ops::gemm::gemm_f16;
 use crate::ops::pool::PoolShape;
@@ -1024,10 +1024,6 @@ fn to_u16(v: &[f32]) -> Vec<u16> {
     v.iter().map(|&x| from_f32(x)).collect()
 }
 
-fn to_f32s(v: &[u16]) -> Vec<f32> {
-    v.iter().map(|&x| to_f32(x)).collect()
-}
-
 impl Program {
     /// Run the program on `input` (must match the graph input dims).
     pub fn run(&self, dev: &Device, input: &Tensor) -> io::Result<Tensor> {
@@ -1131,12 +1127,20 @@ impl Program {
                     x.data.iter().map(|&v| v.clamp(*min, *max)).collect()
                 }
                 LayerOp::Eltwise { op } => {
+                    // Small elementwise ops run on the CPU: switching the NPU
+                    // between CNA and DPU-EW families needs a ~107 ms reset.
                     let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                     let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
-                    let a16 = to_u16(&a.data);
-                    let b16 = to_u16(&b.data);
-                    let sum = eltwise_f16(dev, *op, &a16, &b16)?;
-                    to_f32s(&sum)
+                    a.data
+                        .iter()
+                        .zip(b.data.iter())
+                        .map(|(x, y)| match op {
+                            EltwiseOp::Add => x + y,
+                            EltwiseOp::Sub => x - y,
+                            EltwiseOp::Mul => x * y,
+                            EltwiseOp::Max => x.max(*y),
+                        })
+                        .collect()
                 }
                 LayerOp::GlobalAveragePool => {
                     // CPU: global average is a cheap reduction; the NPU path

@@ -62,10 +62,18 @@ Constant folding covers Shape/Gather/Unsqueeze/Concat/Constant.
   fp32 in Rust. Verified against ONNX Runtime: MobileNetV2-12 top-1 match,
   cosine 0.9996; a synthetic op-chain model matches every intermediate
   within 0.0035.
-- **Performance**: MobileNetV2-12 runs in ~2.6 s (100 layers) after the reset
-  policy and CPU global-average-pool changes (was ~118 s). A 32-channel conv
-  submit is ~0.3 ms. The remaining time is NPU job time plus per-layer CPU
-  packing; RKNN's fused/quantized pipeline is still much faster.
+- **Performance**: MobileNetV2-12 runs in ~0.58 s per inference (was 118 s ->
+  2.6 s -> 0.58 s). Wins so far: reset only on NPU op-family change
+  (~107 ms each), CPU GlobalAveragePool / elementwise (avoiding family
+  switches), one submit per conv with PC-chained tasks and per-tile outputs
+  merged from one buffer, one shared input buffer per conv, direct slice
+  packing (no intermediate buffers), balanced row tiles (no 1-row remainder:
+  out_h == 1 tiles are not supported by the kernel config).
+  Still ~40-100x slower than RKNN's compiled pipeline (~6-15 ms): the
+  remaining time is mostly CPU-side glue per conv (input slice packing,
+  register program/task building, fp16->f32 merging, buffer allocs, f32<->f16
+  conversions between layers) plus the per-conv NPU job time (~20 ms total).
+  See "Next steps".
 
 ## Known limitations
 

@@ -197,10 +197,6 @@ fn conv_align_c(in_c: usize) -> usize {
 }
 
 
-fn should_use_nhwc_pack(channels: usize, c2: usize) -> bool {
-    channels > 0 && c2 % channels == 0 && (c2 / channels == 2 || (channels == 2 && c2 / channels == 4))
-}
-
 fn conv_params(s: &Conv2dShape) -> ConvParams {
     let is_depthwise = s.is_depthwise();
     let is_spatial = s.kh != 1 || s.kw != 1;
@@ -889,11 +885,19 @@ pub fn conv2d_f16(
     };
     let elem_bytes = if hw_out_fp16 { FP16_BYTES } else { FP32_BYTES };
 
-    let tile = tile_out_rows(&s);
+    // Row tiles: balanced sizes (no 1-row remainder; out_h == 1 is not
+    // supported by the kernel configuration).
+    let max_rows = tile_out_rows(&s);
+    let n_tiles = div_ceil(out_h, max_rows.max(1)).max(1);
+    let base = out_h / n_tiles;
+    let rem = out_h % n_tiles;
     let mut row_tiles: Vec<(usize, usize)> = Vec::new();
     let mut oy0 = 0usize;
-    while oy0 < out_h {
-        let m = tile.min(out_h - oy0);
+    for ti in 0..n_tiles {
+        let m = base + if ti < rem { 1 } else { 0 };
+        if m == 0 {
+            continue;
+        }
         row_tiles.push((oy0, m));
         oy0 += m;
     }
@@ -1000,28 +1004,40 @@ pub fn conv2d_f16(
     weight_buf.sync_to_device()?;
 
     let jobs = &slices[..];
+    let n = jobs.len();
 
-    let mut regcmd_words = 0usize;
-    for sl in jobs {
-        let cj = &chan_jobs[sl.chan];
-        let r = make_tile_regs(&s, cj, sl.oy0, sl.m, 0, 0, 0, hw_out_fp16);
-        regcmd_words += align_up(r.len() + PC_CHAIN_TAIL_QWORDS, 2);
+    // Per-job register programs (addresses known now that buffers exist).
+    // All job outputs live in one buffer (page-aligned regions).
+    struct JobRegs {
+        out_off: usize,
+        ows: usize,
+        regs: Vec<u64>,
     }
-    let mut regcmd_buf = dev.alloc(regcmd_words.max(16) * 8, data_flags)?;
-    let mut tasks_buf = dev.alloc(jobs.len() * std::mem::size_of::<RknpuTask>(), task_flags)?;
-    let mut words = vec![0u64; regcmd_words];
-    let mut outs: Vec<Buffer> = Vec::with_capacity(jobs.len());
-    let mut base = 0usize;
+    let mut out_sizes = Vec::with_capacity(n);
+    let mut out_offs = Vec::with_capacity(n);
+    let mut out_total = 0usize;
+    let mut ows_vec = Vec::with_capacity(n);
+    for j in jobs.iter() {
+        let cj = &chan_jobs[j.chan];
+        let tile_sub = tile_sub_shape(&s, cj, j.oy0, j.m);
+        let sp = conv_params(&tile_sub);
+        let out_c1 = div_ceil(sp.out_channel_field + 1, unpack_c2);
+        let ows = sp.out_width_stride;
+        let size = (out_c1 * ows * unpack_c2 * elem_bytes).max(256);
+        out_offs.push(out_total);
+        out_sizes.push(size);
+        out_total += align_up(size, 4096);
+        ows_vec.push(ows);
+    }
+    let mut out_buf = dev.alloc(out_total.max(4096), data_flags)?;
+    for b in out_buf.as_mut_slice().iter_mut() {
+        *b = 0;
+    }
+    out_buf.sync_to_device()?;
+    let mut job_regs: Vec<JobRegs> = Vec::with_capacity(n);
     for (ji, j) in jobs.iter().enumerate() {
         let cj = &chan_jobs[j.chan];
-        let mut out_buf = dev.alloc(
-            (cj.sub.out_c * j.m * out_w * unpack_c2 * elem_bytes).max(256),
-            data_flags,
-        )?;
-        for b in out_buf.as_mut_slice().iter_mut() {
-            *b = 0;
-        }
-        out_buf.sync_to_device()?;
+        let out_dma = out_buf.dma_addr() + out_offs[ji] as u64;
         let regs = make_tile_regs(
             &s,
             cj,
@@ -1029,17 +1045,52 @@ pub fn conv2d_f16(
             j.m,
             input_buf.dma_addr() + in_offs[ji] as u64,
             weight_buf.dma_addr() + w_offs[j.chan] as u64,
-            out_buf.dma_addr(),
+            out_dma,
             hw_out_fp16,
         );
-        words[base..base + regs.len()].copy_from_slice(&regs);
-        let enable = e(T_PC, PC_OPERATION_ENABLE, (6 << 1) | 1);
-        let tail = [
-            e(T_PC_REG, PC_BASE_ADDRESS, 0),
-            e(T_PC_REG, PC_REGISTER_AMOUNTS, 0),
-            e(T_VERSION, 0, 0),
-            enable,
-        ];
+        job_regs.push(JobRegs {
+            out_off: out_offs[ji],
+            ows: ows_vec[ji],
+            regs,
+        });
+    }
+    let mut bases = Vec::with_capacity(n);
+    let mut regcmd_words = 0usize;
+    for jr in &job_regs {
+        bases.push(regcmd_words);
+        regcmd_words += align_up(jr.regs.len() + PC_CHAIN_TAIL_QWORDS, 2);
+    }
+    let mut regcmd_buf = dev.alloc(regcmd_words.max(16) * 8, data_flags)?;
+    let mut tasks_buf = dev.alloc(n * std::mem::size_of::<RknpuTask>(), task_flags)?;
+    let mut words = vec![0u64; regcmd_words];
+    let tsize = std::mem::size_of::<RknpuTask>();
+    let enable = e(T_PC, PC_OPERATION_ENABLE, (6 << 1) | 1);
+    for (ji, jr) in job_regs.iter().enumerate() {
+        let base = bases[ji];
+        let regs = &jr.regs;
+        words[base..base + regs.len()].copy_from_slice(regs);
+        let tail: [u64; 4] = if ji + 1 < n {
+            let next_off = bases[ji + 1];
+            let next_addr = regcmd_buf.dma_addr() + (next_off * 8) as u64;
+            let next_len = job_regs[ji + 1].regs.len();
+            [
+                e(T_PC_REG, PC_BASE_ADDRESS, (next_addr & 0xffff_fff0) as u32),
+                e(
+                    T_PC_REG,
+                    PC_REGISTER_AMOUNTS,
+                    (div_ceil(next_len, 2) + 1) as u32,
+                ),
+                e(T_VERSION, 0, 0),
+                enable,
+            ]
+        } else {
+            [
+                e(T_PC_REG, PC_BASE_ADDRESS, 0),
+                e(T_PC_REG, PC_REGISTER_AMOUNTS, 0),
+                e(T_VERSION, 0, 0),
+                enable,
+            ]
+        };
         words[base + regs.len()..base + regs.len() + 4].copy_from_slice(&tail);
         let task = RknpuTask {
             op_idx: 1,
@@ -1053,13 +1104,10 @@ pub fn conv2d_f16(
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 (&task as *const RknpuTask) as *const u8,
-                std::mem::size_of::<RknpuTask>(),
+                tsize,
             )
         };
-        let tsize = std::mem::size_of::<RknpuTask>();
         tasks_buf.as_mut_slice()[ji * tsize..ji * tsize + bytes.len()].copy_from_slice(bytes);
-        outs.push(out_buf);
-        base += align_up(regs.len() + PC_CHAIN_TAIL_QWORDS, 2);
     }
     write_u64_slice(&mut regcmd_buf, &words);
     regcmd_buf.sync_to_device()?;
@@ -1067,15 +1115,6 @@ pub fn conv2d_f16(
 
     super::ensure_family(dev, super::FAMILY_CNA)?;
 
-    let n = jobs.len();
-    // Multi-core task split is opt-in (RSRCNN_MULTICORE=1); the single-core
-    // path is the verified one.
-    let ncores = if std::env::var("RSRCNN_MULTICORE").as_deref() == Ok("1") {
-        3
-    } else {
-        1
-    };
-    let per = div_ceil(n, ncores).max(1);
     let mut subcore = [
         RknpuSubcoreTask::default(),
         RknpuSubcoreTask::default(),
@@ -1083,19 +1122,11 @@ pub fn conv2d_f16(
         RknpuSubcoreTask::default(),
         RknpuSubcoreTask::default(),
     ];
-    let mut core_mask = 0u32;
-    for ci in 0..ncores {
-        let start = ci * per;
-        if start >= n {
-            break;
-        }
-        let count = per.min(n - start);
-        subcore[ci] = RknpuSubcoreTask {
-            task_start: start as u32,
-            task_number: count as u32,
-        };
-        core_mask |= 1 << ci;
-    }
+    subcore[0] = RknpuSubcoreTask {
+        task_start: 0,
+        task_number: n as u32,
+    };
+    let core_mask = 1u32;
     let mut submit = RknpuSubmit {
         flags: RKNPU_JOB_PC | RKNPU_JOB_BLOCK,
         timeout: 6000,
@@ -1114,30 +1145,42 @@ pub fn conv2d_f16(
     };
     dev.submit(&mut submit)?;
 
+    out_buf.sync_from_device()?;
+    let all_raw = out_buf.as_slice();
     let plane = out_h * out_w;
     let mut result = vec![0f32; s.out_c * plane];
+    let w16_all: &[u16] = if hw_out_fp16 {
+        unsafe { std::slice::from_raw_parts(all_raw.as_ptr() as *const u16, all_raw.len() / 2) }
+    } else {
+        &[]
+    };
+    let w32_all: &[u32] = if hw_out_fp16 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(all_raw.as_ptr() as *const u32, all_raw.len() / 4) }
+    };
     for (ji, j) in jobs.iter().enumerate() {
         let cj = &chan_jobs[j.chan];
-        outs[ji].sync_from_device()?;
-        let raw = outs[ji].as_slice();
-        let ows = conv_params(&cj.sub).out_width_stride;
-        for c in 0..cj.sub.out_c {
-            let c1_idx = c / unpack_c2;
-            let lane = c % unpack_c2;
+        let jr = &job_regs[ji];
+        let base_bytes = jr.out_off / if hw_out_fp16 { 2 } else { 4 };
+        let valid_c = cj.sub.out_c.min(s.out_c - cj.c0);
+        let c2 = unpack_c2;
+        for c in 0..valid_c {
+            let c1_idx = c / c2;
+            let lane = c % c2;
+            let block_base = c1_idx * jr.ows * c2 + lane;
             for r in 0..j.m {
-                for x in 0..out_w {
-                    let atom = r * out_w + x;
-                    let idx = (c1_idx * ows + atom) * unpack_c2 + lane;
-                    let v = if hw_out_fp16 {
-                        let w16 =
-                            unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u16, raw.len() / 2) };
-                        half::to_f32(w16[idx])
-                    } else {
-                        let w32 =
-                            unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u32, raw.len() / 4) };
-                        f32::from_bits(w32[idx])
-                    };
-                    result[(cj.c0 + c) * plane + (j.oy0 + r) * out_w + x] = v;
+                let src_base = base_bytes + block_base + r * out_w * c2;
+                let dst_base = (cj.c0 + c) * plane + (j.oy0 + r) * out_w;
+                let dst = &mut result[dst_base..dst_base + out_w];
+                if hw_out_fp16 {
+                    for x in 0..out_w {
+                        dst[x] = half::to_f32(w16_all[src_base + x * c2]);
+                    }
+                } else {
+                    for x in 0..out_w {
+                        dst[x] = f32::from_bits(w32_all[src_base + x * c2]);
+                    }
                 }
             }
         }
@@ -1145,14 +1188,8 @@ pub fn conv2d_f16(
     Ok(result)
 }
 
-/// Raw NPU output surface of a conv2d call (before channel/atom unpacking).
-fn pack_tile_input(
-    s: &Conv2dShape,
-    input: &[u16],
-    cj: &ChanJob,
-    oy0: usize,
-    m: usize,
-) -> Vec<u16> {
+/// Shape of the sub-convolution for one row tile of a channel block.
+fn tile_sub_shape(s: &Conv2dShape, cj: &ChanJob, oy0: usize, m: usize) -> Conv2dShape {
     let iy_min = oy0 as isize * s.stride_h as isize - s.pad_top as isize;
     let iy_max = (oy0 + m - 1) as isize * s.stride_h as isize + s.kh as isize - 1
         - s.pad_top as isize;
@@ -1164,34 +1201,91 @@ fn pack_tile_input(
     let needed_bottom = (m as isize - 1) * s.stride_h as isize + s.kh as isize
         - pad_sub_top as isize - h_sub as isize;
     let pad_sub_bottom = needed_bottom.max(0) as usize;
-    let sub = Conv2dShape {
+    Conv2dShape {
         in_h: h_sub,
         pad_top: pad_sub_top,
         pad_bottom: pad_sub_bottom,
         ..cj.sub
-    };
-    // Channel mapping: depthwise blocks map block channel i to s channel c0+i.
+    }
+}
+
+/// Pack the input slice for one tile: channel block `cj` rows [oy0, oy0+m),
+/// directly into the NPU input layout (no intermediate padded buffers).
+fn pack_tile_input(
+    s: &Conv2dShape,
+    input: &[u16],
+    cj: &ChanJob,
+    oy0: usize,
+    m: usize,
+) -> Vec<u16> {
+    let sub = tile_sub_shape(s, cj, oy0, m);
+    let p = conv_params(&sub);
+    let ih_p = sub.padded_in_h();
+    let iw_p = sub.padded_in_w();
     let dw = s.is_depthwise();
-    let mut rows = vec![0u16; sub.in_c * h_sub * s.in_w];
-    for i in 0..sub.in_c {
-        let src_ch = if dw {
-            if i < s.out_c.saturating_sub(cj.c0).min(32) {
-                cj.c0 + i
+    let valid_dw_c = s.out_c.saturating_sub(cj.c0).min(32);
+    let y_base = oy0 as isize * s.stride_h as isize - s.pad_top as isize;
+    let src_ch_of = |c: usize| -> Option<usize> {
+        if dw {
+            if c < valid_dw_c {
+                Some(cj.c0 + c)
             } else {
-                usize::MAX
+                None
             }
         } else {
-            i
-        };
-        if src_ch == usize::MAX {
-            continue;
+            Some(c)
         }
-        let src = (src_ch * s.in_h + rs) * s.in_w;
-        let dst = i * h_sub * s.in_w;
-        rows[dst..dst + h_sub * s.in_w].copy_from_slice(&input[src..src + h_sub * s.in_w]);
+    };
+    if p.use_nhwc {
+        let mut out = vec![0u16; ih_p * p.width_stride * sub.in_c];
+        for h in 0..ih_p {
+            let oy = y_base + h as isize;
+            if oy < 0 || oy >= s.in_h as isize {
+                continue;
+            }
+            for w in 0..iw_p.min(p.width_stride) {
+                let ox = w as isize - s.pad_left as isize;
+                if ox < 0 || ox >= s.in_w as isize {
+                    continue;
+                }
+                let row = ((oy as usize) * s.in_w) + ox as usize;
+                let dst = (h * p.width_stride + w) * sub.in_c;
+                for c in 0..sub.in_c {
+                    if let Some(sc) = src_ch_of(c) {
+                        out[dst + c] = input[sc * s.in_h * s.in_w + row];
+                    }
+                }
+            }
+        }
+        out
+    } else {
+        let aligned_c = align_up(sub.in_c, p.align_c);
+        let c2 = p.input_pack_c2;
+        let c1 = div_ceil(aligned_c, c2);
+        let mut out = vec![0u16; c1 * ih_p * p.width_stride * c2];
+        for h in 0..ih_p {
+            let oy = y_base + h as isize;
+            if oy < 0 || oy >= s.in_h as isize {
+                continue;
+            }
+            for w in 0..iw_p.min(p.width_stride) {
+                let ox = w as isize - s.pad_left as isize;
+                if ox < 0 || ox >= s.in_w as isize {
+                    continue;
+                }
+                let row = ((oy as usize) * s.in_w) + ox as usize;
+                for c in 0..sub.in_c {
+                    if let Some(sc) = src_ch_of(c) {
+                        let c1_idx = c / c2;
+                        let lane = c % c2;
+                        let idx = ((c1_idx * ih_p + h) * p.width_stride + w) * c2 + lane;
+                        out[idx] = input[sc * s.in_h * s.in_w + row];
+                    }
+                }
+            }
+        }
+        out
     }
-    let p = conv_params(&sub);
-    pack_input(&sub, &p, &rows)
 }
 
 /// Register program for one tile job.
@@ -1205,23 +1299,7 @@ fn make_tile_regs(
     out_dma: u64,
     hw_out_fp16: bool,
 ) -> Vec<u64> {
-    let iy_min = oy0 as isize * s.stride_h as isize - s.pad_top as isize;
-    let iy_max = (oy0 + m - 1) as isize * s.stride_h as isize + s.kh as isize - 1
-        - s.pad_top as isize;
-    let rs = iy_min.max(0) as usize;
-    let re = ((iy_max + 1).max(0) as usize).min(s.in_h);
-    let h_sub = re - rs;
-    let pad_sub_top =
-        (s.pad_top as isize - oy0 as isize * s.stride_h as isize + rs as isize) as usize;
-    let needed_bottom = (m as isize - 1) * s.stride_h as isize + s.kh as isize
-        - pad_sub_top as isize - h_sub as isize;
-    let pad_sub_bottom = needed_bottom.max(0) as usize;
-    let sub = Conv2dShape {
-        in_h: h_sub,
-        pad_top: pad_sub_top,
-        pad_bottom: pad_sub_bottom,
-        ..cj.sub
-    };
+    let sub = tile_sub_shape(s, cj, oy0, m);
     make_conv2d_regs(&sub, in_dma, wt_dma, out_dma, hw_out_fp16)
 }
 /// Raw NPU output surface of a conv2d call (before channel/atom unpacking).
