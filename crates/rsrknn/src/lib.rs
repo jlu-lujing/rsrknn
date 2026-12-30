@@ -7,7 +7,9 @@
 
 pub mod half;
 pub mod ioctl;
+pub mod onnx;
 pub mod ops;
+pub mod program;
 
 mod buffer;
 mod device;

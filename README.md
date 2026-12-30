@@ -46,4 +46,14 @@ cargo test
 - M2 continued: `ops::eltwise` (`add_f16`, `eltwise_f16` with Add/Sub/Mul/Max
   over flat fp16 arrays) and `ops::pool` (`pool_f16`: average/max/min pooling,
   kernel/stride/padding, atom-major `(H,W,8)` layout).
-- Next: conv stride/padding/groups; then M3 (ONNX import -> IR -> compiler).
+- M2 conv coverage: stride, top/right/bottom/left padding, depthwise
+  (groups == in_c == out_c), horizontal output-row tiling with a CBUF/NHWC
+  feature-grain budget (odd channel counts such as 3 need smaller tiles).
+- M3: `onnx` (dependency-free protobuf reader for ModelProto) and `program`
+  (ONNX graph -> layer list -> NPU execution). Supported ONNX ops: Conv
+  (groups 1 / depthwise, stride, pads), Clip, Add, GlobalAveragePool, Gemm
+  (transB), Reshape, plus constant folding of Shape/Gather/Unsqueeze/Concat/
+  Constant. Verified end to end on MobileNetV2-12 (1x3x224x224 -> 1x1000):
+  100 layers, top-1 identical to ONNX Runtime, cosine similarity 0.9996.
+- Next: more ONNX ops (Concat/Relu/MatMul/Softmax...), graph-level scheduling,
+  and quantized (W8A8) conv.

@@ -106,7 +106,8 @@ fn align_up(x: usize, align: usize) -> usize {
     div_ceil(x, align) * align
 }
 
-/// Shape of a single-precision-group 2D convolution (batch 1, stride 1, valid).
+/// Shape of a 2D convolution (batch 1). Supports groups = 1 and depthwise
+/// (groups == in_c == out_c).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Conv2dShape {
     pub in_c: usize,
@@ -115,15 +116,70 @@ pub struct Conv2dShape {
     pub out_c: usize,
     pub kh: usize,
     pub kw: usize,
+    pub groups: usize,
+    pub stride_h: usize,
+    pub stride_w: usize,
+    pub pad_top: usize,
+    pub pad_right: usize,
+    pub pad_bottom: usize,
+    pub pad_left: usize,
+}
+
+impl Conv2dShape {
+    /// Valid (unpadded, stride 1, groups 1) convolution.
+    pub fn valid(in_c: usize, in_h: usize, in_w: usize, out_c: usize, kh: usize, kw: usize) -> Self {
+        Self {
+            in_c,
+            in_h,
+            in_w,
+            out_c,
+            kh,
+            kw,
+            groups: 1,
+            stride_h: 1,
+            stride_w: 1,
+            pad_top: 0,
+            pad_right: 0,
+            pad_bottom: 0,
+            pad_left: 0,
+        }
+    }
+
+    pub fn padded_in_h(&self) -> usize {
+        self.in_h + self.pad_top + self.pad_bottom
+    }
+
+    pub fn padded_in_w(&self) -> usize {
+        self.in_w + self.pad_left + self.pad_right
+    }
+
+    pub fn is_depthwise(&self) -> bool {
+        self.groups > 1 && self.groups == self.in_c && self.out_c == self.in_c
+    }
+
+    pub fn out_h(&self) -> usize {
+        (self.padded_in_h() - self.kh) / self.stride_h + 1
+    }
+
+    pub fn out_w(&self) -> usize {
+        (self.padded_in_w() - self.kw) / self.stride_w + 1
+    }
+
+    pub fn weight_len(&self) -> usize {
+        self.out_c * (self.in_c / self.groups) * self.kh * self.kw
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ConvParams {
     is_spatial: bool,
+    is_depthwise: bool,
+    in_h: usize,
+    in_w: usize,
     out_h: usize,
     out_w: usize,
     align_c: usize,
-    align_out_c: usize,
+    out_channel_field: usize,
     width_stride: usize,
     out_width_stride: usize,
     input_pack_c2: usize,
@@ -139,41 +195,52 @@ fn conv_align_c(in_c: usize) -> usize {
     }
 }
 
-fn should_use_nhwc_pack(channels: usize, c2: usize) -> bool {
-    channels > 0 && (c2 / channels == 2 || (channels == 2 && c2 / channels == 4))
-}
 
 fn conv_params(s: &Conv2dShape) -> ConvParams {
+    let is_depthwise = s.is_depthwise();
     let is_spatial = s.kh != 1 || s.kw != 1;
-    let out_h = s.in_h - s.kh + 1;
-    let out_w = s.in_w - s.kw + 1;
-    let align_c = if !is_spatial && s.in_c >= 64 {
+    let in_h = s.padded_in_h();
+    let in_w = s.padded_in_w();
+    let out_h = (in_h - s.kh) / s.stride_h + 1;
+    let out_w = (in_w - s.kw) / s.stride_w + 1;
+    let align_c = if is_depthwise {
+        let bl = if s.in_c <= 1 {
+            0
+        } else {
+            usize::BITS - (s.in_c - 1).leading_zeros()
+        };
+        8.max((1usize << bl).min(32))
+    } else if !is_spatial && s.in_c >= 64 {
         32
     } else {
         conv_align_c(s.in_c)
     };
     let align_out_c = 16.max(align_up(s.out_c, 16));
-    let width_stride = align_up(s.in_w, 1.max(div_ceil(16, align_c)));
+    let out_channel_field = if is_depthwise {
+        align_up(align_out_c, 32) - 1
+    } else {
+        align_out_c - 1
+    };
+    let width_stride = align_up(in_w, 1.max(div_ceil(16, align_c)));
     let out_atoms = (out_h * out_w).max(1);
     let out_width_stride = if !is_spatial && out_atoms < 4 {
         out_atoms
     } else {
         align_up(out_atoms, 4)
     };
-    let input_pack_c2 = if s.in_c == 1 {
-        2
-    } else if s.in_c > 4 {
-        8
-    } else {
-        align_c
-    };
-    let use_nhwc = should_use_nhwc_pack(s.in_c, input_pack_c2);
+    let input_pack_c2 = if s.in_c == 1 { 2 } else { 8 };
+    let use_nhwc = !is_depthwise
+        && !(s.groups > 1 && is_spatial)
+        && s.in_c < input_pack_c2;
     ConvParams {
         is_spatial,
+        is_depthwise,
+        in_h,
+        in_w,
         out_h,
         out_w,
         align_c,
-        align_out_c,
+        out_channel_field,
         width_stride,
         out_width_stride,
         input_pack_c2,
@@ -203,12 +270,17 @@ fn dma_strides(in_h: usize, width_stride: usize, use_nhwc: bool) -> (u32, u32) {
     }
 }
 
-fn cbuf_entries(width_stride: usize, data_in_channel_aligned: usize, in_h: usize) -> u32 {
+fn cbuf_entries(
+    width_stride: usize,
+    data_in_channel_aligned: usize,
+    in_h: usize,
+    is_depthwise: bool,
+) -> u32 {
     let row_entries = 1.max(div_ceil(
         width_stride * data_in_channel_aligned,
         2 * FP16_ATOM_ELEMENTS,
     ));
-    if data_in_channel_aligned >= 16 {
+    if data_in_channel_aligned >= 16 || is_depthwise {
         row_entries as u32
     } else {
         (row_entries * in_h * 4) as u32
@@ -220,9 +292,14 @@ fn feature_grains(
     floor_grains: usize,
     use_nhwc: bool,
     is_spatial: bool,
+    is_depthwise: bool,
 ) -> u32 {
     if use_nhwc && is_spatial {
+        // NHWC spatial convs use the input tile height as FEATURE_GRAINS.
         return floor_grains as u32;
+    }
+    if is_depthwise && is_spatial {
+        return floor_grains.min(13) as u32;
     }
     let even_rows_per_two_banks = (div_ceil(2 * CBUF_BANK_SIZE, row_bytes) + 1) & !1;
     floor_grains.min(even_rows_per_two_banks) as u32
@@ -234,8 +311,9 @@ fn data_bank(
     data_in_channel_aligned: usize,
     use_nhwc: bool,
     is_spatial: bool,
+    is_depthwise: bool,
 ) -> u32 {
-    if is_spatial && use_nhwc {
+    if is_spatial && (use_nhwc || is_depthwise) {
         return (RK_CBUF_BANKS - 1) as u32;
     }
     let bytes = width_stride * feature_grains as usize * data_in_channel_aligned * FP16_BYTES;
@@ -253,25 +331,46 @@ pub fn make_conv2d_regs(
     let p = conv_params(s);
     let data_in_channel_aligned = align_up(s.in_c, p.align_c);
     let weight_bytes_per_kernel = s.kh * s.kw * data_in_channel_aligned * FP16_BYTES;
-    let weight_total_bytes = weight_bytes_per_kernel * s.out_c;
-    let feature_grains = feature_grains(
+    let weight_total_bytes = if p.is_depthwise {
+        weight_bytes_per_kernel
+    } else {
+        weight_bytes_per_kernel * s.out_c
+    };
+    let mut feature_grains = feature_grains(
         p.width_stride * data_in_channel_aligned * FP16_BYTES,
-        s.in_h + s.kh,
+        if p.use_nhwc { p.in_h } else { p.in_h + s.kh },
         p.use_nhwc,
         p.is_spatial,
+        p.is_depthwise,
     );
+    if !p.is_spatial {
+        feature_grains = feature_grains.max(52);
+    }
     let data_bank = data_bank(
         p.width_stride,
         feature_grains,
         data_in_channel_aligned,
         p.use_nhwc,
         p.is_spatial,
+        p.is_depthwise,
+    )
+    .max(
+        div_ceil(
+            p.width_stride * data_in_channel_aligned * FP16_BYTES * p.in_h,
+            CBUF_BANK_SIZE,
+        )
+        .clamp(1, RK_CBUF_BANKS - 1) as u32,
     );
-    let out_channel_field = (p.align_out_c - 1) as u32;
-    let effective_align_out = p.align_out_c;
+    let out_channel_field = p.out_channel_field as u32;
+    let effective_align_out = p.out_channel_field + 1;
     let out_precision: u32 = if hw_out_fp16 { 2 } else { 5 };
     let size_e: u32 = if hw_out_fp16 { 1 } else { 3 };
-    let cvt_channel_mask = if p.use_nhwc {
+    let bs_size_e: u32 = if p.is_depthwise { 3 } else { size_e };
+    let cvt_channel_mask = if s.in_c == 1 && !p.is_depthwise {
+        65535u32
+    } else if !p.is_depthwise && s.groups == 1 {
+        0u32
+    } else if p.use_nhwc {
         (1u32 << s.in_c) - 1
     } else {
         (p.input_pack_c2 as u32) - 1
@@ -281,22 +380,23 @@ pub fn make_conv2d_regs(
     } else {
         0
     };
+    let conv_mode = if p.is_depthwise { 3u32 } else { 0 };
     let out_h = p.out_h as u32;
     let out_w = p.out_w as u32;
-    let (line_stride, surf_stride) = dma_strides(s.in_h, p.width_stride, p.use_nhwc);
+    let (line_stride, surf_stride) = dma_strides(p.in_h, p.width_stride, p.use_nhwc);
 
     vec![
         e(T_DPU, DPU_S_POINTER, (1 << 3) | (1 << 2) | (1 << 1)),
         e(T_RDMA, RDMA_S_POINTER, 0),
         e(T_RDMA, RDMA_ERDMA_CFG, 0),
         e(T_RDMA, RDMA_FEATURE_MODE_CFG, 0),
-        e(T_CNA, CNA_CONV_CON1, (2 << 4) | (2 << 7) | conv_con1_extra),
+        e(T_CNA, CNA_CONV_CON1, (2 << 4) | (2 << 7) | conv_con1_extra | conv_mode),
         e(T_CNA, CNA_CONV_CON2, feature_grains << 4),
-        e(T_CNA, CNA_CONV_CON3, (1 << 3) | 1),
+        e(T_CNA, CNA_CONV_CON3, ((s.stride_h as u32) << 3) | (s.stride_w as u32)),
         e(
             T_CNA,
             CNA_DATA_SIZE0,
-            ((p.width_stride as u32) << 16) | s.in_h as u32,
+            ((p.width_stride as u32) << 16) | p.in_h as u32,
         ),
         e(
             T_CNA,
@@ -310,7 +410,9 @@ pub fn make_conv2d_regs(
         e(
             T_CNA,
             CNA_WEIGHT_SIZE2,
-            ((s.kw as u32) << 24) | ((s.kh as u32) << 16) | s.out_c as u32,
+            ((s.kw as u32) << 24)
+                | ((s.kh as u32) << 16)
+                | if p.is_depthwise { 1 } else { s.out_c as u32 },
         ),
         e(
             T_CNA,
@@ -320,7 +422,7 @@ pub fn make_conv2d_regs(
         e(
             T_CNA,
             CNA_CBUF_CON1,
-            cbuf_entries(p.width_stride, data_in_channel_aligned, s.in_h),
+            cbuf_entries(p.width_stride, data_in_channel_aligned, p.in_h, p.is_depthwise),
         ),
         e(
             T_CNA,
@@ -335,11 +437,15 @@ pub fn make_conv2d_regs(
         e(T_CNA, CNA_DMA_CON0, (15 << 16) | 15),
         e(T_CNA, CNA_DMA_CON1, line_stride),
         e(T_CNA, CNA_DMA_CON2, surf_stride),
-        e(T_CNA, CNA_FC_DATA_SIZE0, ((s.in_w as u32) << 16) | s.in_h as u32),
+        e(T_CNA, CNA_FC_DATA_SIZE0, ((p.in_w as u32) << 16) | p.in_h as u32),
         e(T_CNA, CNA_FC_DATA_SIZE1, data_in_channel_aligned as u32),
         e(T_CNA, CNA_DCOMP_ADDR0, wt_dma as u32),
         e(T_CNA, CNA_CVT_CON5, cvt_channel_mask),
-        e(T_CORE, CORE_MISC_CFG, (2 << 8) | (p.is_spatial as u32)),
+        e(
+            T_CORE,
+            CORE_MISC_CFG,
+            (2 << 8) | ((p.is_depthwise as u32) << 1) | (p.is_spatial as u32),
+        ),
         e(
             T_CORE,
             CORE_DATAOUT_SIZE_0,
@@ -347,7 +453,11 @@ pub fn make_conv2d_regs(
         ),
         e(T_CORE, CORE_DATAOUT_SIZE_1, out_channel_field),
         e(T_CORE, CORE_RESERVED_3030, 0),
-        e(T_DPU, DPU_FEATURE_MODE_CFG, (15 << 5) | (2 << 1)),
+        e(
+            T_DPU,
+            DPU_FEATURE_MODE_CFG,
+            (15 << 5) | ((3 * p.is_depthwise as u32) << 3) | (2 << 1),
+        ),
         e(
             T_DPU,
             DPU_DATA_FORMAT,
@@ -367,7 +477,7 @@ pub fn make_conv2d_regs(
         e(
             T_DPU,
             DPU_BS_OW_CFG,
-            (size_e << 8) | (size_e << 5) | (size_e << 2) | (1 << 1),
+            (bs_size_e << 8) | (bs_size_e << 5) | (bs_size_e << 2) | (1 << 1),
         ),
         e(T_DPU, DPU_WDMA_SIZE_0, out_channel_field),
         e(T_DPU, DPU_WDMA_SIZE_1, ((out_h - 1) << 16) | (out_w - 1)),
@@ -437,13 +547,24 @@ fn write_u64_slice(buf: &mut crate::buffer::Buffer, data: &[u64]) {
 }
 
 fn pack_input(s: &Conv2dShape, p: &ConvParams, input: &[u16]) -> Vec<u16> {
+    // Pad the NCHW input on the CPU side (zero padding).
+    let ih = p.in_h;
+    let iw = p.in_w;
+    let mut padded = vec![0u16; s.in_c * ih * iw];
+    for c in 0..s.in_c {
+        for h in 0..s.in_h {
+            let src = (c * s.in_h + h) * s.in_w;
+            let dst = (c * ih + h + s.pad_top) * iw + s.pad_left;
+            padded[dst..dst + s.in_w].copy_from_slice(&input[src..src + s.in_w]);
+        }
+    }
     if p.use_nhwc {
-        let mut out = vec![0u16; s.in_h * p.width_stride * s.in_c];
+        let mut out = vec![0u16; ih * p.width_stride * s.in_c];
         for c in 0..s.in_c {
-            for h in 0..s.in_h {
-                for w in 0..s.in_w {
+            for h in 0..ih {
+                for w in 0..iw {
                     out[(h * p.width_stride + w) * s.in_c + c] =
-                        input[(c * s.in_h + h) * s.in_w + w];
+                        padded[(c * ih + h) * iw + w];
                 }
             }
         }
@@ -452,14 +573,14 @@ fn pack_input(s: &Conv2dShape, p: &ConvParams, input: &[u16]) -> Vec<u16> {
         let aligned_c = align_up(s.in_c, p.align_c);
         let c2 = p.input_pack_c2;
         let c1 = div_ceil(aligned_c, c2);
-        let mut out = vec![0u16; c1 * s.in_h * p.width_stride * c2];
+        let mut out = vec![0u16; c1 * ih * p.width_stride * c2];
         for c in 0..s.in_c {
             let c1_idx = c / c2;
             let lane = c % c2;
-            for h in 0..s.in_h {
-                for w in 0..s.in_w {
-                    let idx = ((c1_idx * s.in_h + h) * p.width_stride + w) * c2 + lane;
-                    out[idx] = input[(c * s.in_h + h) * s.in_w + w];
+            for h in 0..ih {
+                for w in 0..iw {
+                    let idx = ((c1_idx * ih + h) * p.width_stride + w) * c2 + lane;
+                    out[idx] = padded[(c * ih + h) * iw + w];
                 }
             }
         }
@@ -469,6 +590,20 @@ fn pack_input(s: &Conv2dShape, p: &ConvParams, input: &[u16]) -> Vec<u16> {
 
 fn pack_weights(s: &Conv2dShape, p: &ConvParams, weight: &[u16]) -> Vec<u16> {
     let aligned_in_c = p.align_c * div_ceil(s.in_c, p.align_c);
+    if p.is_depthwise {
+        // Depthwise: [kh][kw][aligned_in_c]
+        let mut out = vec![0u16; s.kh * s.kw * aligned_in_c];
+        for c in 0..s.out_c.min(s.in_c) {
+            for i in 0..s.kh {
+                for j in 0..s.kw {
+                    out[(i * s.kw + j) * aligned_in_c + c] =
+                        weight[(c * s.kh + i) * s.kw + j];
+                }
+            }
+        }
+        return out;
+    }
+    let in_per_oc = s.in_c; // groups == 1
     let pack_out_c = s.out_c;
     let ic_group = if aligned_in_c >= 32 && aligned_in_c % 32 == 0 {
         32
@@ -478,8 +613,8 @@ fn pack_weights(s: &Conv2dShape, p: &ConvParams, weight: &[u16]) -> Vec<u16> {
     // padded[oc][ic][kh][kw]
     let mut padded = vec![0u16; pack_out_c * aligned_in_c * s.kh * s.kw];
     for oc in 0..s.out_c {
-        for ic in 0..s.in_c {
-            let src = (oc * s.in_c + ic) * s.kh * s.kw;
+        for ic in 0..in_per_oc {
+            let src = (oc * in_per_oc + ic) * s.kh * s.kw;
             let dst = (oc * aligned_in_c + ic) * s.kh * s.kw;
             padded[dst..dst + s.kh * s.kw].copy_from_slice(&weight[src..src + s.kh * s.kw]);
         }
@@ -533,9 +668,12 @@ pub fn conv2d_f16_raw(
     weight: &[u16],
 ) -> io::Result<Conv2dRaw> {
     assert_eq!(input.len(), s.in_c * s.in_h * s.in_w);
-    assert_eq!(weight.len(), s.out_c * s.in_c * s.kh * s.kw);
+    assert_eq!(weight.len(), s.weight_len());
     let pg = conv_params(&s);
-    let hw_out_fp16 = pg.is_spatial || s.out_c >= 128 || pg.out_width_stride > RK_MAX_CONV_FLAT_STRIDE;
+    let hw_out_fp16 = pg.is_spatial
+        || pg.is_depthwise
+        || s.out_c >= 128
+        || pg.out_width_stride > RK_MAX_CONV_FLAT_STRIDE;
 
     let unpack_c2 = if hw_out_fp16 {
         FP16_ATOM_ELEMENTS / FP16_BYTES
@@ -543,7 +681,7 @@ pub fn conv2d_f16_raw(
         FP16_ATOM_ELEMENTS / FP32_BYTES
     };
     let elem_bytes = if hw_out_fp16 { FP16_BYTES } else { FP32_BYTES };
-    let out_c1 = div_ceil(pg.align_out_c, unpack_c2);
+    let out_c1 = div_ceil(pg.out_channel_field + 1, unpack_c2);
     let raw_elems = out_c1 * pg.out_width_stride * unpack_c2;
     let raw_bytes = raw_elems * elem_bytes;
 
@@ -562,17 +700,21 @@ pub fn conv2d_f16_raw(
     write_u16_slice(&mut input_buf, &packed_input);
     input_buf.sync_to_device()?;
 
-    let oc_tiles = div_ceil(s.out_c, 16);
-    let weight_per_oc = s.in_c * s.kh * s.kw;
+    let oc_tiles = if pg.is_depthwise { 1 } else { div_ceil(s.out_c, 16) };
+    let weight_per_oc = (s.in_c / s.groups) * s.kh * s.kw;
     for t in 0..oc_tiles {
         let oc0 = t * 16;
-        let oc_tile = 16.min(s.out_c - oc0);
+        let oc_tile = if pg.is_depthwise { s.out_c } else { 16.min(s.out_c - oc0) };
         let ts = Conv2dShape {
             out_c: oc_tile,
             ..s
         };
         let p = conv_params(&ts);
-        let w_slice = &weight[oc0 * weight_per_oc..(oc0 + oc_tile) * weight_per_oc];
+        let w_slice = if pg.is_depthwise {
+            weight
+        } else {
+            &weight[oc0 * weight_per_oc..(oc0 + oc_tile) * weight_per_oc]
+        };
         let packed_weight = pack_weights(&ts, &p, w_slice);
 
         let mut weight_buf = dev.alloc(packed_weight.len() * FP16_BYTES, data_flags)?;
@@ -666,7 +808,7 @@ pub fn conv2d_f16_raw(
         out_h: pg.out_h,
         out_w: pg.out_w,
         out_width_stride: pg.out_width_stride,
-        align_out_c: pg.align_out_c,
+        align_out_c: pg.out_channel_field + 1,
         unpack_c2,
         data,
     })
@@ -693,18 +835,134 @@ impl Conv2dRaw {
     }
 }
 
-/// FP16 Conv2D (batch 1, groups 1, stride 1, valid padding) on the NPU.
+/// FP16 Conv2D (batch 1, groups 1 or depthwise) on the NPU.
 ///
 /// `input` is `[in_c][in_h][in_w]` binary16 bits, `weight` is
-/// `[out_c][in_c][kh][kw]` binary16 bits. Returns `[out_c][out_h][out_w]`
+/// `[out_c][in_c/groups][kh][kw]` binary16 bits. Returns `[out_c][out_h][out_w]`
 /// as `f32` (values are the hardware result, fp16-rounded when the NPU writes
-/// fp16).
+/// fp16). Large outputs are split into horizontal output-row tiles.
 pub fn conv2d_f16(
     dev: &Device,
     s: Conv2dShape,
     input: &[u16],
     weight: &[u16],
 ) -> io::Result<Vec<f32>> {
-    let raw = conv2d_f16_raw(dev, s, input, weight)?;
-    Ok(raw.unpack(s.out_c))
+    let out_h = s.out_h();
+    let out_w = s.out_w();
+    // Depthwise convolutions run in 32-channel blocks (independent channels).
+    if s.is_depthwise() && s.out_c > 32 {
+        let mut result = vec![0f32; s.out_c * out_h * out_w];
+        let w_per_oc = s.kh * s.kw;
+        let mut c0 = 0usize;
+        while c0 < s.out_c {
+            let blk = 32.min(s.out_c - c0);
+            let hw = blk.max(32);
+            let mut sub_input = vec![0u16; hw * s.in_h * s.in_w];
+            for i in 0..blk {
+                let src = (c0 + i) * s.in_h * s.in_w;
+                let dst = i * s.in_h * s.in_w;
+                sub_input[dst..dst + s.in_h * s.in_w]
+                    .copy_from_slice(&input[src..src + s.in_h * s.in_w]);
+            }
+            let mut sub_weight = vec![0u16; hw * w_per_oc];
+            for i in 0..blk {
+                let src = (c0 + i) * w_per_oc;
+                sub_weight[i * w_per_oc..(i + 1) * w_per_oc]
+                    .copy_from_slice(&weight[src..src + w_per_oc]);
+            }
+            let sub = Conv2dShape {
+                in_c: hw,
+                out_c: hw,
+                groups: hw,
+                ..s
+            };
+            let r = conv2d_f16(dev, sub, &sub_input, &sub_weight)?;
+            let plane = out_h * out_w;
+            for i in 0..blk {
+                let dst = (c0 + i) * plane;
+                result[dst..dst + plane].copy_from_slice(&r[i * plane..(i + 1) * plane]);
+            }
+            c0 += blk;
+        }
+        return Ok(result);
+    }
+    let tile = tile_out_rows(&s);
+    if tile >= out_h {
+        let raw = conv2d_f16_raw(dev, s, input, weight)?;
+        return Ok(raw.unpack(s.out_c));
+    }
+    let mut result = vec![0f32; s.out_c * out_h * out_w];
+    let mut oy0 = 0usize;
+    while oy0 < out_h {
+        let oy1 = (oy0 + tile).min(out_h);
+        let iy_min = oy0 as isize * s.stride_h as isize - s.pad_top as isize;
+        let iy_max = (oy1 as isize - 1) * s.stride_h as isize + s.kh as isize - 1
+            - s.pad_top as isize;
+        let rs = iy_min.max(0) as usize;
+        let re = ((iy_max + 1).max(0) as usize).min(s.in_h);
+        let h_sub = re - rs;
+        let mut sub_input = vec![0u16; s.in_c * h_sub * s.in_w];
+        for c in 0..s.in_c {
+            let src = (c * s.in_h + rs) * s.in_w;
+            let dst = c * h_sub * s.in_w;
+            sub_input[dst..dst + h_sub * s.in_w]
+                .copy_from_slice(&input[src..src + h_sub * s.in_w]);
+        }
+        let pad_sub_top = (s.pad_top as isize - oy0 as isize * s.stride_h as isize
+            + rs as isize) as usize;
+        let m = oy1 - oy0;
+        let needed_bottom = (m as isize - 1) * s.stride_h as isize + s.kh as isize
+            - pad_sub_top as isize
+            - h_sub as isize;
+        let pad_sub_bottom = needed_bottom.max(0) as usize;
+        let sub = Conv2dShape {
+            in_h: h_sub,
+            pad_top: pad_sub_top,
+            pad_bottom: pad_sub_bottom,
+            ..s
+        };
+        let raw = conv2d_f16_raw(dev, sub, &sub_input, weight)?;
+        let tile_out = raw.unpack(s.out_c);
+        for c in 0..s.out_c {
+            for r in 0..m {
+                let src = (c * m + r) * out_w;
+                let dst = (c * out_h + oy0 + r) * out_w;
+                result[dst..dst + out_w].copy_from_slice(&tile_out[src..src + out_w]);
+            }
+        }
+        oy0 = oy1;
+    }
+    Ok(result)
+}
+
+/// Number of output rows processed per conv task, bounded by the CBUF data
+/// budget, FEATURE_GRAINS field range and the output surface size.
+fn tile_out_rows(s: &Conv2dShape) -> usize {
+    let p = conv_params(s);
+    let out_h = p.out_h;
+    let out_w = p.out_w;
+    let aligned = align_up(s.in_c, p.align_c);
+    let row_bytes = p.width_stride * aligned * FP16_BYTES;
+    // CBUF: at most 11 data banks; padded input tile height = (rows-1)*stride + kh
+    let max_in_h = (11 * CBUF_BANK_SIZE / row_bytes.max(1)).max(s.kh);
+    let mut max_rows = ((max_in_h.saturating_sub(s.kh)) / s.stride_h.max(1) + 1).max(1);
+    if p.use_nhwc {
+        // NHWC spatial path: keep the input tile height (FEATURE_GRAINS) within
+        // a budget that depends on the channel count (empirical: odd channel
+        // counts such as 3 need smaller tiles).
+        let grain_budget: usize = match s.in_c {
+            3 => 17,
+            _ => 34,
+        };
+        let r = ((grain_budget.saturating_sub(s.kh)) / s.stride_h.max(1) + 1).max(1);
+        max_rows = max_rows.min(r);
+    }
+    // bound the output surface atoms per task
+    max_rows = max_rows.min((4096 / out_w.max(1)).max(1));
+    max_rows = max_rows.clamp(1, 32);
+    if out_h <= max_rows {
+        out_h
+    } else {
+        max_rows
+    }
 }
