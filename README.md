@@ -43,4 +43,7 @@ cargo test
   stride 1, valid padding), any kernel size, CNA/CORE/DPU register program,
   input/weight packing, 16-channel output tiling. Tested against a scalar
   reference (max_diff 0) for 1x1 / 3x3 / 5x5 / 3x5, in_c 4..64, out_c 16..48.
-- Next: pooling, elementwise add, more conv variants (stride/padding/groups).
+- M2 continued: `ops::eltwise` (`add_f16`, `eltwise_f16` with Add/Sub/Mul/Max
+  over flat fp16 arrays) and `ops::pool` (`pool_f16`: average/max/min pooling,
+  kernel/stride/padding, atom-major `(H,W,8)` layout).
+- Next: conv stride/padding/groups; then M3 (ONNX import -> IR -> compiler).
