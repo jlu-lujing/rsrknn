@@ -1068,7 +1068,14 @@ pub fn conv2d_f16(
     super::ensure_family(dev, super::FAMILY_CNA)?;
 
     let n = jobs.len();
-    let per = div_ceil(n, 3).max(1);
+    // Multi-core task split is opt-in (RSRCNN_MULTICORE=1); the single-core
+    // path is the verified one.
+    let ncores = if std::env::var("RSRCNN_MULTICORE").as_deref() == Ok("1") {
+        3
+    } else {
+        1
+    };
+    let per = div_ceil(n, ncores).max(1);
     let mut subcore = [
         RknpuSubcoreTask::default(),
         RknpuSubcoreTask::default(),
@@ -1077,7 +1084,7 @@ pub fn conv2d_f16(
         RknpuSubcoreTask::default(),
     ];
     let mut core_mask = 0u32;
-    for ci in 0..3 {
+    for ci in 0..ncores {
         let start = ci * per;
         if start >= n {
             break;
