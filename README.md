@@ -35,4 +35,8 @@ cargo test
 - M0 (device layer): `DRM_IOCTL_VERSION`, `RKNPU_GET_DRV_VERSION` (0.9.8),
   `RKNPU_GET_HW_VERSION`, `RKNPU_GET_IOMMU_EN`, `RKNPU_GET_FREQ`, memory
   create/map/mmap/sync/destroy, reset; `submit` wrapper present.
-- Next: M1 — run an int8 GEMM register program through this layer.
+- M1 (first NPU kernel): `ops::gemm::gemm_f16` — fp16 A (m×k) × fp16 B (k×n) →
+  fp32 C (m×n) via CNA/CORE/DPU with a PC-chained register program. Tested
+  against a scalar reference (max_diff 0 on shapes up to 128×64×64 including
+  non-multiples of 32).
+- Next: M2 — conv2d / pooling / elementwise kernels.

@@ -1,8 +1,12 @@
 use rsrknn::ioctl::*;
 use rsrknn::Device;
 
+/// Tests share one NPU device: serialize them (cargo runs tests in parallel).
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn detect_device() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = Device::open_default().expect("open rknpu device");
     let info = dev.info().expect("device info");
     println!("{info:#?}");
@@ -13,6 +17,7 @@ fn detect_device() {
 
 #[test]
 fn buffer_roundtrip() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = Device::open_default().expect("open rknpu device");
     // Cacheable + IOMMU is the layout the vendor kernel driver syncs cleanly.
     let mut buf = dev
@@ -46,6 +51,7 @@ fn buffer_roundtrip() {
 
 #[test]
 fn flags_matrix() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = Device::open_default().expect("open rknpu device");
     let cases: &[(&str, u32)] = &[
         ("non_cacheable", RKNPU_MEM_NON_CACHEABLE),
@@ -85,6 +91,7 @@ fn flags_matrix() {
 
 #[test]
 fn actions() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = Device::open_default().expect("open rknpu device");
     println!("driver_version = {}", dev.driver_version().unwrap());
     println!("hw_version = {:#x}", dev.hw_version().unwrap());

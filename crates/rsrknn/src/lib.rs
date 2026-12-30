@@ -5,7 +5,9 @@
 //! the stack: device/memory/job submission now, NPU kernels and an ONNX-to-NPU
 //! compiler on top of it.
 
+pub mod half;
 pub mod ioctl;
+pub mod ops;
 
 mod buffer;
 mod device;
