@@ -70,7 +70,10 @@ fn mobilenetv2_compile() {
                 }
             }
             rsrknn::program::LayerOp::Clip { .. } => "clip",
-            rsrknn::program::LayerOp::Add => "add",
+            rsrknn::program::LayerOp::Eltwise { .. } => "eltwise",
+            rsrknn::program::LayerOp::MaxPool { .. } => "maxpool",
+            rsrknn::program::LayerOp::Concat { .. } => "concat",
+            rsrknn::program::LayerOp::Cpu { .. } => "cpu",
             rsrknn::program::LayerOp::GlobalAveragePool => "gap",
             rsrknn::program::LayerOp::Gemm { .. } => "gemm",
             rsrknn::program::LayerOp::Reshape { .. } => "reshape",

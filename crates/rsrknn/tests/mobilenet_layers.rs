@@ -65,7 +65,10 @@ fn compare_layers() {
             let opname = match &layer.op {
                 LayerOp::Conv { .. } => "conv",
                 LayerOp::Clip { .. } => "clip",
-                LayerOp::Add => "add",
+                LayerOp::Eltwise { .. } => "eltwise",
+                LayerOp::MaxPool { .. } => "maxpool",
+                LayerOp::Concat { .. } => "concat",
+                LayerOp::Cpu { .. } => "cpu",
                 LayerOp::GlobalAveragePool => "gap",
                 LayerOp::Gemm { .. } => "gemm",
                 LayerOp::Reshape { .. } => "reshape",

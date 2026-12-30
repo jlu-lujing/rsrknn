@@ -51,9 +51,14 @@ cargo test
   feature-grain budget (odd channel counts such as 3 need smaller tiles).
 - M3: `onnx` (dependency-free protobuf reader for ModelProto) and `program`
   (ONNX graph -> layer list -> NPU execution). Supported ONNX ops: Conv
-  (groups 1 / depthwise, stride, pads), Clip, Add, GlobalAveragePool, Gemm
-  (transB), Reshape, plus constant folding of Shape/Gather/Unsqueeze/Concat/
-  Constant. Verified end to end on MobileNetV2-12 (1x3x224x224 -> 1x1000):
-  100 layers, top-1 identical to ONNX Runtime, cosine similarity 0.9996.
+  (groups 1 / depthwise, stride, pads), Clip, Relu, Add, Sub, Mul, Max,
+  MaxPool, GlobalAveragePool, Concat, Gemm (transB), MatMul, Reshape,
+  Transpose, Sigmoid, Softmax, LeakyRelu, Sqrt, Exp, Abs, Neg, ReduceMean,
+  ReduceSum, plus constant folding of Shape/Gather/Unsqueeze/Concat/Constant.
+  Verified end to end on MobileNetV2-12 (1x3x224x224 -> 1x1000): 100 layers,
+  top-1 identical to ONNX Runtime, cosine similarity 0.9996; and on a
+  synthetic op-chain model (conv/relu/maxpool/concat/sigmoid/transpose/
+  reduce/matmul/softmax/mul/sub/leakyrelu/reduce-sum/reshape/gemm) with every
+  intermediate within 0.003 of ONNX Runtime.
 - Next: more ONNX ops (Concat/Relu/MatMul/Softmax...), graph-level scheduling,
   and quantized (W8A8) conv.

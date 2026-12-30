@@ -9,8 +9,9 @@ use crate::half::{from_f32, to_f32};
 use crate::onnx::{Attr, Model, Tensor as OnnxTensor, ValueInfo};
 use crate::ops::conv::{conv2d_f16, Conv2dShape};
 use crate::ops::eltwise::{eltwise_f16, EltwiseOp};
+use crate::ops::pool::{pool_f16, PoolMethod};
 use crate::ops::gemm::gemm_f16;
-use crate::ops::pool::{pool_f16, PoolMethod, PoolShape};
+use crate::ops::pool::PoolShape;
 
 /// Runtime tensor: fp32 values with ONNX-style dims (batch included).
 #[derive(Debug, Clone)]
@@ -36,8 +37,10 @@ pub enum LayerOp {
         min: f32,
         max: f32,
     },
-    Add,
+    Eltwise { op: EltwiseOp },
     GlobalAveragePool,
+    MaxPool { shape: PoolShape },
+    Concat { axis: usize },
     Gemm {
         k: usize,
         n: usize,
@@ -46,9 +49,26 @@ pub enum LayerOp {
         alpha: f32,
         beta: f32,
     },
-    Reshape {
-        dims: Vec<usize>,
-    },
+    Reshape { dims: Vec<usize> },
+    Cpu { kind: CpuOp },
+}
+
+/// CPU-side elementwise / shape ops (fp32).
+#[derive(Debug, Clone)]
+pub enum CpuOp {
+    Sigmoid,
+    Softmax { axis: usize },
+    LeakyRelu { alpha: f32 },
+    Sqrt,
+    Exp,
+    Abs,
+    Neg,
+    MaxEl,
+    Transpose { perm: Vec<usize> },
+    ReduceMean { axes: Vec<usize>, keepdims: bool },
+    ReduceSum { axes: Vec<usize>, keepdims: bool },
+    MatMul,
+    MatMulW { b: Vec<f32>, k: usize, n: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +86,7 @@ pub struct Program {
     pub output_name: String,
     pub output_dims: Vec<usize>,
     pub shapes: HashMap<String, Vec<usize>>,
+    pub initializers: HashMap<String, OnnxTensor>,
 }
 
 fn err(msg: impl Into<String>) -> io::Error {
@@ -219,15 +240,23 @@ impl<'a> Compiler<'a> {
                 );
                 self.shapes.insert(out0, dims);
             }
-            "Concat" => {
+            "Concat"
+                if node
+                    .inputs
+                    .iter()
+                    .all(|n| self.consts.contains_key(n) || self.graph.initializers.contains_key(n)) =>
+            {
                 let axis = node.attr_int("axis").unwrap_or(0) as usize;
                 let mut vals = Vec::new();
                 let mut dims: Option<Vec<usize>> = None;
                 for inp in &node.inputs {
                     let c = self.const_val(inp)?;
                     vals.extend(c.vals);
-                    let d = dims.get_or_insert_with(|| c.dims.clone());
-                    d[axis] += c.dims[axis];
+                    if dims.is_none() {
+                        dims = Some(c.dims.clone());
+                    } else {
+                        dims.as_mut().unwrap()[axis] += c.dims[axis];
+                    }
                 }
                 let dims = dims.ok_or_else(|| err("Concat without inputs"))?;
                 self.consts.insert(
@@ -372,7 +401,7 @@ impl<'a> Compiler<'a> {
                     d,
                 );
             }
-            "Add" | "Sub" | "Mul" | "Max" => {
+            "Add" | "Sub" | "Mul" => {
                 let da = self.dims(&node.inputs[0])?;
                 let db = self.dims(&node.inputs[1])?;
                 if da != db {
@@ -382,17 +411,273 @@ impl<'a> Compiler<'a> {
                     )));
                 }
                 let op = match node.op_type.as_str() {
-                    "Add" => LayerOp::Add,
-                    other => {
-                        return Err(err(format!("{other} {}: unsupported", node.name)));
-                    }
+                    "Add" => EltwiseOp::Add,
+                    "Sub" => EltwiseOp::Sub,
+                    _ => EltwiseOp::Mul,
                 };
                 self.emit(
-                    op,
+                    LayerOp::Eltwise { op },
                     vec![node.inputs[0].clone(), node.inputs[1].clone()],
                     out0,
                     da,
                 );
+            }
+            "Max" => {
+                let da = self.dims(&node.inputs[0])?;
+                let db = self.dims(&node.inputs[1])?;
+                if da != db {
+                    return Err(err(format!(
+                        "Max {}: broadcast {:?} vs {:?} unsupported",
+                        node.name, da, db
+                    )));
+                }
+                self.emit(
+                    LayerOp::Cpu { kind: CpuOp::MaxEl },
+                    vec![node.inputs[0].clone(), node.inputs[1].clone()],
+                    out0,
+                    da,
+                );
+            }
+            "Relu" => {
+                let d = self.dims(&node.inputs[0])?;
+                self.emit(
+                    LayerOp::Clip {
+                        min: 0.0,
+                        max: f32::INFINITY,
+                    },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    d,
+                );
+            }
+            "LeakyRelu" => {
+                let alpha = node.attr_float("alpha").unwrap_or(0.01);
+                let d = self.dims(&node.inputs[0])?;
+                self.emit(
+                    LayerOp::Cpu {
+                        kind: CpuOp::LeakyRelu { alpha },
+                    },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    d,
+                );
+            }
+            "Sigmoid" | "Sqrt" | "Exp" | "Abs" | "Neg" => {
+                let d = self.dims(&node.inputs[0])?;
+                let kind = match node.op_type.as_str() {
+                    "Sigmoid" => CpuOp::Sigmoid,
+                    "Sqrt" => CpuOp::Sqrt,
+                    "Exp" => CpuOp::Exp,
+                    "Abs" => CpuOp::Abs,
+                    _ => CpuOp::Neg,
+                };
+                self.emit(
+                    LayerOp::Cpu { kind },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    d,
+                );
+            }
+            "Softmax" => {
+                let axis = node.attr_int("axis").unwrap_or(-1) as i64;
+                let d = self.dims(&node.inputs[0])?;
+                let rank = d.len();
+                let axis = if axis < 0 { rank as i64 + axis } else { axis } as usize;
+                self.emit(
+                    LayerOp::Cpu {
+                        kind: CpuOp::Softmax { axis },
+                    },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    d,
+                );
+            }
+            "MaxPool" => {
+                let xd = self.dims(&node.inputs[0])?;
+                if xd.len() != 4 || xd[0] != 1 {
+                    return Err(err(format!("MaxPool {}: bad dims {:?}", node.name, xd)));
+                }
+                let kernel: Vec<usize> = node
+                    .attr_ints("kernel_shape")
+                    .map(|k| k.iter().map(|&x| x as usize).collect())
+                    .ok_or_else(|| err(format!("MaxPool {}: no kernel_shape", node.name)))?;
+                let strides: Vec<usize> = node
+                    .attr_ints("strides")
+                    .map(|k| k.iter().map(|&x| x as usize).collect())
+                    .unwrap_or_else(|| vec![1, 1]);
+                let pads: Vec<usize> = node
+                    .attr_ints("pads")
+                    .map(|p| p.iter().map(|&x| x as usize).collect())
+                    .unwrap_or_else(|| vec![0, 0, 0, 0]);
+                let shape = PoolShape {
+                    in_h: xd[2],
+                    in_w: xd[3],
+                    channels: 8,
+                    out_h: (xd[2] + pads[0] + pads[2] - kernel[0]) / strides[0] + 1,
+                    out_w: (xd[3] + pads[1] + pads[3] - kernel[1]) / strides[1] + 1,
+                    kernel_h: kernel[0],
+                    kernel_w: kernel[1],
+                    stride_h: strides[0],
+                    stride_w: strides[1],
+                    padding: (pads[0], pads[1], pads[2], pads[3]),
+                };
+                self.emit(
+                    LayerOp::MaxPool { shape },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    vec![1, xd[1], shape.out_h, shape.out_w],
+                );
+            }
+            "Concat" => {
+                let axis = node.attr_int("axis").unwrap_or(0) as usize;
+                let mut dims: Option<Vec<usize>> = None;
+                for inp in &node.inputs {
+                    let d = self.dims(inp)?;
+                    if dims.is_none() {
+                        dims = Some(d);
+                    } else {
+                        dims.as_mut().unwrap()[axis] += d[axis];
+                    }
+                }
+                let dims = dims.ok_or_else(|| err("Concat without inputs"))?;
+                self.emit(
+                    LayerOp::Concat { axis },
+                    node.inputs.clone(),
+                    out0,
+                    dims,
+                );
+            }
+            "Transpose" => {
+                let d = self.dims(&node.inputs[0])?;
+                let perm: Vec<usize> = if node.inputs.len() > 1 && !node.inputs[1].is_empty() {
+                    self.const_val(&node.inputs[1])?.vals.iter().map(|&x| x as usize).collect()
+                } else {
+                    node.attr_ints("perm")
+                        .map(|p| p.iter().map(|&x| x as usize).collect())
+                        .unwrap_or_else(|| (0..d.len()).rev().collect())
+                };
+                let mut out_dims = Vec::with_capacity(d.len());
+                for &p in &perm {
+                    out_dims.push(d[p]);
+                }
+                self.emit(
+                    LayerOp::Cpu {
+                        kind: CpuOp::Transpose { perm },
+                    },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    out_dims,
+                );
+            }
+            "ReduceMean" | "ReduceSum" => {
+                let d = self.dims(&node.inputs[0])?;
+                let axes: Vec<usize> = match node.attr_ints("axes") {
+                    Some(a) => a.iter().map(|&x| x as usize).collect(),
+                    None if node.inputs.len() > 1 && !node.inputs[1].is_empty() => {
+                        let c = self.const_val(&node.inputs[1])?;
+                        c.vals
+                            .iter()
+                            .map(|&x| {
+                                if x < 0 {
+                                    (d.len() as i64 + x) as usize
+                                } else {
+                                    x as usize
+                                }
+                            })
+                            .collect()
+                    }
+                    None => (0..d.len()).collect(),
+                };
+                let keepdims = node.attr_int("keepdims").unwrap_or(1) != 0;
+                let mut out_dims = d.clone();
+                let mut reduced = Vec::new();
+                for &a in &axes {
+                    reduced.push(out_dims[a]);
+                    if keepdims {
+                        out_dims[a] = 1;
+                    } else {
+                        out_dims[a] = 0;
+                    }
+                }
+                out_dims.retain(|&x| x != 0 || keepdims);
+                if !keepdims {
+                    out_dims.retain(|&x| x != 0);
+                }
+                let kind = if node.op_type == "ReduceMean" {
+                    CpuOp::ReduceMean { axes, keepdims }
+                } else {
+                    CpuOp::ReduceSum { axes, keepdims }
+                };
+                self.emit(
+                    LayerOp::Cpu { kind },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    out_dims,
+                );
+            }
+            "MatMul" => {
+                let ad = self.dims(&node.inputs[0])?;
+                let bd = self.dims(&node.inputs[1])?;
+                if ad.len() == 2 && bd.len() == 2 && ad[0] == 1 && ad[1] == bd[0] {
+                    let b = self
+                        .graph
+                        .initializers
+                        .get(&node.inputs[1])
+                        .ok_or_else(|| err(format!("MatMul {}: B not initializer", node.name)))?
+                        .clone();
+                    let bf = b.as_f32().map_err(err)?;
+                    let k = ad[1];
+                    let n = bd[1];
+                    let mut wt = vec![0u16; k * n];
+                    for i in 0..k {
+                        for o in 0..n {
+                            wt[i * n + o] = from_f32(bf[i * n + o]);
+                        }
+                    }
+                    self.emit(
+                        LayerOp::Gemm {
+                            k,
+                            n,
+                            weight_t: wt,
+                            bias: None,
+                            alpha: 1.0,
+                            beta: 1.0,
+                        },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        vec![1, n],
+                    );
+                } else if let Some(b) = self.graph.initializers.get(&node.inputs[1]) {
+                    let bf = b.as_f32().map_err(err)?;
+                    let last = ad.len() - 1;
+                    let k = ad[last];
+                    let n = bd[bd.len() - 1];
+                    let mut out_dims = ad.clone();
+                    out_dims[last] = n;
+                    self.emit(
+                        LayerOp::Cpu {
+                            kind: CpuOp::MatMulW {
+                                b: bf,
+                                k,
+                                n,
+                            },
+                        },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        out_dims,
+                    );
+                } else {
+                    let last = ad.len() - 1;
+                    let n_cols = bd[bd.len() - 1];
+                    let mut out_dims = ad.clone();
+                    out_dims[last] = n_cols;
+                    self.emit(
+                        LayerOp::Cpu { kind: CpuOp::MatMul },
+                        vec![node.inputs[0].clone(), node.inputs[1].clone()],
+                        out0,
+                        out_dims,
+                    );
+                }
             }
             "GlobalAveragePool" => {
                 let d = self.dims(&node.inputs[0])?;
@@ -524,6 +809,7 @@ pub fn compile(model: &Model) -> io::Result<Program> {
         output_name: output.name.clone(),
         output_dims,
         shapes: c.shapes,
+        initializers: g.initializers.clone(),
     })
 }
 
@@ -557,6 +843,23 @@ impl Program {
         }
         let mut vals: HashMap<String, Tensor> = HashMap::new();
         vals.insert(self.input_name.clone(), input.clone());
+        // Seed constant tensors so binary ops can reference initializers.
+        for (name, t) in &self.initializers {
+            if vals.contains_key(name) {
+                continue;
+            }
+            let data = match t.as_f32() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            vals.insert(
+                name.clone(),
+                Tensor {
+                    dims: t.dims.clone(),
+                    data,
+                },
+            );
+        }
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let out_dims = self
@@ -585,12 +888,12 @@ impl Program {
                     let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                     x.data.iter().map(|&v| v.clamp(*min, *max)).collect()
                 }
-                LayerOp::Add => {
+                LayerOp::Eltwise { op } => {
                     let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                     let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
                     let a16 = to_u16(&a.data);
                     let b16 = to_u16(&b.data);
-                    let sum = eltwise_f16(dev, EltwiseOp::Add, &a16, &b16)?;
+                    let sum = eltwise_f16(dev, *op, &a16, &b16)?;
                     to_f32s(&sum)
                 }
                 LayerOp::GlobalAveragePool => {
@@ -657,6 +960,249 @@ impl Program {
                     }
                     out
                 }
+                LayerOp::MaxPool { shape } => {
+                    let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                    let (c, h, w) = (x.dims[1], x.dims[2], x.dims[3]);
+                    let x16 = to_u16(&x.data);
+                    let mut out = vec![0f32; c * shape.out_h * shape.out_w];
+                    let mut c0 = 0usize;
+                    while c0 < c {
+                        let mut atoms = vec![0u16; h * w * 8];
+                        for l in 0..8 {
+                            if c0 + l < c {
+                                for a in 0..h * w {
+                                    atoms[a * 8 + l] = x16[(c0 + l) * h * w + a];
+                                }
+                            }
+                        }
+                        let pooled = pool_f16(dev, *shape, PoolMethod::Max, &atoms)?;
+                        for l in 0..8 {
+                            if c0 + l < c {
+                                for oy in 0..shape.out_h {
+                                    for ox in 0..shape.out_w {
+                                        out[((c0 + l) * shape.out_h + oy) * shape.out_w + ox] =
+                                            to_f32(pooled[(oy * shape.out_w + ox) * 8 + l]);
+                                    }
+                                }
+                            }
+                        }
+                        c0 += 8;
+                    }
+                    out
+                }
+                LayerOp::Concat { axis } => {
+                    let tens: Vec<&Tensor> = layer
+                        .inputs
+                        .iter()
+                        .map(|n| vals.get(n).ok_or_else(|| err("missing input")))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut out = vec![0f32; out_dims.iter().product()];
+                    let rank = out_dims.len();
+                    let mut offset = [0usize; 8];
+                    for t in &tens {
+                        // iterate row-major over t.dims
+                        let mut counters = vec![0usize; rank];
+                        let total: usize = t.dims.iter().product();
+                        for _ in 0..total {
+                            let src = counters
+                                .iter()
+                                .enumerate()
+                                .fold(0usize, |acc, (i, &c)| acc * t.dims[i] + c);
+                            let mut dst = 0usize;
+                            for i in 0..rank {
+                                let ci = if i == *axis {
+                                    offset[i] + counters[i]
+                                } else {
+                                    counters[i]
+                                };
+                                dst = dst * out_dims[i] + ci;
+                            }
+                            out[dst] = t.data[src];
+                            // increment counters
+                            for i in (0..rank).rev() {
+                                counters[i] += 1;
+                                if counters[i] < t.dims[i] {
+                                    break;
+                                }
+                                counters[i] = 0;
+                            }
+                        }
+                        for i in 0..rank {
+                            offset[i] += t.dims[i];
+                        }
+                    }
+                    out
+                }
+                LayerOp::Cpu { kind } => match kind {
+                    CpuOp::Sigmoid => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        x.data.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect()
+                    }
+                    CpuOp::Sqrt => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        x.data.iter().map(|&v| v.sqrt()).collect()
+                    }
+                    CpuOp::Exp => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        x.data.iter().map(|&v| v.exp()).collect()
+                    }
+                    CpuOp::Abs => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        x.data.iter().map(|&v| v.abs()).collect()
+                    }
+                    CpuOp::Neg => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        x.data.iter().map(|&v| -v).collect()
+                    }
+                    CpuOp::LeakyRelu { alpha } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        x.data
+                            .iter()
+                            .map(|&v| if v < 0.0 { *alpha * v } else { v })
+                            .collect()
+                    }
+                    CpuOp::Softmax { axis } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let outer: usize = x.dims[..*axis].iter().product();
+                        let n: usize = x.dims[*axis];
+                        let inner: usize = x.dims[*axis + 1..].iter().product();
+                        let mut out = x.data.clone();
+                        for o in 0..outer {
+                            for i in 0..inner {
+                                let base = (o * n) * inner + i;
+                                let mut m = f32::NEG_INFINITY;
+                                for j in 0..n {
+                                    m = m.max(x.data[base + j * inner]);
+                                }
+                                let mut sum = 0f32;
+                                for j in 0..n {
+                                    let e = (x.data[base + j * inner] - m).exp();
+                                    out[base + j * inner] = e;
+                                    sum += e;
+                                }
+                                for j in 0..n {
+                                    out[base + j * inner] /= sum;
+                                }
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::MaxEl => {
+                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        a.data.iter().zip(b.data.iter()).map(|(x, y)| x.max(*y)).collect()
+                    }
+                    CpuOp::Transpose { perm } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let rank = x.dims.len();
+                        let mut out = vec![0f32; x.data.len()];
+                        let mut counters = vec![0usize; rank];
+                        let total: usize = x.dims.iter().product();
+                        for _ in 0..total {
+                            let src = counters
+                                .iter()
+                                .enumerate()
+                                .fold(0usize, |acc, (i, &c)| acc * x.dims[i] + c);
+                            let mut dst = 0usize;
+                            for i in 0..rank {
+                                dst = dst * out_dims[i] + counters[perm[i]];
+                            }
+                            out[dst] = x.data[src];
+                            for i in (0..rank).rev() {
+                                counters[i] += 1;
+                                if counters[i] < x.dims[i] {
+                                    break;
+                                }
+                                counters[i] = 0;
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::ReduceMean { axes, keepdims } | CpuOp::ReduceSum { axes, keepdims } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let mean = matches!(kind, CpuOp::ReduceMean { .. });
+                        let mut cur = x.data.clone();
+                        let mut cur_dims = x.dims.clone();
+                        let mut axes = axes.clone();
+                        axes.sort();
+                        for (step, &a) in axes.iter().enumerate() {
+                            let a = a - step;
+                            let outer: usize = cur_dims[..a].iter().product();
+                            let n: usize = cur_dims[a];
+                            let inner: usize = cur_dims[a + 1..].iter().product();
+                            let mut out = vec![0f32; outer * inner];
+                            for o in 0..outer {
+                                for i in 0..inner {
+                                    let base = o * n * inner + i;
+                                    let mut sum = 0f32;
+                                    for j in 0..n {
+                                        sum += cur[base + j * inner];
+                                    }
+                                    out[o * inner + i] = if mean { sum / n as f32 } else { sum };
+                                }
+                            }
+                            cur = out;
+                            cur_dims.remove(a);
+                            if *keepdims {
+                                cur_dims.insert(a, 1);
+                            }
+                        }
+                        cur
+                    }
+                    CpuOp::MatMulW { b, k, n } => {
+                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let ad = &a.dims;
+                        let rank = ad.len();
+                        let m = ad[rank - 2];
+                        let kk = *k;
+                        let nn = *n;
+                        let batch: usize = ad[..rank - 2].iter().product();
+                        assert_eq!(kk, ad[rank - 1]);
+                        let mut out = vec![0f32; batch * m * nn];
+                        for bi in 0..batch {
+                            let ab = bi * m * kk;
+                            let ob = bi * m * nn;
+                            for i in 0..m {
+                                for j in 0..nn {
+                                    let mut acc = 0f32;
+                                    for t in 0..kk {
+                                        acc += a.data[ab + i * kk + t] * b[t * nn + j];
+                                    }
+                                    out[ob + i * nn + j] = acc;
+                                }
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::MatMul => {
+                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        // a: [..., m, k], b: [..., k, n] with same leading dims
+                        let ad = a.dims.clone();
+                        let bd = b.dims.clone();
+                        let rank = ad.len();
+                        let m = ad[rank - 2];
+                        let k = ad[rank - 1];
+                        let n = bd[rank - 1];
+                        let batch: usize = ad[..rank - 2].iter().product();
+                        let mut out = vec![0f32; batch * m * n];
+                        for bi in 0..batch {
+                            let ab = bi * m * k;
+                            let bb = bi * k * n;
+                            let ob = bi * m * n;
+                            for i in 0..m {
+                                for j in 0..n {
+                                    let mut acc = 0f32;
+                                    for t in 0..k {
+                                        acc += a.data[ab + i * k + t] * b.data[bb + t * n + j];
+                                    }
+                                    out[ob + i * n + j] = acc;
+                                }
+                            }
+                        }
+                        out
+                    }
+                },
                 LayerOp::Reshape { dims: _ } => {
                     let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                     x.data.clone()
