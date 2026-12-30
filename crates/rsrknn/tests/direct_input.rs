@@ -223,4 +223,11 @@ fn direct_input_spatial_hwpad() {
     check_spatial(&dev, 112, 112, dw112, Some(&bb), Some(6.0), "dw3x3-112x112");
     // 5x5 pad2 dense
     check_spatial(&dev, 28, 14, mk_pad(32, 28, 14, 32, 5, 2), Some(&bb), Some(6.0), "dense5x5-pad2");
+    // 144 channels (not a multiple of 32): consumer wants 20 aligned planes
+    // while a non-dw producer only has 18 logical planes + 2 spare zero planes.
+    let bb144: Vec<f32> = (0..144).map(|i| (i as f32 - 72.0) * 0.02).collect();
+    let mut dw144 = mk_pad(144, 14, 14, 144, 3, 1);
+    dw144.groups = 144;
+    check_spatial(&dev, 14, 14, dw144, Some(&bb144), Some(6.0), "dw3x3-144ch");
+    check_spatial(&dev, 14, 14, mk_pad(144, 14, 14, 144, 3, 1), Some(&bb144), Some(6.0), "dense3x3-144ch");
 }

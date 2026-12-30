@@ -17,6 +17,8 @@ const FP16_ATOM_ELEMENTS: usize = 16;
 const CBUF_ENTRY_BYTES: usize = 128;
 const CBUF_ENTRIES_PER_BANK: usize = 256;
 const RK_CBUF_BANKS: usize = 12;
+/// Spare zeroed C1 planes allocated after the native output.
+const OUT_EXTRA_PLANES: usize = 2;
 const CBUF_BANK_SIZE: usize = CBUF_ENTRIES_PER_BANK * CBUF_ENTRY_BYTES;
 const RK_MAX_CONV_FLAT_STRIDE: usize = 992;
 const PC_CHAIN_TAIL_QWORDS: usize = 4;
@@ -1953,7 +1955,11 @@ impl ConvModel {
             in_buf.sync_to_device()?;
         }
 
-        let out_bytes = (out_c1 * out_ws * out_c2 * elem_bytes).max(16);
+        // Two extra zeroed planes so a consumer needing 32-channel input
+        // alignment (e.g. a 144-channel depthwise conv wanting 160 aligned
+        // channels = 20 planes from an 18-plane 16-aligned producer) can read
+        // the producer's buffer directly; weights for the pad channels are 0.
+        let out_bytes = ((out_c1 + OUT_EXTRA_PLANES) * out_ws * out_c2 * elem_bytes).max(16);
         let mut out_buf = dev.alloc(out_bytes, data_flags)?;
         for b in out_buf.as_mut_slice().iter_mut() {
             *b = 0;
@@ -2521,6 +2527,11 @@ impl ConvModel {
     /// Number of 8-channel rows (C1) in the native output layout.
     pub fn out_c1(&self) -> usize {
         self.out_c1
+    }
+
+    /// Number of allocated output planes (including zeroed spare planes).
+    pub fn out_c1_alloc(&self) -> usize {
+        self.out_c1 + OUT_EXTRA_PLANES
     }
 
     /// Output plane stride in 8-channel atoms.

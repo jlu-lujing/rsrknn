@@ -275,6 +275,33 @@ unsafe fn add_u16_row_h(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+/// Sum `plane` atoms of 8 fp16 lanes (stride 8) into 8 f32 sums.
+unsafe fn gap_sum8_neon(block: &[u16], plane: usize) -> [f32; 8] {
+    use std::arch::aarch64::{float32x4_t, uint64x2_t};
+    let mut lo: float32x4_t = std::mem::zeroed();
+    let mut hi: float32x4_t = std::mem::zeroed();
+    for a in 0..plane {
+        let raw = std::ptr::read_unaligned(block.as_ptr().add(a * 8) as *const uint64x2_t);
+        std::arch::asm!(
+            ".arch_extension fp16",
+            "fcvtl {fl:v}.4s, {hv:v}.4h",
+            "fcvtl2 {fh:v}.4s, {hv:v}.8h",
+            "fadd {lo:v}.4s, {lo:v}.4s, {fl:v}.4s",
+            "fadd {hi:v}.4s, {hi:v}.4s, {fh:v}.4s",
+            hv = in(vreg) raw,
+            fl = out(vreg) _,
+            fh = out(vreg) _,
+            lo = inout(vreg) lo => lo,
+            hi = inout(vreg) hi => hi,
+        );
+    }
+    let l: [f32; 4] = std::mem::transmute(lo);
+    let h: [f32; 4] = std::mem::transmute(hi);
+    [l[0], l[1], l[2], l[3], h[0], h[1], h[2], h[3]]
+}
+
 impl FastPlan {
     pub fn build(prog: &Program, dev: &Device) -> Option<FastPlan> {
         if prog.inputs.len() != 1 {
@@ -375,7 +402,7 @@ impl FastPlan {
                             if sr.bias.is_none() && sr.clamp.is_none() {
                                 if let Some(c1) = direct_input_c1(shape) {
                                     let a = &models[a_idx];
-                                    if c1 == a.out_c1()
+                                    if c1 <= a.out_c1_alloc()
                                         && shape.in_w == a.out_w
                                         && shape.in_h == a.out_h
                                     {
@@ -636,6 +663,8 @@ impl FastPlan {
         let mut t_submit = std::time::Duration::ZERO;
         let mut t_add = std::time::Duration::ZERO;
         let mut t_other = std::time::Duration::ZERO;
+        let mut t_gap = std::time::Duration::ZERO;
+        let mut t_gemm = std::time::Duration::ZERO;
         let mut n_conv = 0usize;
         let mut t_fill_native = std::time::Duration::ZERO;
         let mut t_fill_nchw = std::time::Duration::ZERO;
@@ -814,34 +843,62 @@ impl FastPlan {
                     let clamp = src.clamp.map(|c| (c.lo, c.hi));
                     let plane = h * w;
                     let mut out = vec![0f32; *out_c];
-                    for c1 in 0..*out_c1 {
-                        let block = &data[c1 * out_ws * 8..(c1 + 1) * out_ws * 8];
-                        for lane in 0..8 {
-                            let c = c1 * 8 + lane;
-                            if c >= *out_c {
-                                break;
-                            }
-                            let mut sum = 0f64;
-                            for a in 0..plane {
-                                let mut v = to_f32(block[a * 8 + lane]);
-                                if let Some(b) = bias {
-                                    if c < b.len() {
-                                        v += b[c];
+                    if bias.is_none() && clamp.is_none() {
+                        // Fast path: sum native fp16 atoms directly.
+                        for c1 in 0..*out_c1 {
+                            let block = &data[c1 * out_ws * 8..c1 * out_ws * 8 + plane * 8];
+                            #[cfg(target_arch = "aarch64")]
+                            let sums = unsafe { gap_sum8_neon(block, plane) };
+                            #[cfg(not(target_arch = "aarch64"))]
+                            let sums = {
+                                let mut sm = [0f32; 8];
+                                for a in 0..plane {
+                                    for l in 0..8 {
+                                        sm[l] += to_f32(block[a * 8 + l]);
                                     }
                                 }
-                                if let Some((lo, hi)) = clamp {
-                                    v = v.clamp(lo, hi);
+                                sm
+                            };
+                            for lane in 0..8 {
+                                let c = c1 * 8 + lane;
+                                if c >= *out_c {
+                                    break;
                                 }
-                                sum += v as f64;
+                                out[c] = sums[lane] / plane as f32;
                             }
-                            out[c] = (sum / plane as f64) as f32;
+                        }
+                    } else {
+                        for c1 in 0..*out_c1 {
+                            let block = &data[c1 * out_ws * 8..(c1 + 1) * out_ws * 8];
+                            for lane in 0..8 {
+                                let c = c1 * 8 + lane;
+                                if c >= *out_c {
+                                    break;
+                                }
+                                let mut sum = 0f64;
+                                for a in 0..plane {
+                                    let mut v = to_f32(block[a * 8 + lane]);
+                                    if let Some(b) = bias {
+                                        if c < b.len() {
+                                            v += b[c];
+                                        }
+                                    }
+                                    if let Some((lo, hi)) = clamp {
+                                        v = v.clamp(lo, hi);
+                                    }
+                                    sum += v as f64;
+                                }
+                                out[c] = (sum / plane as f64) as f32;
+                            }
                         }
                     }
                     f32_buf = out;
                     last_dims = vec![1, *out_c, 1, 1];
                     f32_take = None;
                     if timing {
-                        t_other += tg0.elapsed();
+                        let el = tg0.elapsed();
+                        t_other += el;
+                        t_gap += el;
                     }
                 }
                 Step::Gemm {
@@ -877,7 +934,9 @@ impl FastPlan {
                     last_dims = vec![1, *n];
                     f32_take = None;
                     if timing {
-                        t_other += tg0.elapsed();
+                        let el = tg0.elapsed();
+                        t_other += el;
+                        t_gemm += el;
                     }
                 }
                 Step::F32Pass => {}
@@ -891,6 +950,9 @@ impl FastPlan {
                 n_conv, t_fill, t_fill_native, t_fill_nchw, t_submit, t_add, t_other, t_all0.elapsed(),
                 fl / 1_000_000, fs / 1_000_000, ss / 1_000_000, fnchw / 1_000_000
             );
+            if std::env::var("RSRCNN_TIMING_VERBOSE").is_ok() {
+                eprintln!("  other breakdown: gap={:?} gemm={:?} rest={:?}", t_gap, t_gemm, t_other - t_gap - t_gemm);
+            }
         }
         let dims = match self.output_kind {
             OutKind::F32 => {
