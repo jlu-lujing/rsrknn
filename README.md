@@ -62,8 +62,9 @@ cargo test
   intermediate within 0.003 of ONNX Runtime.
 - Fast path: a compiled plan of persistent `ConvModel`s / `GemmModel`
   (prepacked weights, prebuilt PC chains, native fp16 inter-layer layout,
-  NEON bias/relu6 epilogue, 3-core task split). MobileNetV2-12 runs in
-  ~15 ms per inference (was 118 s -> 2.6 s -> 15 ms). RKNN lite2 on the same
+  NEON bias/relu6 epilogue, 3-core task split, 32-channel tasks when the
+  weight stream fits one CBUF bank). MobileNetV2-12 runs in ~13.4 ms per
+  inference (was 118 s -> 2.6 s -> 15 ms -> 13.4 ms). RKNN lite2 on the same
   board measures ~7.9 ms.
 - Next: quantized (W8A8) conv, multi-core task submission, more graph-level
   fusion.

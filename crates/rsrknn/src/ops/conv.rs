@@ -1549,9 +1549,19 @@ impl ConvModel {
             }
         } else {
             let w_per_oc = s.in_c * s.kh * s.kw;
+            // 32 output channels per task when divisible and the per-task
+            // weight stream fits in one CBUF bank (fewer tasks); the packed
+            // weight stream is already 16-oc-block major.
+            let aligned_in_c = align_up(s.in_c, conv_params(&s).align_c);
+            let w32_bytes = 32 * s.kh * s.kw * aligned_in_c * FP16_BYTES;
+            let oc_block = if s.out_c % 32 == 0 && w32_bytes <= CBUF_BANK_SIZE {
+                32
+            } else {
+                16
+            };
             let mut oc0 = 0usize;
             while oc0 < s.out_c {
-                let oc_tile = 16.min(s.out_c - oc0);
+                let oc_tile = oc_block.min(s.out_c - oc0);
                 let sub = Conv2dShape {
                     out_c: oc_tile,
                     ..s
@@ -2201,5 +2211,32 @@ impl ConvModel {
             }
         }
         out
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod epilogue_bench {
+    use super::*;
+
+    #[test]
+    fn bench_epilogue_u16_row() {
+        let n = 4 << 20; // 4M u16 = 8MB
+        let src = vec![0x3c00u16; n];
+        let mut dst = vec![0u16; n];
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            unsafe {
+                epilogue_u16_row(&src, &mut dst, [0.1, -0.2, 0.3, 0.4, 0.5, -0.6, 0.7, 0.8], 0.0, 6.0);
+            }
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+        eprintln!("epilogue_u16_row: {n} words ({} MB r+w) in {ms:.2} ms -> {:.1} GB/s", n * 4 / 1_000_000, (n as f64 * 4.0) / 1e6 / (ms / 1e3) / 1000.0);
+        // plain copy reference
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            dst.copy_from_slice(&src);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+        eprintln!("memcpy: {ms:.2} ms -> {:.1} GB/s", (n as f64 * 4.0) / 1e6 / (ms / 1e3) / 1000.0);
     }
 }

@@ -549,6 +549,13 @@ impl FastPlan {
                     }
                     let tt1 = std::time::Instant::now();
                     self.models[mi].submit(dev)?;
+                    if timing && std::env::var("RSRCNN_TIMING_VERBOSE").is_ok() {
+                        eprintln!(
+                            "  step {si}: fill={:?} submit={:?}",
+                            tt1 - tt0,
+                            std::time::Instant::now() - tt1
+                        );
+                    }
                     if timing {
                         let t2 = std::time::Instant::now();
                         t_fill += tt1 - tt0;

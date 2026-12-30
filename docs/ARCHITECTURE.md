@@ -62,8 +62,8 @@ Constant folding covers Shape/Gather/Unsqueeze/Concat/Constant.
   fp32 in Rust. Verified against ONNX Runtime: MobileNetV2-12 top-1 match,
   cosine 0.9996; a synthetic op-chain model matches every intermediate
   within 0.0035.
-- **Performance**: MobileNetV2-12 now runs in ~15 ms per inference (was 118 s
-  -> 2.6 s -> 0.58 s -> 15 ms), vs RKNN lite2 7.9 ms on the same board (T6,
+- **Performance**: MobileNetV2-12 now runs in ~13.4 ms per inference (was 118 s
+  -> 2.6 s -> 0.58 s -> 15 ms -> 13.4 ms), vs RKNN lite2 7.9 ms on the same board (T6,
   CPU capped at 80%: A55 1.416 GHz / A76 1.8 GHz, performance governor).
   Fast path (`fast.rs`): lazily compiled plan with per-conv `ConvModel`
   (persistent buffers, prepacked weights, prebuilt PC-chained register
@@ -72,8 +72,8 @@ Constant folding covers Shape/Gather/Unsqueeze/Concat/Constant.
   CPU elementwise add (NEON), persistent `GemmModel`, 3-core task split
   (`subcore_task[2..5]` vendor ABI), balanced row tiles (no 1-row remainder).
   Remaining time: fill ~7 ms (memory traffic for pad + bias/relu6 epilogue;
-  input conversion for layer 0), submit ~4.4 ms (52 convs, 3 cores),
-  add ~0.3 ms, gemm/gap ~0.6 ms.
+  input conversion for layer 0), submit ~3.9 ms (52 convs, 3 cores, 32-ch
+  tasks when weights fit one CBUF bank), add ~0.3 ms, gemm/gap ~0.6 ms.
   To close the last ~2x to RKNN: move bias+relu6 into the NPU DPU (BN/EW
   units) so the fill pass can be skipped / zero-copy chained, and reduce
   per-conv submit overhead.
