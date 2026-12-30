@@ -1,0 +1,710 @@
+//! FP16 Conv2D on the RK3588 NPU (CNA → CORE → DPU), batch 1, groups 1,
+//! stride 1, no padding (valid).
+//!
+//! Register layout follows the publicly documented RK3588 NPU programming
+//! references (RK3588 TRM, Mesa Rocket, allbilly/rk3588 notes).
+
+use std::io;
+
+use crate::device::Device;
+use crate::half;
+use crate::ioctl::*;
+
+const FP16_BYTES: usize = 2;
+const FP32_BYTES: usize = 4;
+const FP16_ATOM_ELEMENTS: usize = 16;
+const CBUF_ENTRY_BYTES: usize = 128;
+const CBUF_ENTRIES_PER_BANK: usize = 256;
+const RK_CBUF_BANKS: usize = 12;
+const CBUF_BANK_SIZE: usize = CBUF_ENTRIES_PER_BANK * CBUF_ENTRY_BYTES;
+const RK_MAX_CONV_FLAT_STRIDE: usize = 992;
+const PC_CHAIN_TAIL_QWORDS: usize = 4;
+
+const T_CNA: u64 = 0x0201;
+const T_CORE: u64 = 0x0801;
+const T_DPU: u64 = 0x1001;
+const T_RDMA: u64 = 0x2001;
+const T_PC: u64 = 0x0081;
+const T_PC_REG: u64 = 0x0101;
+const T_VERSION: u64 = 0x0041;
+
+// PC
+const PC_OPERATION_ENABLE: u64 = 0x0008;
+const PC_BASE_ADDRESS: u64 = 0x0010;
+const PC_REGISTER_AMOUNTS: u64 = 0x0014;
+
+// DPU
+const DPU_S_POINTER: u64 = 0x4004;
+const DPU_FEATURE_MODE_CFG: u64 = 0x400c;
+const DPU_DATA_FORMAT: u64 = 0x4010;
+const DPU_DST_BASE_ADDR: u64 = 0x4020;
+const DPU_DST_SURF_STRIDE: u64 = 0x4024;
+const DPU_DATA_CUBE_WIDTH: u64 = 0x4030;
+const DPU_DATA_CUBE_HEIGHT: u64 = 0x4034;
+const DPU_DATA_CUBE_NOTCH: u64 = 0x4038;
+const DPU_DATA_CUBE_CHANNEL: u64 = 0x403c;
+const DPU_BS_CFG: u64 = 0x4040;
+const DPU_BS_OW_CFG: u64 = 0x4050;
+const DPU_WDMA_SIZE_0: u64 = 0x4058;
+const DPU_WDMA_SIZE_1: u64 = 0x405c;
+const DPU_BN_CFG: u64 = 0x4060;
+const DPU_EW_CFG: u64 = 0x4070;
+const DPU_EW_CVT_SCALE_VALUE: u64 = 0x4078;
+const DPU_OUT_CVT_SCALE: u64 = 0x4084;
+const DPU_SURFACE_ADD: u64 = 0x40c0;
+
+// DPU RDMA
+const RDMA_S_POINTER: u64 = 0x5004;
+const RDMA_ERDMA_CFG: u64 = 0x5034;
+const RDMA_FEATURE_MODE_CFG: u64 = 0x5044;
+
+// CNA
+const CNA_CONV_CON1: u64 = 0x100c;
+const CNA_CONV_CON2: u64 = 0x1010;
+const CNA_CONV_CON3: u64 = 0x1014;
+const CNA_DATA_SIZE0: u64 = 0x1020;
+const CNA_DATA_SIZE1: u64 = 0x1024;
+const CNA_DATA_SIZE2: u64 = 0x1028;
+const CNA_DATA_SIZE3: u64 = 0x102c;
+const CNA_WEIGHT_SIZE0: u64 = 0x1030;
+const CNA_WEIGHT_SIZE1: u64 = 0x1034;
+const CNA_WEIGHT_SIZE2: u64 = 0x1038;
+const CNA_CBUF_CON0: u64 = 0x1040;
+const CNA_CBUF_CON1: u64 = 0x1044;
+const CNA_CVT_CON0: u64 = 0x104c;
+const CNA_CVT_CON1: u64 = 0x1050;
+const CNA_CVT_CON2: u64 = 0x1054;
+const CNA_CVT_CON3: u64 = 0x1058;
+const CNA_CVT_CON4: u64 = 0x105c;
+const CNA_FEATURE_DATA_ADDR: u64 = 0x1070;
+const CNA_DMA_CON0: u64 = 0x1078;
+const CNA_DMA_CON1: u64 = 0x107c;
+const CNA_DMA_CON2: u64 = 0x1080;
+const CNA_FC_DATA_SIZE0: u64 = 0x1084;
+const CNA_FC_DATA_SIZE1: u64 = 0x1088;
+const CNA_DCOMP_ADDR0: u64 = 0x1110;
+const CNA_CVT_CON5: u64 = 0x1180;
+
+// CORE
+const CORE_MISC_CFG: u64 = 0x3010;
+const CORE_DATAOUT_SIZE_0: u64 = 0x3014;
+const CORE_DATAOUT_SIZE_1: u64 = 0x3018;
+const CORE_RESERVED_3030: u64 = 0x3030;
+
+#[inline]
+fn e(target: u64, addr: u64, value: u32) -> u64 {
+    (target << 48) | (((value as u64) & 0xffff_ffff) << 16) | (addr & 0xffff)
+}
+
+#[inline]
+fn div_ceil(a: usize, b: usize) -> usize {
+    a.div_ceil(b)
+}
+
+#[inline]
+fn align_up(x: usize, align: usize) -> usize {
+    div_ceil(x, align) * align
+}
+
+/// Shape of a single-precision-group 2D convolution (batch 1, stride 1, valid).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conv2dShape {
+    pub in_c: usize,
+    pub in_h: usize,
+    pub in_w: usize,
+    pub out_c: usize,
+    pub kh: usize,
+    pub kw: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConvParams {
+    is_spatial: bool,
+    out_h: usize,
+    out_w: usize,
+    align_c: usize,
+    align_out_c: usize,
+    width_stride: usize,
+    out_width_stride: usize,
+    input_pack_c2: usize,
+    use_nhwc: bool,
+}
+
+fn conv_align_c(in_c: usize) -> usize {
+    // groups == 1, not depthwise
+    if in_c > 4 {
+        16
+    } else {
+        8
+    }
+}
+
+fn should_use_nhwc_pack(channels: usize, c2: usize) -> bool {
+    channels > 0 && (c2 / channels == 2 || (channels == 2 && c2 / channels == 4))
+}
+
+fn conv_params(s: &Conv2dShape) -> ConvParams {
+    let is_spatial = s.kh != 1 || s.kw != 1;
+    let out_h = s.in_h - s.kh + 1;
+    let out_w = s.in_w - s.kw + 1;
+    let align_c = if !is_spatial && s.in_c >= 64 {
+        32
+    } else {
+        conv_align_c(s.in_c)
+    };
+    let align_out_c = 16.max(align_up(s.out_c, 16));
+    let width_stride = align_up(s.in_w, 1.max(div_ceil(16, align_c)));
+    let out_atoms = (out_h * out_w).max(1);
+    let out_width_stride = if !is_spatial && out_atoms < 4 {
+        out_atoms
+    } else {
+        align_up(out_atoms, 4)
+    };
+    let input_pack_c2 = if s.in_c == 1 {
+        2
+    } else if s.in_c > 4 {
+        8
+    } else {
+        align_c
+    };
+    let use_nhwc = should_use_nhwc_pack(s.in_c, input_pack_c2);
+    ConvParams {
+        is_spatial,
+        out_h,
+        out_w,
+        align_c,
+        align_out_c,
+        width_stride,
+        out_width_stride,
+        input_pack_c2,
+        use_nhwc,
+    }
+}
+
+fn dma_strides(in_h: usize, width_stride: usize, use_nhwc: bool) -> (u32, u32) {
+    if use_nhwc {
+        (
+            width_stride as u32,
+            if in_h > 1 {
+                (width_stride * (in_h - 1)) as u32
+            } else {
+                0
+            },
+        )
+    } else {
+        (
+            (width_stride * 4) as u32,
+            if in_h > 4 {
+                (width_stride * (in_h - 4)) as u32
+            } else {
+                0
+            },
+        )
+    }
+}
+
+fn cbuf_entries(width_stride: usize, data_in_channel_aligned: usize, in_h: usize) -> u32 {
+    let row_entries = 1.max(div_ceil(
+        width_stride * data_in_channel_aligned,
+        2 * FP16_ATOM_ELEMENTS,
+    ));
+    if data_in_channel_aligned >= 16 {
+        row_entries as u32
+    } else {
+        (row_entries * in_h * 4) as u32
+    }
+}
+
+fn feature_grains(
+    row_bytes: usize,
+    floor_grains: usize,
+    use_nhwc: bool,
+    is_spatial: bool,
+) -> u32 {
+    if use_nhwc && is_spatial {
+        return floor_grains as u32;
+    }
+    let even_rows_per_two_banks = (div_ceil(2 * CBUF_BANK_SIZE, row_bytes) + 1) & !1;
+    floor_grains.min(even_rows_per_two_banks) as u32
+}
+
+fn data_bank(
+    width_stride: usize,
+    feature_grains: u32,
+    data_in_channel_aligned: usize,
+    use_nhwc: bool,
+    is_spatial: bool,
+) -> u32 {
+    if is_spatial && use_nhwc {
+        return (RK_CBUF_BANKS - 1) as u32;
+    }
+    let bytes = width_stride * feature_grains as usize * data_in_channel_aligned * FP16_BYTES;
+    div_ceil(bytes, CBUF_BANK_SIZE).clamp(1, RK_CBUF_BANKS - 1) as u32
+}
+
+/// Register program for one fp16 conv2d task.
+pub fn make_conv2d_regs(
+    s: &Conv2dShape,
+    in_dma: u64,
+    wt_dma: u64,
+    out_dma: u64,
+    hw_out_fp16: bool,
+) -> Vec<u64> {
+    let p = conv_params(s);
+    let data_in_channel_aligned = align_up(s.in_c, p.align_c);
+    let weight_bytes_per_kernel = s.kh * s.kw * data_in_channel_aligned * FP16_BYTES;
+    let weight_total_bytes = weight_bytes_per_kernel * s.out_c;
+    let feature_grains = feature_grains(
+        p.width_stride * data_in_channel_aligned * FP16_BYTES,
+        s.in_h + s.kh,
+        p.use_nhwc,
+        p.is_spatial,
+    );
+    let data_bank = data_bank(
+        p.width_stride,
+        feature_grains,
+        data_in_channel_aligned,
+        p.use_nhwc,
+        p.is_spatial,
+    );
+    let out_channel_field = (p.align_out_c - 1) as u32;
+    let effective_align_out = p.align_out_c;
+    let out_precision: u32 = if hw_out_fp16 { 2 } else { 5 };
+    let size_e: u32 = if hw_out_fp16 { 1 } else { 3 };
+    let cvt_channel_mask = if p.use_nhwc {
+        (1u32 << s.in_c) - 1
+    } else {
+        (p.input_pack_c2 as u32) - 1
+    };
+    let conv_con1_extra: u32 = if p.use_nhwc && s.in_c <= 4 {
+        (1 << 30) | (1 << 29) | (((7 + s.in_c) as u32) << 12)
+    } else {
+        0
+    };
+    let out_h = p.out_h as u32;
+    let out_w = p.out_w as u32;
+    let (line_stride, surf_stride) = dma_strides(s.in_h, p.width_stride, p.use_nhwc);
+
+    vec![
+        e(T_DPU, DPU_S_POINTER, (1 << 3) | (1 << 2) | (1 << 1)),
+        e(T_RDMA, RDMA_S_POINTER, 0),
+        e(T_RDMA, RDMA_ERDMA_CFG, 0),
+        e(T_RDMA, RDMA_FEATURE_MODE_CFG, 0),
+        e(T_CNA, CNA_CONV_CON1, (2 << 4) | (2 << 7) | conv_con1_extra),
+        e(T_CNA, CNA_CONV_CON2, feature_grains << 4),
+        e(T_CNA, CNA_CONV_CON3, (1 << 3) | 1),
+        e(
+            T_CNA,
+            CNA_DATA_SIZE0,
+            ((p.width_stride as u32) << 16) | s.in_h as u32,
+        ),
+        e(
+            T_CNA,
+            CNA_DATA_SIZE1,
+            (((s.in_c - 1) as u32) << 16) | data_in_channel_aligned as u32,
+        ),
+        e(T_CNA, CNA_DATA_SIZE2, out_w),
+        e(T_CNA, CNA_DATA_SIZE3, out_w * out_h),
+        e(T_CNA, CNA_WEIGHT_SIZE0, weight_total_bytes as u32),
+        e(T_CNA, CNA_WEIGHT_SIZE1, weight_bytes_per_kernel as u32),
+        e(
+            T_CNA,
+            CNA_WEIGHT_SIZE2,
+            ((s.kw as u32) << 24) | ((s.kh as u32) << 16) | s.out_c as u32,
+        ),
+        e(
+            T_CNA,
+            CNA_CBUF_CON0,
+            ((RK_CBUF_BANKS as u32 - data_bank) << 4) | data_bank,
+        ),
+        e(
+            T_CNA,
+            CNA_CBUF_CON1,
+            cbuf_entries(p.width_stride, data_in_channel_aligned, s.in_h),
+        ),
+        e(
+            T_CNA,
+            CNA_CVT_CON0,
+            ((p.use_nhwc as u32) << 3) | ((p.use_nhwc as u32) << 1) | 1,
+        ),
+        e(T_CNA, CNA_CVT_CON1, 1 << 16),
+        e(T_CNA, CNA_CVT_CON2, 1 << 16),
+        e(T_CNA, CNA_CVT_CON3, 1 << 16),
+        e(T_CNA, CNA_CVT_CON4, 1 << 16),
+        e(T_CNA, CNA_FEATURE_DATA_ADDR, in_dma as u32),
+        e(T_CNA, CNA_DMA_CON0, (15 << 16) | 15),
+        e(T_CNA, CNA_DMA_CON1, line_stride),
+        e(T_CNA, CNA_DMA_CON2, surf_stride),
+        e(T_CNA, CNA_FC_DATA_SIZE0, ((s.in_w as u32) << 16) | s.in_h as u32),
+        e(T_CNA, CNA_FC_DATA_SIZE1, data_in_channel_aligned as u32),
+        e(T_CNA, CNA_DCOMP_ADDR0, wt_dma as u32),
+        e(T_CNA, CNA_CVT_CON5, cvt_channel_mask),
+        e(T_CORE, CORE_MISC_CFG, (2 << 8) | (p.is_spatial as u32)),
+        e(
+            T_CORE,
+            CORE_DATAOUT_SIZE_0,
+            ((out_h - 1) << 16) | (out_w - 1),
+        ),
+        e(T_CORE, CORE_DATAOUT_SIZE_1, out_channel_field),
+        e(T_CORE, CORE_RESERVED_3030, 0),
+        e(T_DPU, DPU_FEATURE_MODE_CFG, (15 << 5) | (2 << 1)),
+        e(
+            T_DPU,
+            DPU_DATA_FORMAT,
+            (out_precision << 29) | (2 << 26) | 2,
+        ),
+        e(T_DPU, DPU_DST_BASE_ADDR, out_dma as u32),
+        e(T_DPU, DPU_DST_SURF_STRIDE, (p.out_width_stride as u32) << 4),
+        e(T_DPU, DPU_DATA_CUBE_WIDTH, out_w - 1),
+        e(T_DPU, DPU_DATA_CUBE_HEIGHT, out_h - 1),
+        e(T_DPU, DPU_DATA_CUBE_NOTCH, 0),
+        e(
+            T_DPU,
+            DPU_DATA_CUBE_CHANNEL,
+            (((s.out_c - 1) as u32) << 16) | out_channel_field,
+        ),
+        e(T_DPU, DPU_BS_CFG, (1 << 6) | (1 << 4) | (1 << 1) | 1),
+        e(
+            T_DPU,
+            DPU_BS_OW_CFG,
+            (size_e << 8) | (size_e << 5) | (size_e << 2) | (1 << 1),
+        ),
+        e(T_DPU, DPU_WDMA_SIZE_0, out_channel_field),
+        e(T_DPU, DPU_WDMA_SIZE_1, ((out_h - 1) << 16) | (out_w - 1)),
+        e(T_DPU, DPU_BN_CFG, (1 << 6) | (1 << 4) | (1 << 1) | 1),
+        e(
+            T_DPU,
+            DPU_EW_CFG,
+            (1 << 9) | (1 << 8) | (1 << 7) | (1 << 1) | 1,
+        ),
+        e(T_DPU, DPU_EW_CVT_SCALE_VALUE, 1),
+        e(
+            T_DPU,
+            DPU_OUT_CVT_SCALE,
+            if hw_out_fp16 { (1 << 16) | 1 } else { 0 },
+        ),
+        e(
+            T_DPU,
+            DPU_SURFACE_ADD,
+            ((p.out_width_stride * 2.max(effective_align_out / 16)) as u32) << 4,
+        ),
+    ]
+}
+
+/// Write `regs` plus a PC-chain tail into `words` at `base` (returns nothing).
+/// `next` gives (dma_addr, next_regs_len) when chaining another task.
+fn write_task(
+    words: &mut [u64],
+    base: usize,
+    regs: &[u64],
+    regcmd_dma: u64,
+    next: Option<(usize, usize)>,
+) {
+    words[base..base + regs.len()].copy_from_slice(regs);
+    let enable = e(T_PC, PC_OPERATION_ENABLE, (6 << 1) | 1);
+    let tail: [u64; 4] = match next {
+        Some((next_offset, next_len)) => {
+            let next_addr = regcmd_dma + (next_offset * 8) as u64;
+            [
+                e(T_PC_REG, PC_BASE_ADDRESS, (next_addr & 0xffff_fff0) as u32),
+                e(
+                    T_PC_REG,
+                    PC_REGISTER_AMOUNTS,
+                    (div_ceil(next_len, 2) + 1) as u32,
+                ),
+                e(T_VERSION, 0, 0),
+                enable,
+            ]
+        }
+        None => [
+            e(T_PC_REG, PC_BASE_ADDRESS, 0),
+            e(T_PC_REG, PC_REGISTER_AMOUNTS, 0),
+            e(T_VERSION, 0, 0),
+            enable,
+        ],
+    };
+    words[base + regs.len()..base + regs.len() + 4].copy_from_slice(&tail);
+}
+
+fn write_u16_slice(buf: &mut crate::buffer::Buffer, data: &[u16]) {
+    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
+    buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+}
+
+fn write_u64_slice(buf: &mut crate::buffer::Buffer, data: &[u64]) {
+    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 8) };
+    buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+}
+
+fn pack_input(s: &Conv2dShape, p: &ConvParams, input: &[u16]) -> Vec<u16> {
+    if p.use_nhwc {
+        let mut out = vec![0u16; s.in_h * p.width_stride * s.in_c];
+        for c in 0..s.in_c {
+            for h in 0..s.in_h {
+                for w in 0..s.in_w {
+                    out[(h * p.width_stride + w) * s.in_c + c] =
+                        input[(c * s.in_h + h) * s.in_w + w];
+                }
+            }
+        }
+        out
+    } else {
+        let aligned_c = align_up(s.in_c, p.align_c);
+        let c2 = p.input_pack_c2;
+        let c1 = div_ceil(aligned_c, c2);
+        let mut out = vec![0u16; c1 * s.in_h * p.width_stride * c2];
+        for c in 0..s.in_c {
+            let c1_idx = c / c2;
+            let lane = c % c2;
+            for h in 0..s.in_h {
+                for w in 0..s.in_w {
+                    let idx = ((c1_idx * s.in_h + h) * p.width_stride + w) * c2 + lane;
+                    out[idx] = input[(c * s.in_h + h) * s.in_w + w];
+                }
+            }
+        }
+        out
+    }
+}
+
+fn pack_weights(s: &Conv2dShape, p: &ConvParams, weight: &[u16]) -> Vec<u16> {
+    let aligned_in_c = p.align_c * div_ceil(s.in_c, p.align_c);
+    let pack_out_c = s.out_c;
+    let ic_group = if aligned_in_c >= 32 && aligned_in_c % 32 == 0 {
+        32
+    } else {
+        p.align_c
+    };
+    // padded[oc][ic][kh][kw]
+    let mut padded = vec![0u16; pack_out_c * aligned_in_c * s.kh * s.kw];
+    for oc in 0..s.out_c {
+        for ic in 0..s.in_c {
+            let src = (oc * s.in_c + ic) * s.kh * s.kw;
+            let dst = (oc * aligned_in_c + ic) * s.kh * s.kw;
+            padded[dst..dst + s.kh * s.kw].copy_from_slice(&weight[src..src + s.kh * s.kw]);
+        }
+    }
+    let ic_blocks = aligned_in_c / ic_group;
+    let mut out = Vec::with_capacity(padded.len());
+    for ocb in 0..div_ceil(pack_out_c, 16) {
+        let block_oc = 16.min(pack_out_c - ocb * 16);
+        for ib in 0..ic_blocks {
+            for i in 0..s.kh {
+                for j in 0..s.kw {
+                    for o in 0..block_oc {
+                        let oc = ocb * 16 + o;
+                        for ii in 0..ic_group {
+                            let ic = ib * ic_group + ii;
+                            out.push(padded[((oc * aligned_in_c + ic) * s.kh + i) * s.kw + j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Raw NPU output surface of a conv2d call (before channel/atom unpacking).
+#[derive(Debug, Clone)]
+pub enum Conv2dRawData {
+    F32(Vec<f32>),
+    F16(Vec<u16>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Conv2dRaw {
+    pub out_h: usize,
+    pub out_w: usize,
+    pub out_width_stride: usize,
+    pub align_out_c: usize,
+    pub unpack_c2: usize,
+    pub data: Conv2dRawData,
+}
+
+/// Run the conv2d kernel and return the raw output surface.
+///
+/// Output channels are processed in 16-channel tiles, one task per tile, each
+/// writing its own 16-channel slab of the output surface.
+pub fn conv2d_f16_raw(
+    dev: &Device,
+    s: Conv2dShape,
+    input: &[u16],
+    weight: &[u16],
+) -> io::Result<Conv2dRaw> {
+    assert_eq!(input.len(), s.in_c * s.in_h * s.in_w);
+    assert_eq!(weight.len(), s.out_c * s.in_c * s.kh * s.kw);
+    let pg = conv_params(&s);
+    let hw_out_fp16 = pg.is_spatial || s.out_c >= 128 || pg.out_width_stride > RK_MAX_CONV_FLAT_STRIDE;
+
+    let unpack_c2 = if hw_out_fp16 {
+        FP16_ATOM_ELEMENTS / FP16_BYTES
+    } else {
+        FP16_ATOM_ELEMENTS / FP32_BYTES
+    };
+    let elem_bytes = if hw_out_fp16 { FP16_BYTES } else { FP32_BYTES };
+    let out_c1 = div_ceil(pg.align_out_c, unpack_c2);
+    let raw_elems = out_c1 * pg.out_width_stride * unpack_c2;
+    let raw_bytes = raw_elems * elem_bytes;
+
+    let data_flags = RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU;
+    let task_flags = data_flags | RKNPU_MEM_KERNEL_MAPPING;
+
+    let mut output_buf = dev.alloc(raw_bytes.max(256), data_flags)?;
+    for b in output_buf.as_mut_slice().iter_mut() {
+        *b = 0;
+    }
+    // Flush the zero fill before the NPU writes into the same cacheable buffer.
+    output_buf.sync_to_device()?;
+
+    let packed_input = pack_input(&s, &pg, input);
+    let mut input_buf = dev.alloc(packed_input.len() * FP16_BYTES, data_flags)?;
+    write_u16_slice(&mut input_buf, &packed_input);
+    input_buf.sync_to_device()?;
+
+    let oc_tiles = div_ceil(s.out_c, 16);
+    let weight_per_oc = s.in_c * s.kh * s.kw;
+    for t in 0..oc_tiles {
+        let oc0 = t * 16;
+        let oc_tile = 16.min(s.out_c - oc0);
+        let ts = Conv2dShape {
+            out_c: oc_tile,
+            ..s
+        };
+        let p = conv_params(&ts);
+        let w_slice = &weight[oc0 * weight_per_oc..(oc0 + oc_tile) * weight_per_oc];
+        let packed_weight = pack_weights(&ts, &p, w_slice);
+
+        let mut weight_buf = dev.alloc(packed_weight.len() * FP16_BYTES, data_flags)?;
+        write_u16_slice(&mut weight_buf, &packed_weight);
+        weight_buf.sync_to_device()?;
+
+        let regs_len = make_conv2d_regs(&ts, 0, 0, 0, hw_out_fp16).len();
+        let regcmd_words = align_up(regs_len + PC_CHAIN_TAIL_QWORDS, 2);
+        let mut regcmd_buf = dev.alloc(regcmd_words * 8, data_flags)?;
+        let mut tasks_buf = dev.alloc(std::mem::size_of::<RknpuTask>(), task_flags)?;
+
+        let out_dma = output_buf.dma_addr()
+            + (t * pg.out_width_stride * 16 * elem_bytes) as u64;
+        let regs = make_conv2d_regs(
+            &ts,
+            input_buf.dma_addr(),
+            weight_buf.dma_addr(),
+            out_dma,
+            hw_out_fp16,
+        );
+        let mut words = vec![0u64; regcmd_words];
+        write_task(&mut words, 0, &regs, regcmd_buf.dma_addr(), None);
+        write_u64_slice(&mut regcmd_buf, &words);
+
+        let task = RknpuTask {
+            op_idx: 1,
+            enable_mask: 0xd,
+            int_mask: (1 << 8) | (1 << 9),
+            int_clear: 0x1ffff,
+            regcfg_amount: regs.len() as u32,
+            regcmd_addr: regcmd_buf.dma_addr(),
+            ..Default::default()
+        };
+        {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&task as *const RknpuTask) as *const u8,
+                    std::mem::size_of::<RknpuTask>(),
+                )
+            };
+            tasks_buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        }
+        regcmd_buf.sync_to_device()?;
+        tasks_buf.sync_to_device()?;
+
+        dev.reset()?;
+        let mut submit = RknpuSubmit {
+            flags: RKNPU_JOB_PC | RKNPU_JOB_BLOCK,
+            timeout: 6000,
+            task_start: 0,
+            task_number: 1,
+            task_counter: 0,
+            priority: 0,
+            task_obj_addr: tasks_buf.obj_addr(),
+            iommu_domain_id: 0,
+            reserved: 0,
+            task_base_addr: 0,
+            hw_elapse_time: 0,
+            core_mask: 1,
+            fence_fd: -1,
+            subcore_task: [
+                RknpuSubcoreTask {
+                    task_start: 0,
+                    task_number: 1,
+                },
+                RknpuSubcoreTask {
+                    task_start: 1,
+                    task_number: 0,
+                },
+                RknpuSubcoreTask {
+                    task_start: 1,
+                    task_number: 0,
+                },
+                RknpuSubcoreTask::default(),
+                RknpuSubcoreTask::default(),
+            ],
+        };
+        dev.submit(&mut submit)?;
+    }
+    output_buf.sync_from_device()?;
+
+    let out_raw = output_buf.as_slice();
+    let data = if hw_out_fp16 {
+        let words = unsafe { std::slice::from_raw_parts(out_raw.as_ptr() as *const u16, raw_elems) };
+        Conv2dRawData::F16(words.to_vec())
+    } else {
+        let words = unsafe { std::slice::from_raw_parts(out_raw.as_ptr() as *const u32, raw_elems) };
+        Conv2dRawData::F32(words.iter().map(|w| f32::from_bits(*w)).collect())
+    };
+    Ok(Conv2dRaw {
+        out_h: pg.out_h,
+        out_w: pg.out_w,
+        out_width_stride: pg.out_width_stride,
+        align_out_c: pg.align_out_c,
+        unpack_c2,
+        data,
+    })
+}
+
+impl Conv2dRaw {
+    /// Unpack the raw output surface into `[out_c][out_h][out_w]` as f32.
+    pub fn unpack(&self, out_c: usize) -> Vec<f32> {
+        let atoms = self.out_h * self.out_w;
+        let mut result = vec![0f32; out_c * atoms];
+        for c in 0..out_c {
+            let c1_idx = c / self.unpack_c2;
+            let lane = c % self.unpack_c2;
+            for atom in 0..atoms {
+                let idx = (c1_idx * self.out_width_stride + atom) * self.unpack_c2 + lane;
+                let v = match &self.data {
+                    Conv2dRawData::F32(v) => v[idx],
+                    Conv2dRawData::F16(v) => half::to_f32(v[idx]),
+                };
+                result[c * atoms + atom] = v;
+            }
+        }
+        result
+    }
+}
+
+/// FP16 Conv2D (batch 1, groups 1, stride 1, valid padding) on the NPU.
+///
+/// `input` is `[in_c][in_h][in_w]` binary16 bits, `weight` is
+/// `[out_c][in_c][kh][kw]` binary16 bits. Returns `[out_c][out_h][out_w]`
+/// as `f32` (values are the hardware result, fp16-rounded when the NPU writes
+/// fp16).
+pub fn conv2d_f16(
+    dev: &Device,
+    s: Conv2dShape,
+    input: &[u16],
+    weight: &[u16],
+) -> io::Result<Vec<f32>> {
+    let raw = conv2d_f16_raw(dev, s, input, weight)?;
+    Ok(raw.unpack(s.out_c))
+}

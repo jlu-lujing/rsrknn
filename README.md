@@ -39,4 +39,8 @@ cargo test
   fp32 C (m×n) via CNA/CORE/DPU with a PC-chained register program. Tested
   against a scalar reference (max_diff 0 on shapes up to 128×64×64 including
   non-multiples of 32).
-- Next: M2 — conv2d / pooling / elementwise kernels.
+- M2 (conv2d): `ops::conv::conv2d_f16` — fp16 Conv2D (batch 1, groups 1,
+  stride 1, valid padding), any kernel size, CNA/CORE/DPU register program,
+  input/weight packing, 16-channel output tiling. Tested against a scalar
+  reference (max_diff 0) for 1x1 / 3x3 / 5x5 / 3x5, in_c 4..64, out_c 16..48.
+- Next: pooling, elementwise add, more conv variants (stride/padding/groups).
