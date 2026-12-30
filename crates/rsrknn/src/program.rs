@@ -1095,39 +1095,18 @@ impl Program {
                     to_f32s(&sum)
                 }
                 LayerOp::GlobalAveragePool => {
+                    // CPU: global average is a cheap reduction; the NPU path
+                    // would need one submit per 8-channel block.
                     let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                     let (c, h, w) = (out_dims[1], x.dims[2], x.dims[3]);
-                    let x16 = to_u16(&x.data);
+                    let plane = h * w;
                     let mut out = vec![0f32; c];
-                    let mut c0 = 0usize;
-                    while c0 < c {
-                        let mut atoms = vec![0u16; h * w * 8];
-                        for l in 0..8 {
-                            if c0 + l < c {
-                                for a in 0..h * w {
-                                    atoms[a * 8 + l] = x16[(c0 + l) * h * w + a];
-                                }
-                            }
+                    for ch in 0..c {
+                        let mut sum = 0f64;
+                        for v in &x.data[ch * plane..(ch + 1) * plane] {
+                            sum += *v as f64;
                         }
-                        let shape = PoolShape {
-                            in_h: h,
-                            in_w: w,
-                            channels: 8,
-                            out_h: 1,
-                            out_w: 1,
-                            kernel_h: h,
-                            kernel_w: w,
-                            stride_h: h,
-                            stride_w: w,
-                            padding: (0, 0, 0, 0),
-                        };
-                        let pooled = pool_f16(dev, shape, PoolMethod::Average, &atoms)?;
-                        for l in 0..8 {
-                            if c0 + l < c {
-                                out[c0 + l] = to_f32(pooled[l]);
-                            }
-                        }
-                        c0 += 8;
+                        out[ch] = (sum / plane as f64) as f32;
                     }
                     out
                 }

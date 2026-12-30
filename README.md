@@ -60,5 +60,9 @@ cargo test
   synthetic op-chain model (conv/relu/maxpool/concat/sigmoid/transpose/
   reduce/matmul/softmax/mul/sub/leakyrelu/reduce-sum/reshape/gemm) with every
   intermediate within 0.003 of ONNX Runtime.
-- Next: more ONNX ops (Concat/Relu/MatMul/Softmax...), graph-level scheduling,
-  and quantized (W8A8) conv.
+- Performance: `RKNPU_ACT_RESET` costs ~107 ms, so resets happen only when the
+  op family changes (CNA / DPU-EW / PPU), and global average pooling runs on
+  the CPU. MobileNetV2-12 now runs in ~2.6 s (was ~118 s); a 32-channel conv
+  submit is ~0.3 ms.
+- Next: quantized (W8A8) conv, multi-core task submission, more graph-level
+  fusion.

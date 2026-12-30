@@ -760,7 +760,7 @@ pub fn conv2d_f16_raw(
         regcmd_buf.sync_to_device()?;
         tasks_buf.sync_to_device()?;
 
-        dev.reset()?;
+        super::ensure_family(dev, super::FAMILY_CNA)?;
         let mut submit = RknpuSubmit {
             flags: RKNPU_JOB_PC | RKNPU_JOB_BLOCK,
             timeout: 6000,

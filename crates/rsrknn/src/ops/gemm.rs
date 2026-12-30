@@ -426,7 +426,7 @@ pub fn gemm_f16(
     regcmd.sync_to_device()?;
     tasks_buf.sync_to_device()?;
 
-    dev.reset()?;
+    super::ensure_family(dev, super::FAMILY_CNA)?;
     let n_tasks_u32 = n_tasks as u32;
     let mut submit = RknpuSubmit {
         flags: RKNPU_JOB_PC | RKNPU_JOB_BLOCK | RKNPU_JOB_PINGPONG,
