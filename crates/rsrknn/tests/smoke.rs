@@ -1,5 +1,5 @@
-use rknpu::ioctl::*;
-use rknpu::Device;
+use rsrknn::ioctl::*;
+use rsrknn::Device;
 
 #[test]
 fn detect_device() {

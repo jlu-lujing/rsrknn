@@ -1,0 +1,8 @@
+[package]
+name = "rsrknn"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Open Rust stack for the Rockchip RK3588 NPU: direct rknpu DRM access, NPU kernels and ONNX compilation"
+
+[dependencies]
