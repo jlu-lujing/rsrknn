@@ -1440,38 +1440,26 @@ fn clamp_f16(v: u16, clamp: Option<(f32, f32)>) -> u16 {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-/// Convert 8 binary16 lanes -> f32, add per-lane bias, clamp to [lo, hi],
-/// convert back to binary16. `src`/`dst` lengths must be multiples of 8.
-unsafe fn epilogue_u16_row(src: &[u16], dst: &mut [u16], bias8: [f32; 8], lo: f32, hi: f32) {
-    use std::arch::aarch64::{float32x4_t, uint64x2_t};
-    let blo: float32x4_t = std::mem::transmute([bias8[0], bias8[1], bias8[2], bias8[3]]);
-    let bhi: float32x4_t = std::mem::transmute([bias8[4], bias8[5], bias8[6], bias8[7]]);
-    let vlo: float32x4_t = std::mem::transmute([lo; 4]);
-    let vhi: float32x4_t = std::mem::transmute([hi; 4]);
+/// f16 vector epilogue: add per-lane fp16 bias, clamp to [lo, hi] (fp16 bits).
+unsafe fn epilogue_u16_row_h(src: &[u16], dst: &mut [u16], bias_h: [u16; 8], lo_h: u16, hi_h: u16) {
+    use std::arch::aarch64::uint64x2_t;
+    let bvec: uint64x2_t = std::mem::transmute(bias_h);
+    let lvec: uint64x2_t = std::mem::transmute([lo_h; 8]);
+    let hvec: uint64x2_t = std::mem::transmute([hi_h; 8]);
     let n = src.len();
     let mut i = 0usize;
     while i + 8 <= n {
         let raw = std::ptr::read_unaligned(src.as_ptr().add(i) as *const uint64x2_t);
         let out: uint64x2_t;
         std::arch::asm!(
-            "fcvtl {f0:v}.4s, {x:v}.4h",
-            "fcvtl2 {f1:v}.4s, {x:v}.8h",
-            "fadd {f0:v}.4s, {f0:v}.4s, {blo:v}.4s",
-            "fadd {f1:v}.4s, {f1:v}.4s, {bhi:v}.4s",
-            "fmax {f0:v}.4s, {f0:v}.4s, {vlo:v}.4s",
-            "fmax {f1:v}.4s, {f1:v}.4s, {vlo:v}.4s",
-            "fmin {f0:v}.4s, {f0:v}.4s, {vhi:v}.4s",
-            "fmin {f1:v}.4s, {f1:v}.4s, {vhi:v}.4s",
-            "fcvtn {o:v}.4h, {f0:v}.4s",
-            "fcvtn2 {o:v}.8h, {f1:v}.4s",
-            x = in(vreg) raw,
-            blo = in(vreg) blo,
-            bhi = in(vreg) bhi,
-            vlo = in(vreg) vlo,
-            vhi = in(vreg) vhi,
-            f0 = out(vreg) _,
-            f1 = out(vreg) _,
-            o = out(vreg) out,
+            ".arch_extension fp16",
+            "fadd {x:v}.8h, {x:v}.8h, {b:v}.8h",
+            "fmax {x:v}.8h, {x:v}.8h, {lo:v}.8h",
+            "fmin {x:v}.8h, {x:v}.8h, {hi:v}.8h",
+            x = inout(vreg) raw => out,
+            b = in(vreg) bvec,
+            lo = in(vreg) lvec,
+            hi = in(vreg) hvec,
         );
         std::ptr::write_unaligned(dst.as_mut_ptr().add(i) as *mut uint64x2_t, out);
         i += 8;
@@ -1939,11 +1927,15 @@ impl ConvModel {
                     if clamp.is_none() {
                         match nc {
                             3 => {
+                                let r = &src[oy * w..oy * w + w];
+                                let g = &src[plane + oy * w..plane + oy * w + w];
+                                let b = &src[2 * plane + oy * w..2 * plane + oy * w + w];
+                                let drow = &mut dst_row[pad_l * 3..(pad_l + w) * 3];
                                 for ox in 0..w {
-                                    let d = (ox + pad_l) * 3;
-                                    dst_row[d] = half::from_f32(src[oy * w + ox]);
-                                    dst_row[d + 1] = half::from_f32(src[plane + oy * w + ox]);
-                                    dst_row[d + 2] = half::from_f32(src[2 * plane + oy * w + ox]);
+                                    let d = ox * 3;
+                                    drow[d] = half::from_f32(r[ox]);
+                                    drow[d + 1] = half::from_f32(g[ox]);
+                                    drow[d + 2] = half::from_f32(b[ox]);
                                 }
                             }
                             _ => {
@@ -2070,19 +2062,21 @@ impl ConvModel {
                         #[cfg(target_arch = "aarch64")]
                         {
                             let base_c = sl.src_c0 + bb * 8;
-                            let mut b8 = [0f32; 8];
+                            let mut b8 = [0u16; 8];
                             if let Some(b) = bias {
                                 for l in 0..8 {
                                     let c = base_c + l;
                                     if c < b.len() {
-                                        b8[l] = b[c];
+                                        b8[l] = half::from_f32(b[c]);
                                     }
                                 }
                             }
-                            let (lo, hi) =
-                                clamp.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
+                            let (lo_h, hi_h) = match clamp {
+                                Some((lo, hi)) => (half::from_f32(lo), half::from_f32(hi)),
+                                None => (0xfc00u16, 0x7c00u16),
+                            };
                             unsafe {
-                                epilogue_u16_row(srow, drow, b8, lo, hi);
+                                epilogue_u16_row_h(srow, drow, b8, lo_h, hi_h);
                             }
                         }
                         #[cfg(not(target_arch = "aarch64"))]
@@ -2131,19 +2125,21 @@ impl ConvModel {
                         #[cfg(target_arch = "aarch64")]
                         {
                             let base_c = sl.src_c0 + bb * 8;
-                            let mut b8 = [0f32; 8];
+                            let mut b8 = [0u16; 8];
                             if let Some(b) = bias {
                                 for l in 0..8 {
                                     let c = base_c + l;
                                     if c < b.len() {
-                                        b8[l] = b[c];
+                                        b8[l] = half::from_f32(b[c]);
                                     }
                                 }
                             }
-                            let (lo, hi) =
-                                clamp.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
+                            let (lo_h, hi_h) = match clamp {
+                                Some((lo, hi)) => (half::from_f32(lo), half::from_f32(hi)),
+                                None => (0xfc00u16, 0x7c00u16),
+                            };
                             unsafe {
-                                epilogue_u16_row(srow, drow, b8, lo, hi);
+                                epilogue_u16_row_h(srow, drow, b8, lo_h, hi_h);
                             }
                         }
                         #[cfg(not(target_arch = "aarch64"))]
@@ -2226,11 +2222,11 @@ mod epilogue_bench {
         let t0 = std::time::Instant::now();
         for _ in 0..10 {
             unsafe {
-                epilogue_u16_row(&src, &mut dst, [0.1, -0.2, 0.3, 0.4, 0.5, -0.6, 0.7, 0.8], 0.0, 6.0);
+                epilogue_u16_row_h(&src, &mut dst, [0x3c00; 8], 0x0000, 0x4600);
             }
         }
         let ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
-        eprintln!("epilogue_u16_row: {n} words ({} MB r+w) in {ms:.2} ms -> {:.1} GB/s", n * 4 / 1_000_000, (n as f64 * 4.0) / 1e6 / (ms / 1e3) / 1000.0);
+        eprintln!("epilogue_u16_row_h: {n} words ({} MB r+w) in {ms:.2} ms -> {:.1} GB/s", n * 4 / 1_000_000, (n as f64 * 4.0) / 1e6 / (ms / 1e3) / 1000.0);
         // plain copy reference
         let t0 = std::time::Instant::now();
         for _ in 0..10 {

@@ -224,6 +224,56 @@ unsafe fn add_u16_row(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+/// dst[i] = f16( clamp(f16(a[i]) + biasA, clampA) + clamp(f16(b[i]) + biasB, clampB) )
+unsafe fn add_u16_row_h(
+    a: &[u16],
+    b: &[u16],
+    dst: &mut [u16],
+    bias_a: [u16; 8],
+    bias_b: [u16; 8],
+    ca: (u16, u16),
+    cb: (u16, u16),
+) {
+    use std::arch::aarch64::uint64x2_t;
+    let ba: uint64x2_t = std::mem::transmute(bias_a);
+    let bb: uint64x2_t = std::mem::transmute(bias_b);
+    let calo: uint64x2_t = std::mem::transmute([ca.0; 8]);
+    let cahi: uint64x2_t = std::mem::transmute([ca.1; 8]);
+    let cblo: uint64x2_t = std::mem::transmute([cb.0; 8]);
+    let cbhi: uint64x2_t = std::mem::transmute([cb.1; 8]);
+    let n = a.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let ra = std::ptr::read_unaligned(a.as_ptr().add(i) as *const uint64x2_t);
+        let rb = std::ptr::read_unaligned(b.as_ptr().add(i) as *const uint64x2_t);
+        let aout: uint64x2_t;
+        let bout: uint64x2_t;
+        std::arch::asm!(
+            ".arch_extension fp16",
+            "fadd {a:v}.8h, {a:v}.8h, {ba:v}.8h",
+            "fadd {b:v}.8h, {b:v}.8h, {bb:v}.8h",
+            "fmax {a:v}.8h, {a:v}.8h, {calo:v}.8h",
+            "fmin {a:v}.8h, {a:v}.8h, {cahi:v}.8h",
+            "fmax {b:v}.8h, {b:v}.8h, {cblo:v}.8h",
+            "fmin {b:v}.8h, {b:v}.8h, {cbhi:v}.8h",
+            "fadd {a:v}.8h, {a:v}.8h, {b:v}.8h",
+            a = inout(vreg) ra => aout,
+            b = inout(vreg) rb => bout,
+            ba = in(vreg) ba,
+            bb = in(vreg) bb,
+            calo = in(vreg) calo,
+            cahi = in(vreg) cahi,
+            cblo = in(vreg) cblo,
+            cbhi = in(vreg) cbhi,
+        );
+        std::ptr::write_unaligned(dst.as_mut_ptr().add(i) as *mut uint64x2_t, aout);
+        let _ = bout;
+        i += 8;
+    }
+}
+
 impl FastPlan {
     pub fn build(prog: &Program, dev: &Device) -> Option<FastPlan> {
         if prog.inputs.len() != 1 {
@@ -512,6 +562,8 @@ impl FastPlan {
         let mut t_add = std::time::Duration::ZERO;
         let mut t_other = std::time::Duration::ZERO;
         let mut n_conv = 0usize;
+        let mut t_fill_native = std::time::Duration::ZERO;
+        let mut t_fill_nchw = std::time::Duration::ZERO;
         // Per-run state: last F32 vector.
         let mut f32_buf: Vec<f32> = Vec::new();
         let mut f32_take: Option<Vec<f32>> = Some(input.to_vec());
@@ -531,9 +583,12 @@ impl FastPlan {
                             })?;
                             let h = self.models[mi].in_h;
                             let w = self.models[mi].in_w;
+                            let tf = std::time::Instant::now();
                             self.models[mi].fill_from_nchw_f32(&data, h, w, None)?;
+                            if timing { t_fill_nchw += tf.elapsed(); }
                         }
                         Some(src) => {
+                            let tf = std::time::Instant::now();
                             let info = self.info_of(*src);
                             let (ptr, len) = {
                                 let s = Self::src_slice(*src, &self.models, &self.add_bufs);
@@ -545,6 +600,7 @@ impl FastPlan {
                             self.models[mi].fill_from_native(
                                 src_data, info.h, info.w, info.out_ws, bias, clamp,
                             )?;
+                            if timing { t_fill_native += tf.elapsed(); }
                         }
                     }
                     let tt1 = std::time::Instant::now();
@@ -585,21 +641,23 @@ impl FastPlan {
                     let per_block = info.out_ws * 8;
                     #[cfg(target_arch = "aarch64")]
                     {
+                        let ca_h = (from_f32(ca.0), from_f32(ca.1));
+                        let cb_h = (from_f32(cb.0), from_f32(cb.1));
                         for c1 in 0..info.out_c1 {
                             let base_c = c1 * 8;
-                            let mut b8a = [0f32; 8];
-                            let mut b8b = [0f32; 8];
+                            let mut b8a = [0u16; 8];
+                            let mut b8b = [0u16; 8];
                             if let Some(b) = ba {
                                 for l in 0..8 {
                                     if base_c + l < b.len() {
-                                        b8a[l] = b[base_c + l];
+                                        b8a[l] = from_f32(b[base_c + l]);
                                     }
                                 }
                             }
                             if let Some(b) = bb {
                                 for l in 0..8 {
                                     if base_c + l < b.len() {
-                                        b8b[l] = b[base_c + l];
+                                        b8b[l] = from_f32(b[base_c + l]);
                                     }
                                 }
                             }
@@ -607,7 +665,7 @@ impl FastPlan {
                             let e = ((c1 + 1) * per_block).min(dst.len()).min(la.len()).min(lb.len());
                             if e > s {
                                 unsafe {
-                                    add_u16_row(&la[s..e], &lb[s..e], &mut dst[s..e], b8a, b8b, ca, cb);
+                                    add_u16_row_h(&la[s..e], &lb[s..e], &mut dst[s..e], b8a, b8b, ca_h, cb_h);
                                 }
                             }
                         }
@@ -734,8 +792,8 @@ impl FastPlan {
         if timing {
             let (fl, fs, ss, fnchw) = crate::ops::conv::conv_stats();
             eprintln!(
-                "fast: convs={} fill={:?} submit={:?} add={:?} other={:?} wall={:?} [fill_loop={}ms fill_sync={}ms submit_sync={}ms fill_nchw={}ms]",
-                n_conv, t_fill, t_submit, t_add, t_other, t_all0.elapsed(),
+                "fast: convs={} fill={:?} (native={:?} nchw={:?}) submit={:?} add={:?} other={:?} wall={:?} [fill_loop={}ms fill_sync={}ms submit_sync={}ms fill_nchw={}ms]",
+                n_conv, t_fill, t_fill_native, t_fill_nchw, t_submit, t_add, t_other, t_all0.elapsed(),
                 fl / 1_000_000, fs / 1_000_000, ss / 1_000_000, fnchw / 1_000_000
             );
         }
