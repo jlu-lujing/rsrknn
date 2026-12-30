@@ -56,6 +56,24 @@ const DPU_SURFACE_ADD: u64 = 0x40c0;
 
 // DPU RDMA
 const RDMA_S_POINTER: u64 = 0x5004;
+const RDMA_DATA_CUBE_WIDTH: u64 = 0x500c;
+const RDMA_DATA_CUBE_HEIGHT: u64 = 0x5010;
+const RDMA_DATA_CUBE_CHANNEL: u64 = 0x5014;
+const RDMA_SRC_BASE_ADDR: u64 = 0x5018;
+const RDMA_BRDMA_CFG: u64 = 0x501c;
+const RDMA_BS_BASE_ADDR: u64 = 0x5020;
+const RDMA_NRDMA_CFG: u64 = 0x5028;
+const RDMA_BN_BASE_ADDR: u64 = 0x502c;
+const RDMA_EW_BASE_ADDR: u64 = 0x5038;
+const RDMA_EW_SURF_STRIDE: u64 = 0x5040;
+const RDMA_SRC_DMA_CFG: u64 = 0x5048;
+const RDMA_WEIGHT: u64 = 0x5068;
+const RDMA_EW_SURF_NOTCH: u64 = 0x506c;
+const DPU_BS_ALU_CFG: u64 = 0x4044;
+const DPU_BS_MUL_CFG: u64 = 0x4048;
+const DPU_BN_ALU_CFG: u64 = 0x4064;
+const DPU_BN_MUL_CFG: u64 = 0x4068;
+const DPU_BN_RELUX_CMP: u64 = 0x406c;
 const RDMA_ERDMA_CFG: u64 = 0x5034;
 const RDMA_FEATURE_MODE_CFG: u64 = 0x5044;
 
@@ -250,6 +268,13 @@ fn conv_params(s: &Conv2dShape) -> ConvParams {
     }
 }
 
+/// Number of input C1 planes (8-channel blocks) a conv expects given its
+/// packed input layout.
+pub fn conv_input_c1(s: &Conv2dShape) -> usize {
+    let p = conv_params(s);
+    div_ceil(align_up(s.in_c, p.align_c), p.input_pack_c2)
+}
+
 fn dma_strides(in_h: usize, width_stride: usize, use_nhwc: bool) -> (u32, u32) {
     if use_nhwc {
         (
@@ -333,6 +358,27 @@ pub fn make_conv2d_regs(
     make_conv2d_regs_ex(s, in_dma, wt_dma, out_dma, hw_out_fp16, None)
 }
 
+/// Bind a conv's input to an existing buffer holding the producer conv's
+/// native fp16 output (`[c1][plane_stride_atoms][8]` layout, contiguous rows
+/// of `in_w` atoms).
+#[derive(Debug, Clone, Copy)]
+pub struct DirectInput {
+    pub dma: u64,
+    pub plane_stride_atoms: usize,
+}
+
+/// DPU epilogue fusion: bias via BS ALU (external f32 operand read through
+/// the DPU RDMA) and ReLU+RELUX clamp (`relux_max`) via the BN unit.
+#[derive(Debug, Clone, Copy)]
+pub struct DpuEpilogue {
+    /// `Some(dma)` -> BS ALU adds a per-channel f32 bias read via DPU RDMA;
+    /// `None` -> BS bypassed (conv output flows straight to BN).
+    pub bias_dma: Option<u64>,
+    /// `Some(max)` -> BN applies ReLU + RELUX clamp to [0, max];
+    /// `None` -> BN bypassed (bias only, no activation).
+    pub relux_max: Option<f32>,
+}
+
 /// Like [`make_conv2d_regs`], with an optional output surface stride override
 /// (used when tiled tasks write into one full-size output surface).
 pub fn make_conv2d_regs_ex(
@@ -342,6 +388,30 @@ pub fn make_conv2d_regs_ex(
     out_dma: u64,
     hw_out_fp16: bool,
     out_stride_override: Option<usize>,
+) -> Vec<u64> {
+    make_conv2d_regs_fused(
+        s,
+        in_dma,
+        wt_dma,
+        out_dma,
+        hw_out_fp16,
+        out_stride_override,
+        None,
+        None,
+    )
+}
+
+/// Same as [`make_conv2d_regs_ex`] with an optional DPU-side bias+relu6
+/// epilogue (matches the register pattern found in RKNN-compiled models).
+pub fn make_conv2d_regs_fused(
+    s: &Conv2dShape,
+    in_dma: u64,
+    wt_dma: u64,
+    out_dma: u64,
+    hw_out_fp16: bool,
+    out_stride_override: Option<usize>,
+    epilogue: Option<DpuEpilogue>,
+    surf_stride_override: Option<u32>,
 ) -> Vec<u64> {
     let p = conv_params(s);
     let out_stride = out_stride_override.unwrap_or(p.out_width_stride);
@@ -399,13 +469,14 @@ pub fn make_conv2d_regs_ex(
     let conv_mode = if p.is_depthwise { 3u32 } else { 0 };
     let out_h = p.out_h as u32;
     let out_w = p.out_w as u32;
-    let (line_stride, surf_stride) = dma_strides(p.in_h, p.width_stride, p.use_nhwc);
+    let (line_stride, surf_stride_default) = dma_strides(p.in_h, p.width_stride, p.use_nhwc);
+    let surf_stride = surf_stride_override.unwrap_or(surf_stride_default);
 
-    vec![
+    let mut regs = vec![
         e(T_DPU, DPU_S_POINTER, (1 << 3) | (1 << 2) | (1 << 1)),
-        e(T_RDMA, RDMA_S_POINTER, 0),
-        e(T_RDMA, RDMA_ERDMA_CFG, 0),
-        e(T_RDMA, RDMA_FEATURE_MODE_CFG, 0),
+        // NOTE: DPU RDMA registers are only programmed when the fused
+        // epilogue is in use; zeroing them here leaves the RDMA block in a
+        // state that makes a later RDMA-enabled task time out.
         e(T_CNA, CNA_CONV_CON1, (2 << 4) | (2 << 7) | conv_con1_extra | conv_mode),
         e(T_CNA, CNA_CONV_CON2, feature_grains << 4),
         e(T_CNA, CNA_CONV_CON3, ((s.stride_h as u32) << 3) | (s.stride_w as u32)),
@@ -514,8 +585,73 @@ pub fn make_conv2d_regs_ex(
             DPU_SURFACE_ADD,
             ((out_stride * 2.max(effective_align_out / 16)) as u32) << 4,
         ),
-    ]
+    ];
+
+    if let Some(ep) = epilogue {
+        // BS core: ALU = Add with external operand (bias from DPU RDMA);
+        // BN core: ReLU + RELUX clamp at relux_max.
+        if ep.bias_dma.is_some() {
+            patch_reg(&mut regs, T_DPU, DPU_BS_CFG, 0x20150);
+        }
+        if let Some(max) = ep.relux_max {
+            patch_reg(&mut regs, T_DPU, DPU_BN_CFG, 0x92);
+            patch_reg(&mut regs, T_DPU, DPU_BN_RELUX_CMP, max.to_bits());
+        } else if ep.bias_dma.is_some() {
+            patch_reg(&mut regs, T_DPU, DPU_BN_CFG, 0x53);
+            patch_reg(&mut regs, T_DPU, DPU_BN_RELUX_CMP, 0);
+        }
+        if ep.bias_dma.is_some() {
+            patch_reg(&mut regs, T_DPU, DPU_BS_ALU_CFG, 0);
+            patch_reg(&mut regs, T_DPU, DPU_BS_MUL_CFG, 0);
+            patch_reg(&mut regs, T_DPU, DPU_BN_ALU_CFG, 0);
+            patch_reg(&mut regs, T_DPU, DPU_BN_MUL_CFG, 0);
+            // Note: the DPU RDMA ping-pong mode (S_POINTER bits 1..3) leaves a
+            // stale BS operand base across submits when tasks use different bias
+            // addresses, so keep the RDMA registers single-buffered.
+            patch_reg(&mut regs, T_RDMA, RDMA_S_POINTER, 0);
+            patch_reg(&mut regs, T_RDMA, RDMA_DATA_CUBE_WIDTH, (p.out_w - 1) as u32);
+            patch_reg(&mut regs, T_RDMA, RDMA_DATA_CUBE_HEIGHT, (p.out_h - 1) as u32);
+            // Per-task channel field (not the full model's): the DPU RDMA uses
+            // this as the BS operand read geometry; a larger value desyncs the
+            // per-channel bias fetch across chained tasks.
+            patch_reg(
+                &mut regs,
+                T_RDMA,
+                RDMA_DATA_CUBE_CHANNEL,
+                p.out_channel_field as u32,
+            );
+            patch_reg(&mut regs, T_RDMA, RDMA_SRC_BASE_ADDR, 0);
+            patch_reg(&mut regs, T_RDMA, RDMA_BRDMA_CFG, 2);
+            patch_reg(&mut regs, T_RDMA, RDMA_BS_BASE_ADDR, ep.bias_dma.unwrap() as u32);
+            patch_reg(&mut regs, T_RDMA, RDMA_NRDMA_CFG, 0);
+            patch_reg(&mut regs, T_RDMA, RDMA_BN_BASE_ADDR, 0);
+            patch_reg(&mut regs, T_RDMA, RDMA_ERDMA_CFG, 1);
+            patch_reg(&mut regs, T_RDMA, RDMA_EW_BASE_ADDR, 0);
+            patch_reg(&mut regs, T_RDMA, RDMA_EW_SURF_STRIDE, 0);
+            // feature_mode_cfg bits 2:1 = conv_mode (3 for depthwise); matches
+            // the value RKNN writes (0x17850 dense / 0x17856 depthwise).
+            let rfm = 0x17850u32 | (if p.is_depthwise { 3 } else { 0 } << 1);
+            patch_reg(&mut regs, T_RDMA, RDMA_FEATURE_MODE_CFG, rfm);
+            patch_reg(&mut regs, T_RDMA, RDMA_SRC_DMA_CFG, 0);
+            patch_reg(&mut regs, T_RDMA, 0x504c, 0);
+            patch_reg(&mut regs, T_RDMA, 0x5064, 0);
+            patch_reg(&mut regs, T_RDMA, RDMA_WEIGHT, 0x01010101);
+            patch_reg(&mut regs, T_RDMA, RDMA_EW_SURF_NOTCH, 0);
+        }
+    }
+    regs
 }
+
+fn patch_reg(regs: &mut Vec<u64>, target: u64, addr: u64, value: u32) {
+    for q in regs.iter_mut() {
+        if (*q >> 48) == target && (*q & 0xffff) == addr {
+            *q = e(target, addr, value);
+            return;
+        }
+    }
+    regs.push(e(target, addr, value));
+}
+
 
 /// Write `regs` plus a PC-chain tail into `words` at `base` (returns nothing).
 /// `next` gives (dma_addr, next_regs_len) when chaining another task.
@@ -1415,6 +1551,7 @@ pub struct ConvModel {
     weight_buf: Buffer,
     regcmd: Buffer,
     tasks: Buffer,
+    bias_buf: Option<Buffer>,
     n_tasks: usize,
     multicore: bool,
     segs: [(usize, usize); 3],
@@ -1466,10 +1603,71 @@ unsafe fn epilogue_u16_row_h(src: &[u16], dst: &mut [u16], bias_h: [u16; 8], lo_
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+/// Convert one row of NCHW fp32 RGB (3 planes) into interleaved fp16 pixels.
+unsafe fn store_rgb_f16_row(dst: *mut u16, r: *const f32, g: *const f32, b: *const f32, w: usize) {
+    use std::arch::aarch64::float32x4_t;
+    let mut x = 0usize;
+    while x + 4 <= w {
+        let rv = std::ptr::read_unaligned(r.add(x) as *const float32x4_t);
+        let gv = std::ptr::read_unaligned(g.add(x) as *const float32x4_t);
+        let bv = std::ptr::read_unaligned(b.add(x) as *const float32x4_t);
+        std::arch::asm!(
+            ".arch_extension fp16",
+            "fcvtn v0.4h, {r:v}.4s",
+            "fcvtn v1.4h, {g:v}.4s",
+            "fcvtn v2.4h, {b:v}.4s",
+            "st3 {{v0.4h, v1.4h, v2.4h}}, [{d}]",
+            r = in(vreg) rv,
+            g = in(vreg) gv,
+            b = in(vreg) bv,
+            d = in(reg) dst.add(x * 3),
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+        );
+        x += 4;
+    }
+    while x < w {
+        let d = dst.add(x * 3);
+        *d = half::from_f32(*r.add(x));
+        *d.add(1) = half::from_f32(*g.add(x));
+        *d.add(2) = half::from_f32(*b.add(x));
+        x += 1;
+    }
+}
+
 impl ConvModel {
     /// Build the model: pack weights, allocate persistent buffers, build the
     /// register program and task descriptors.
     pub fn new(dev: &Device, s: Conv2dShape, weight: &[u16]) -> io::Result<ConvModel> {
+        Self::new_fused(dev, s, weight, None, None)
+    }
+
+    /// Build a ConvModel whose DPU applies `bias` (f32, external BS ALU
+    /// operand) and optionally a ReLU + RELUX clamp to `[0, relux_max]` in
+    /// hardware. `bias` must have one value per output channel.
+    pub fn new_fused(
+        dev: &Device,
+        s: Conv2dShape,
+        weight: &[u16],
+        bias: Option<&[f32]>,
+        relux_max: Option<f32>,
+    ) -> io::Result<ConvModel> {
+        Self::new_fused_direct(dev, s, weight, bias, relux_max, None)
+    }
+
+    /// Like [`ConvModel::new_fused`], optionally reading the input directly
+    /// from a producer conv's output buffer (no input copy).
+    pub fn new_fused_direct(
+        dev: &Device,
+        s: Conv2dShape,
+        weight: &[u16],
+        bias: Option<&[f32]>,
+        relux_max: Option<f32>,
+        direct: Option<DirectInput>,
+    ) -> io::Result<ConvModel> {
         assert_eq!(weight.len(), s.weight_len());
         let pg = conv_params(&s);
         // Fast path always writes fp16 native output ([c1][ws][8]).
@@ -1621,8 +1819,13 @@ impl ConvModel {
                 c1 * ih_p * sp.width_stride * c2
             };
             let src_c0 = if s.is_depthwise() { chans[sc.chan].c0 } else { 0 };
+            let off = match direct {
+                // direct read: start at row oy0 of the producer plane
+                Some(_) => sc.oy0 * s.in_w * 16,
+                None => in_total,
+            };
             slices.push(SliceGeom {
-                off: in_total,
+                off,
                 len,
                 src_c0,
                 ih_p,
@@ -1634,7 +1837,9 @@ impl ConvModel {
                 pad_left: s.pad_left as isize,
                 in_w: s.in_w,
             });
-            in_total += align_up(len * FP16_BYTES, 16);
+            if direct.is_none() {
+                in_total += align_up(len * FP16_BYTES, 16);
+            }
         }
 
         // Build job list: (slice index, channel block index, oy0, m).
@@ -1678,7 +1883,7 @@ impl ConvModel {
             | if cacheable { RKNPU_MEM_CACHEABLE } else { 0 }
             | RKNPU_MEM_IOMMU;
         let task_flags = data_flags | RKNPU_MEM_KERNEL_MAPPING;
-        let mut in_buf = dev.alloc(in_total.max(16), data_flags)?;
+        let mut in_buf = dev.alloc(if direct.is_some() { 16 } else { in_total.max(16) }, data_flags)?;
         for b in in_buf.as_mut_slice().iter_mut() {
             *b = 0;
         }
@@ -1716,6 +1921,34 @@ impl ConvModel {
             weight_buf.sync_to_device()?;
         }
 
+        // Optional DPU epilogue: bias buffer read by the DPU RDMA BRDMA.
+        let mut bias_buf: Option<Buffer> = None;
+        if let Some(b) = bias {
+            let n_ch = pg.out_channel_field + 1;
+            let mut buf = dev.alloc(n_ch * 4, data_flags)?;
+            for x in buf.as_mut_slice().iter_mut() {
+                *x = 0;
+            }
+            {
+                let raw = buf.as_mut_slice();
+                for (i, v) in b.iter().enumerate().take(n_ch) {
+                    raw[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            if cacheable {
+                buf.sync_to_device()?;
+            }
+            bias_buf = Some(buf);
+        }
+        let epilogue = if bias.is_some() || relux_max.is_some() {
+            Some(DpuEpilogue {
+                bias_dma: bias_buf.as_ref().map(|bb| bb.dma_addr()),
+                relux_max,
+            })
+        } else {
+            None
+        };
+
         // Register programs and task descriptors.
         let mut regs_per_job: Vec<Vec<u64>> = Vec::with_capacity(n_tasks);
         for jd in &jobs {
@@ -1731,13 +1964,30 @@ impl ConvModel {
             let out_dma = out_buf.dma_addr()
                 + (c1_start * out_ws * out_c2 * elem_bytes) as u64
                 + (jd.oy0 * out_w * out_c2 * elem_bytes) as u64;
-            let regs = make_conv2d_regs_ex(
+            let job_epilogue = epilogue.map(|mut e| {
+                if let Some(d) = e.bias_dma.as_mut() {
+                    *d += (cb.c0 as u64) * 4;
+                }
+                e
+            });
+            let in_dma = match direct {
+                Some(d) => d.dma + sl.off as u64,
+                None => in_buf.dma_addr() + sl.off as u64,
+            };
+            let surf_override = direct.map(|d| {
+                // Row stride = in_w atoms for 1x1 no-pad input; hardware's
+                // surface step is (plane_stride - 4 rows) (cf. dma_strides).
+                (d.plane_stride_atoms.saturating_sub(4 * s.in_w)) as u32
+            });
+            let regs = make_conv2d_regs_fused(
                 &sub,
-                in_buf.dma_addr() + sl.off as u64,
+                in_dma,
                 weight_buf.dma_addr() + w_offs[jd.chan] as u64,
                 out_dma,
                 hw_out_fp16,
                 Some(out_ws),
+                job_epilogue,
+                surf_override,
             );
             regs_per_job.push(regs);
         }
@@ -1774,7 +2024,13 @@ impl ConvModel {
         let mut regcmd = dev.alloc(regcmd_words.max(16) * 8, data_flags)?;
         let mut tasks = dev.alloc(n_tasks * std::mem::size_of::<RknpuTask>(), task_flags)?;
         let mut words = vec![0u64; regcmd_words];
-        let enable = e(T_PC, PC_OPERATION_ENABLE, (6 << 1) | 1);
+        // PC enable: 0x1d adds the DPU RDMA unit (needed for the bias operand);
+        // clamp-only fusion keeps the normal 0x0d mask.
+        let enable = e(
+            T_PC,
+            PC_OPERATION_ENABLE,
+            if bias.is_some() { 0x1d } else { (6 << 1) | 1 },
+        );
         let tsize = std::mem::size_of::<RknpuTask>();
         for (ji, regs) in regs_per_job.iter().enumerate() {
             let base = bases[ji];
@@ -1839,6 +2095,7 @@ impl ConvModel {
             weight_buf,
             regcmd,
             tasks,
+            bias_buf,
             n_tasks,
             multicore,
             segs,
@@ -1931,6 +2188,17 @@ impl ConvModel {
                                 let g = &src[plane + oy * w..plane + oy * w + w];
                                 let b = &src[2 * plane + oy * w..2 * plane + oy * w + w];
                                 let drow = &mut dst_row[pad_l * 3..(pad_l + w) * 3];
+                                #[cfg(target_arch = "aarch64")]
+                                unsafe {
+                                    store_rgb_f16_row(
+                                        drow.as_mut_ptr(),
+                                        r.as_ptr(),
+                                        g.as_ptr(),
+                                        b.as_ptr(),
+                                        w,
+                                    );
+                                }
+                                #[cfg(not(target_arch = "aarch64"))]
                                 for ox in 0..w {
                                     let d = ox * 3;
                                     drow[d] = half::from_f32(r[ox]);
@@ -2182,6 +2450,21 @@ impl ConvModel {
     }
 
     /// Unpack the output surface into `[out_c][out_h][out_w]` f32.
+    /// Device address of the native fp16 output buffer.
+    pub fn out_dma(&self) -> u64 {
+        self.out_buf.dma_addr()
+    }
+
+    /// Number of 8-channel rows (C1) in the native output layout.
+    pub fn out_c1(&self) -> usize {
+        self.out_c1
+    }
+
+    /// Output plane stride in 8-channel atoms.
+    pub fn out_ws(&self) -> usize {
+        self.out_ws
+    }
+
     pub fn read_out_f32(&self) -> Vec<f32> {
         let raw = self.out_buf.as_slice();
         let mut out = vec![0f32; self.out_c * self.out_h * self.out_w];

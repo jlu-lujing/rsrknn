@@ -1047,9 +1047,12 @@ impl Program {
                 return plan.run(dev, &input.data);
             }
         }
+        // Fast plan unavailable: run generically. Note: go straight to
+        // run_observed_map (run_map would call back into run for single-input
+        // graphs and recurse).
         let mut map = HashMap::new();
         map.insert(self.input_name.clone(), input.clone());
-        self.run_map(dev, &map)
+        self.run_observed_map(dev, &map, |_, _, _| {})
     }
 
     /// Run with explicit tensors for every graph input (missing ones are

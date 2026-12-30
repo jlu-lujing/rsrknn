@@ -11,7 +11,7 @@ use std::io;
 
 use crate::device::Device;
 use crate::half::{from_f32, to_f32};
-use crate::ops::conv::{ConvModel, Conv2dShape};
+use crate::ops::conv::{conv_input_c1, ConvModel, Conv2dShape, DirectInput};
 use crate::ops::gemm::GemmModel;
 use crate::ops::eltwise::EltwiseOp;
 use crate::program::{LayerOp, Program, Tensor};
@@ -72,7 +72,8 @@ struct AddStep {
 enum Step {
     Conv {
         model: usize,
-        input: Option<SrcRef>, // None => graph input f32
+        input: Option<SrcRef>, // None => graph input f32 (or direct input)
+        direct: bool,          // input read straight from the producer's output
         is_reshape_noop: bool,
     },
     Add(usize),
@@ -309,8 +310,17 @@ impl FastPlan {
             i
         };
 
-        for layer in &prog.layers {
+        let mut fused_clips: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (li, layer) in prog.layers.iter().enumerate() {
             let out = layer.output.clone();
+            if fused_clips.contains(&li) {
+                // Clip already executed in hardware by the producing conv's DPU.
+                if let Some(v) = vals.get(&layer.inputs[0]).cloned() {
+                    vals.insert(out, v);
+                    continue;
+                }
+                return None;
+            }
             match &layer.op {
                 LayerOp::Conv { shape, weight, bias } => {
                     let in_name = &layer.inputs[0];
@@ -331,9 +341,80 @@ impl FastPlan {
                     if !dims_ok {
                         return None;
                     }
-                    // Bias source (if the producer conv has a bias it is in `bias` here
-                    // only for this layer; the *input* bias belongs to the source).
-                    let model = ConvModel::new(dev, *shape, weight).ok()?;
+                    // DPU epilogue fusion: if this conv has a bias, apply it in the
+                    // BS ALU (f32 bias read by the DPU RDMA) and, when a Clip(0, max)
+                    // follows, also fuse that clamp via BN ReLU+RELUX.
+                    let mut fused_clip: Option<usize> = None;
+                    let mut relux: Option<f32> = None;
+                    let mut next_clip_unfusible = false;
+                    match prog.layers.get(li + 1) {
+                        Some(next) => match &next.op {
+                            LayerOp::Clip { min, max } if *min == 0.0 && max.is_finite() => {
+                                relux = Some(*max);
+                                fused_clip = Some(li + 1);
+                            }
+                            LayerOp::Clip { .. } => next_clip_unfusible = true,
+                            _ => {}
+                        },
+                        None => {}
+                    }
+                    // Fuse a following Clip(0, max) into the DPU (clamp-only
+                    // if the conv has no bias), or fuse just the bias when
+                    // there is no Clip. Clips with other ranges stay on CPU.
+                    let do_fuse = if next_clip_unfusible {
+                        false
+                    } else {
+                        bias.is_some() || fused_clip.is_some()
+                    };
+                    // Zero-copy: a 1x1 no-pad pointwise conv can read its
+                    // input straight from the producer conv's native output.
+                    let mut direct: Option<DirectInput> = None;
+                    if std::env::var("RSRCNN_NO_DIRECT").is_ok() {
+                        // debugging knob: disable zero-copy input binding
+                    } else if let Some(sr) = input_src {
+                        if let NativeRef::Conv(a_idx) = sr.base {
+                            let eligible = sr.bias.is_none()
+                                && sr.clamp.is_none()
+                                && shape.kh == 1
+                                && shape.kw == 1
+                                && shape.stride_h == 1
+                                && shape.stride_w == 1
+                                && shape.groups == 1
+                                && shape.pad_top == 0
+                                && shape.pad_left == 0
+                                && shape.pad_bottom == 0
+                                && shape.pad_right == 0
+                                && shape.in_c >= 8;
+                            if eligible {
+                                let a = &models[a_idx];
+                                if conv_input_c1(shape) == a.out_c1()
+                                    && shape.in_w == a.out_w
+                                    && shape.in_h == a.out_h
+                                {
+                                    direct = Some(DirectInput {
+                                        dma: a.out_dma(),
+                                        plane_stride_atoms: a.out_ws(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let model = if do_fuse {
+                        if let Some(ci) = fused_clip {
+                            fused_clips.insert(ci);
+                        }
+                        ConvModel::new_fused_direct(
+                            dev,
+                            *shape,
+                            weight,
+                            bias.as_deref(),
+                            relux,
+                            direct,
+                        )
+                        .ok()?
+                    } else {
+                        ConvModel::new(dev, *shape, weight).ok()?
+                    };
                     let model_idx = models.len();
                     let out_h = model.out_h;
                     let out_w = model.out_w;
@@ -352,16 +433,21 @@ impl FastPlan {
                     }
                     models.push(model);
                     infos.push(info);
-                    let bias_idx = match bias {
-                        Some(b) => {
-                            biases.push(b.clone());
-                            Some(biases.len() - 1)
+                    let bias_idx = if do_fuse {
+                        None
+                    } else {
+                        match bias {
+                            Some(b) => {
+                                biases.push(b.clone());
+                                Some(biases.len() - 1)
+                            }
+                            None => None,
                         }
-                        None => None,
                     };
                     steps.push(Step::Conv {
                         model: model_idx,
-                        input: input_src,
+                        input: if direct.is_some() { None } else { input_src },
+                        direct: direct.is_some(),
                         is_reshape_noop: false,
                     });
                     vals.insert(
@@ -573,9 +659,17 @@ impl FastPlan {
 
         for si in 0..self.steps.len() {
             match &self.steps[si] {
-                Step::Conv { model, input, .. } => {
+                Step::Conv {
+                    model,
+                    input,
+                    direct,
+                    ..
+                } => {
                     let mi = *model;
                     let tt0 = std::time::Instant::now();
+                    if *direct {
+                        // input lives in the producer conv's output buffer
+                    } else {
                     match input {
                         None => {
                             let data = f32_take.take().ok_or_else(|| {
@@ -603,11 +697,23 @@ impl FastPlan {
                             if timing { t_fill_native += tf.elapsed(); }
                         }
                     }
+                    }
                     let tt1 = std::time::Instant::now();
                     self.models[mi].submit(dev)?;
                     if timing && std::env::var("RSRCNN_TIMING_VERBOSE").is_ok() {
+                        let m = &self.models[mi];
+                        let sh = &m.shape;
                         eprintln!(
-                            "  step {si}: fill={:?} submit={:?}",
+                            "  step {si}: {}x{}x{}->{} (k{} g{} s{}{}) direct={} fill={:?} submit={:?}",
+                            sh.in_c,
+                            sh.in_h,
+                            sh.in_w,
+                            m.out_c,
+                            if sh.kh == sh.kw { format!("{}", sh.kh) } else { format!("{}x{}", sh.kh, sh.kw) },
+                            sh.groups,
+                            sh.stride_h,
+                            if sh.pad_top == 0 { "p0" } else { "p" },
+                            *direct,
                             tt1 - tt0,
                             std::time::Instant::now() - tt1
                         );
