@@ -196,7 +196,7 @@ pub const DRM_IOCTL_RKNPU_MEM_DESTROY: u64 =
 pub const DRM_IOCTL_RKNPU_MEM_SYNC: u64 =
     iowr(b'd', DRM_COMMAND_BASE + 0x05, size_of::<RknpuMemSync>());
 
-extern "C" {
+unsafe extern "C" {
     pub fn ioctl(fd: i32, request: u64, ...) -> i32;
     pub fn mmap(
         addr: *mut core::ffi::c_void,
