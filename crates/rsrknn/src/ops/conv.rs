@@ -955,12 +955,20 @@ pub fn make_conv2d_regs_fused(
             if let Some(ad) = ep.add {
                 // K-accumulation EW recipe: MRDMA reads the first 8-channel
                 // surface, ERDMA the next one, COMB_USE=5 combines both feeds
-                // with the conv main input; stride/notch = plane stride (atoms).
-                // HW quirk: a 7x7 output tile (49 atoms) needs notch 55, not 49.
-                let n_atoms = (p.out_h * p.out_w) as u32;
-                let notch_atoms = if n_atoms == 49 { 55 } else { ad.plane_stride_atoms as u32 };
+                // with the conv main input. MRDMA/ERDMA read a task's tile atoms
+                // sequentially (tile_atoms = out_h*out_w) and then add the
+                // notch to land on the same tile in the next same-parity plane;
+                // the plane stride is P atoms (padded out_ws for our layout):
+                //   notch = 2*P - tile_atoms          (Mesa rkt_regcmd.c geometry)
+                // EW_SURF_STRIDE = P; EW_BASE = dma + P*16 bytes.
+                // For a full unpadded plane (P == tile_atoms) all three equal P;
+                // for a 7x7 plane (P=52, tile=49) notch = 55; for row tiles of a
+                // 14x14 plane (P=196, tile=70) notch = 322.
+                let stride_atoms = ad.plane_stride_atoms as u32;
+                let tile_atoms = (p.out_h * p.out_w) as u32;
+                let notch_atoms = (2 * stride_atoms).saturating_sub(tile_atoms);
                 let surf_bytes = (ad.plane_stride_atoms as u64) * 16;
-                let stride_raw = (ad.plane_stride_atoms as u32) << 4;
+                let stride_raw = stride_atoms << 4;
                 let notch_raw = notch_atoms << 4;
                 patch_reg(&mut regs, T_RDMA, RDMA_SRC_BASE_ADDR, ad.dma as u32);
                 patch_reg(&mut regs, T_RDMA, RDMA_ERDMA_CFG, 0x4000_0008);
@@ -968,6 +976,9 @@ pub fn make_conv2d_regs_fused(
                 patch_reg(&mut regs, T_RDMA, RDMA_EW_SURF_STRIDE, stride_raw);
                 patch_reg(&mut regs, T_RDMA, 0x504c, notch_raw);
                 patch_reg(&mut regs, T_RDMA, RDMA_EW_SURF_NOTCH, notch_raw);
+                // Dense EW operand mode (COMB_USE=5, fp16 in/proc, burst 15).
+                // Depthwise + EW is not supported (conv_mode=3 hangs the job
+                // and the dense mode misreads the operand); FastPlan gates it.
                 patch_reg(&mut regs, T_RDMA, RDMA_FEATURE_MODE_CFG, 0x17d40);
             } else {
                 patch_reg(&mut regs, T_RDMA, RDMA_SRC_BASE_ADDR, 0);

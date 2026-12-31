@@ -491,14 +491,26 @@ impl FastPlan {
                     };
                     // Fuse a following residual Add into the DPU EW stage when
                     // no activation/clamp sits between the conv and the Add and
-                    // the other Add operand has the same native layout.
-                    // Gated by RSRCNN_EW_ADD: the EW operand surface geometry
-                    // is HW-validated only for a small set of shapes (see
-                    // docs/11), so the default stays on the CPU add.
+                    // the other Add operand has the same native layout. The EW
+                    // writes the sum over the conv's own output buffer, so only
+                    // fuse when the conv result has no other consumer (besides
+                    // this Add). On by default; RSRCNN_EW_ADD=0 restores the CPU
+                    // add path.
                     let mut fused_add: Option<DpuAdd> = None;
                     let mut fused_add_layer: Option<usize> = None;
-                    let ew_add_enabled = std::env::var("RSRCNN_EW_ADD").is_ok();
-                    if ew_add_enabled && relux.is_none() && !next_clip_unfusible {
+                    let ew_add_enabled =
+                        std::env::var("RSRCNN_EW_ADD").as_deref() != Ok("0");
+                    let out_shared = prog
+                        .layers
+                        .iter()
+                        .enumerate()
+                        .any(|(k, l)| k != li + 1 && l.inputs.iter().any(|n| n == &out));
+                    if ew_add_enabled
+                        && !shape.is_depthwise()
+                        && !out_shared
+                        && relux.is_none()
+                        && !next_clip_unfusible
+                    {
                         if let Some(next) = prog.layers.get(li + 1) {
                             if let LayerOp::Eltwise { op } = &next.op {
                                 if matches!(op, EltwiseOp::Add) && next.inputs.len() == 2 {

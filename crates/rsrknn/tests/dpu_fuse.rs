@@ -132,16 +132,23 @@ mod ew_add_hw {
     use rsrknn::ops::conv::DpuAdd;
 
     /// Residual add fused into a conv's DPU EW stage (ERDMA operand).
-    /// HW-validated on RK3588 (t62): correct for one 8-channel-surface task
-    /// whose output fits the validated geometry rules; 7x7 tiles need the
-    /// notch=55 quirk handled in `make_conv2d_regs_fused`.
+    /// HW-validated on RK3588 (t62) across plane strides, multi-channel blocks
+    /// and row-tiled tasks: EW_BASE = dma + P*16, EW_SURF_STRIDE = P and
+    /// SURF_NOTCH/EW_SURF_NOTCH = 2*P - tile_atoms (P = out_ws plane stride,
+    /// tile_atoms = task out_h*out_w), see `make_conv2d_regs_fused`.
     fn check_one(dev: &Device, s: Conv2dShape, name: &str) {
         let oh = s.out_h();
         let ow = s.out_w();
-        // Residual: zero-conv output plus a constant per-channel bias.
-        let s_res = Conv2dShape::valid(16, s.in_h, s.in_w, s.out_c, 1, 1);
+        // Residual: zero-conv output plus a constant per-channel bias, with
+        // the same output geometry as the conv (independent of conv padding).
+        let s_res = Conv2dShape::valid(16, s.out_h(), s.out_w(), s.out_c, 1, 1);
         let zero_w = vec![0u16; s_res.weight_len()];
-        let rb: Vec<f32> = (0..s.out_c).map(|c| c as f32 + 0.5).collect();
+        // Distinct per-channel constants kept small so the fp16 rounding of the
+        // final add stays well below the check tolerance (a shifted plane still
+        // gives a clearly different value: channels 8 apart differ by 5 mod 7).
+        let rb: Vec<f32> = (0..s.out_c)
+            .map(|c| ((c * 5) % 7) as f32 * 0.25 - 0.75)
+            .collect();
         let mut res = ConvModel::new_fused(dev, s_res, &zero_w, Some(&rb), None).unwrap();
         res.fill_from_nchw_f32(&vec![0.0f32; 16 * s.in_h * s.in_w], s.in_h, s.in_w, None)
             .unwrap();
@@ -189,9 +196,28 @@ mod ew_add_hw {
     fn dpu_fused_add_validated_shapes() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dev = Device::open_default().unwrap();
+        // Unpadded plane strides (tile_atoms == plane_stride) and one plane.
         check_one(&dev, Conv2dShape::valid(32, 8, 8, 32, 1, 1), "ew-add-8x8");
-        check_one(&dev, Conv2dShape::valid(32, 7, 7, 32, 1, 1), "ew-add-7x7");
         check_one(&dev, Conv2dShape::valid(32, 6, 6, 96, 1, 1), "ew-add-6x6-96c");
         check_one(&dev, Conv2dShape::valid(32, 8, 16, 32, 1, 1), "ew-add-8x16");
+        // Padded plane strides (atom count not a multiple of 4): P=52/28.
+        check_one(&dev, Conv2dShape::valid(32, 7, 7, 32, 1, 1), "ew-add-7x7");
+        check_one(&dev, Conv2dShape::valid(32, 5, 5, 32, 1, 1), "ew-add-5x5");
+        // Multi-channel blocks: 2 blocks (partial tail 40ch) and 5 blocks (144ch).
+        check_one(&dev, Conv2dShape::valid(32, 7, 7, 40, 1, 1), "ew-add-7x7-40c");
+        check_one(&dev, Conv2dShape::valid(32, 7, 7, 144, 1, 1), "ew-add-7x7-144c");
+        // Row-tiled tasks (5+5+4 rows) with P=196: notch = 2*196 - tile_atoms.
+        check_one(&dev, Conv2dShape::valid(32, 14, 14, 32, 1, 1), "ew-add-14x14-tiled");
+        // Row tiles + 2 channel blocks (4 tasks) and 3 row tiles of 16.
+        check_one(&dev, Conv2dShape::valid(32, 8, 8, 64, 1, 1), "ew-add-8x8-64c-tiled");
+        check_one(&dev, Conv2dShape::valid(32, 16, 16, 32, 1, 1), "ew-add-16x16-tiled");
+        // Spatial dense convs: 3x3 padded and stride-2 stem.
+        check_one(&dev, mk_pad(32, 14, 14, 32, 3, 1), "ew-add-3x3conv");
+        let mut s2 = mk_pad(3, 224, 224, 32, 3, 1);
+        s2.stride_h = 2;
+        s2.stride_w = 2;
+        check_one(&dev, s2, "ew-add-stem-s2");
     }
 }
+
+
