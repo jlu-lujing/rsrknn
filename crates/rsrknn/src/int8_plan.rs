@@ -84,6 +84,51 @@ fn quantize_weight_perc(w: &[u16], out_c: usize, k: usize) -> (Vec<i8>, Vec<f32>
     (q, scales)
 }
 
+/// Fuse two consecutive linear 1x1 pointwise convs (no activation or
+/// residual Add between them): y = B(A(x)). A weight is `[mid][ac]` and B
+/// weight `[oc][mid]`, both row-major f16 bits; returns f16 fused weight
+/// `[oc][ac]` and f32 fused bias.
+fn fuse_pw_weights(
+    a_shape: &Conv2dShape,
+    a_w: &[u16],
+    a_b: Option<&[f32]>,
+    b_shape: &Conv2dShape,
+    b_w: &[u16],
+    b_b: Option<&[f32]>,
+) -> (Vec<u16>, Vec<f32>) {
+    let ac = a_shape.in_c;
+    let mid = a_shape.out_c;
+    let oc = b_shape.out_c;
+    let aw: Vec<f64> = a_w.iter().map(|&x| half::to_f32(x) as f64).collect();
+    let bw: Vec<f64> = b_w.iter().map(|&x| half::to_f32(x) as f64).collect();
+    let mut wf = vec![0f64; oc * ac];
+    for o in 0..oc {
+        for j in 0..mid {
+            let wbj = bw[o * mid + j];
+            if wbj == 0.0 {
+                continue;
+            }
+            let arow = j * ac;
+            let orow = o * ac;
+            for i in 0..ac {
+                wf[orow + i] += wbj * aw[arow + i];
+            }
+        }
+    }
+    let w16: Vec<u16> = wf.iter().map(|&v| half::from_f32(v as f32)).collect();
+    let mut fb = vec![0f32; oc];
+    for o in 0..oc {
+        let mut b = b_b.map(|x| x[o] as f64).unwrap_or(0.0);
+        if let Some(ab) = a_b {
+            for j in 0..mid {
+                b += bw[o * mid + j] * ab[j] as f64;
+            }
+        }
+        fb[o] = b as f32;
+    }
+    (w16, fb)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Base {
     Conv(usize),
@@ -363,6 +408,8 @@ impl Int8Plan {
             HashMap::new();
         let mut preserve_order_layers: HashSet<usize> = HashSet::new();
         let mut merged_chain_pairs: Vec<Vec<usize>> = Vec::new();
+        let mut fuse_pairs: HashMap<usize, usize> = HashMap::new();
+        let mut fused_a_layers: HashSet<usize> = HashSet::new();
         {
             let mut owner: HashMap<String, usize> = HashMap::new();
             let mut native_shapes: HashMap<String, (usize, usize, usize)> = HashMap::new();
@@ -555,9 +602,24 @@ impl Int8Plan {
                     }
                 }
             } else {
-                single_chains = small_runs;
-                for g in &single_chains {
-                    for &li in g {
+                // Optionally pull the heaviest final dense layers out of the
+                // single-core 7x7 chain so they can use 3-core channel-split
+                // jobs; the remaining prefix stays one single-core chain.
+                let split_last: usize = std::env::var("RSRCNN_I8_TAIL_SPLIT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2);
+                for run in &small_runs {
+                    let keep_len = if split_last == 0 || split_last >= run.len() {
+                        if split_last == 0 { run.len() } else { 0 }
+                    } else {
+                        run.len() - split_last
+                    };
+                    let keep = &run[..keep_len];
+                    if keep.len() >= 2 {
+                        single_chains.push(keep.to_vec());
+                    }
+                    for &li in keep {
                         single_core_layers.insert(li);
                     }
                 }
@@ -734,17 +796,44 @@ impl Int8Plan {
                                 if !good || custom.len() != n {
                                     continue;
                                 }
-                                if !a.iter().all(|&li| {
-                                    conv_shape(li)
-                                        .map(|sh| {
-                                            ConvI8Model::forced_bands_feasible(sh, &custom)
-                                        })
-                                        .unwrap_or(false)
-                                }) {
-                                    continue;
+                                // B's contiguous core assignment gives each core
+                                // n/3 adjacent output bands. Try feeding each
+                                // core's B input bands from a single coarser A
+                                // output band first (3 A bands total), which
+                                // removes halo rows and tasks from A; fall back
+                                // to one A band per B band if A needs finer tiles.
+                                let g = n / 3;
+                                let mut coarse = Vec::with_capacity(3);
+                                if n % 3 == 0 && g > 0 {
+                                    for c in 0..3 {
+                                        let sl = &custom[c * g..(c + 1) * g];
+                                        let s0 = sl.iter().map(|x| x.0).min().unwrap_or(0);
+                                        let e0 = sl.iter().map(|x| x.0 + x.1).max().unwrap_or(0);
+                                        if e0 <= s0 {
+                                            coarse.clear();
+                                            break;
+                                        }
+                                        coarse.push((s0, e0 - s0));
+                                    }
                                 }
+                                let a_ok = |bands: &[(usize, usize)]| -> bool {
+                                    a.iter().all(|&li| {
+                                        conv_shape(li)
+                                            .map(|sh| {
+                                                ConvI8Model::forced_bands_feasible(sh, bands)
+                                            })
+                                            .unwrap_or(false)
+                                    })
+                                };
+                                let a_bands = if coarse.len() == 3 && a_ok(&coarse) {
+                                    coarse
+                                } else if a_ok(&custom) {
+                                    custom
+                                } else {
+                                    continue;
+                                };
                                 chosen_n = Some(n);
-                                chosen_custom = custom;
+                                chosen_custom = a_bands;
                                 break;
                             }
                         }
@@ -761,8 +850,8 @@ impl Int8Plan {
                             a.iter().chain(b.iter()).copied().collect();
                         if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
                             eprintln!(
-                                "chain merged-pair n={} custom={:?} layers={:?} + {:?}",
-                                n, chosen_custom, a, b
+                                "chain merged-pair b_nt={} a_nt={} custom={:?} layers={:?} + {:?}",
+                                n, chosen_custom.len(), chosen_custom, a, b
                             );
                         }
                         merged_chain_pairs.push(merged);
@@ -772,6 +861,105 @@ impl Int8Plan {
                     } else {
                         idx += 1;
                     }
+                }
+            }
+            // Fuse consecutive linear 1x1 pointwise layers with no clip/Add
+            // between them (projection of a non-residual block followed by the
+            // next block's expand conv). Only accept when the eliminated
+            // intermediate feature write+read outweighs the extra fused
+            // weight bytes streamed per task; `RSRCNN_I8_FUSE_PW=0` disables,
+            // `all` forces all candidates, numeric overrides the threshold.
+            let fuse_env = std::env::var("RSRCNN_I8_FUSE_PW").ok();
+            if fuse_env.as_deref() != Some("0") {
+                let force = fuse_env.as_deref() == Some("all");
+                let factor = fuse_env
+                    .as_deref()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(1.0);
+                let dense1x1 = |sh: &Conv2dShape| -> bool {
+                    !sh.is_depthwise()
+                        && sh.kh == 1
+                        && sh.kw == 1
+                        && sh.groups == 1
+                        && sh.stride_h == 1
+                        && sh.stride_w == 1
+                        && sh.pad_top == 0
+                        && sh.pad_left == 0
+                        && sh.pad_bottom == 0
+                        && sh.pad_right == 0
+                };
+                let n_layers = prog.layers.len();
+                let mut li = 0usize;
+                while li + 1 < n_layers {
+                    let mut accepted = false;
+                    if let (
+                        LayerOp::Conv { shape: sa, .. },
+                        LayerOp::Conv { shape: sb, .. },
+                    ) = (&prog.layers[li].op, &prog.layers[li + 1].op)
+                    {
+                        let out_a = &prog.layers[li].output;
+                        let only_consumer = prog
+                            .layers
+                            .iter()
+                            .filter(|ll| ll.inputs.iter().any(|x| x == out_a))
+                            .count()
+                            == 1;
+                        if dense1x1(sa)
+                            && dense1x1(sb)
+                            && !clip_after.contains_key(&li)
+                            && only_consumer
+                            && prog.layers[li + 1].inputs.len() == 1
+                            && &prog.layers[li + 1].inputs[0] == out_a
+                            && sa.out_h() == sb.in_h
+                            && sa.out_w() == sb.in_w
+                            && sa.out_h() == sb.out_h()
+                            && sa.out_w() == sb.out_w()
+                            && sb.in_c == sa.out_c
+                        {
+                            let fused_shape = Conv2dShape { in_c: sa.in_c, ..*sb };
+                            let layout_ok = if let Some(bands) =
+                                custom_bands_by_layer.get(&(li + 1))
+                            {
+                                ConvI8Model::forced_bands_feasible(&fused_shape, bands)
+                            } else if let Some(&nt) = forced_nt.get(&(li + 1)) {
+                                ConvI8Model::forced_nt_feasible(&fused_shape, nt)
+                            } else {
+                                true
+                            };
+                            if layout_ok {
+                                let fused_elems = sb.out_c * sa.in_c;
+                                let sep_elems = sa.weight_len() + sb.weight_len();
+                                let extra = fused_elems.saturating_sub(sep_elems);
+                                let nt = if forced_single_layers.contains(&(li + 1)) {
+                                    1
+                                } else {
+                                    custom_bands_by_layer
+                                        .get(&(li + 1))
+                                        .map(|b| b.len())
+                                        .or_else(|| forced_nt.get(&(li + 1)).copied())
+                                        .unwrap_or(3)
+                                };
+                                let saved =
+                                    2 * sa.out_c * sa.out_h() * sa.out_w();
+                                let approve = force
+                                    || (saved as f64)
+                                        > (extra.saturating_mul(nt)) as f64 * factor;
+                                if approve {
+                                    if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                                        eprintln!(
+                                            "fuse pw layers {}+{} ({}->{}->{}) extra_w={} saved_feat={} nt={}",
+                                            li, li + 1, sa.in_c, sa.out_c, sb.out_c,
+                                            extra, saved, nt
+                                        );
+                                    }
+                                    fuse_pairs.insert(li + 1, li);
+                                    fused_a_layers.insert(li);
+                                    accepted = true;
+                                }
+                            }
+                        }
+                    }
+                    li += if accepted { 2 } else { 1 };
                 }
             }
             chains = viable;
@@ -799,7 +987,51 @@ impl Int8Plan {
             }
             match &layer.op {
                 LayerOp::Conv { shape, weight, bias } => {
-                    let in_name = &layer.inputs[0];
+                    if fused_a_layers.contains(&li) {
+                        continue;
+                    }
+                    let fuse_a_li = fuse_pairs.get(&li).copied();
+                    let in_name_orig = &layer.inputs[0];
+                    let in_name = match fuse_a_li {
+                        Some(a_li) => &prog.layers[a_li].inputs[0],
+                        None => in_name_orig,
+                    };
+                    // Build the effective (possibly fused) conv.
+                    let shape_owned;
+                    let weight_owned;
+                    let bias_owned: Option<Vec<f32>>;
+                    let (shape, weight, bias): (&Conv2dShape, &[u16], Option<&[f32]>) =
+                        if let Some(a_li) = fuse_a_li {
+                            let (
+                                LayerOp::Conv {
+                                    shape: sa,
+                                    weight: wa,
+                                    bias: ba,
+                                },
+                                LayerOp::Conv {
+                                    shape: sb,
+                                    weight: wb,
+                                    bias: bb,
+                                },
+                            ) = (&prog.layers[a_li].op, &layer.op)
+                            else {
+                                return None;
+                            };
+                            let (fw, fb) = fuse_pw_weights(
+                                sa,
+                                wa,
+                                ba.as_deref(),
+                                sb,
+                                wb,
+                                bb.as_deref(),
+                            );
+                            shape_owned = Conv2dShape { in_c: sa.in_c, ..*sb };
+                            weight_owned = fw;
+                            bias_owned = Some(fb);
+                            (&shape_owned, &weight_owned, bias_owned.as_deref())
+                        } else {
+                            (&*shape, &weight[..], bias.as_deref())
+                        };
                     let (base_opt, fill, in_val_q, in_c, in_h, in_w) =
                         if in_name == &input_name {
                             (None, true, input_q, shape.in_c, shape.in_h, shape.in_w)
@@ -1246,11 +1478,16 @@ impl Int8Plan {
         let mut chain_drop: HashSet<usize> = HashSet::new();
         let mut merged_layers_used: HashSet<usize> = HashSet::new();
         for group in &merged_chain_pairs {
-            let idxs: Vec<usize> = group
+            let rem: Vec<usize> = group
+                .iter()
+                .copied()
+                .filter(|li| !fused_a_layers.contains(li))
+                .collect();
+            let idxs: Vec<usize> = rem
                 .iter()
                 .filter_map(|li| layer_to_model.get(li).copied())
                 .collect();
-            if idxs.len() != group.len() || idxs.len() < 2 {
+            if idxs.len() != rem.len() || idxs.len() < 2 {
                 continue;
             }
             match prepare_chained_i8_job(dev, &mut models, &idxs) {
@@ -1276,11 +1513,16 @@ impl Int8Plan {
             if group.iter().any(|li| merged_layers_used.contains(li)) {
                 continue;
             }
-            let idxs: Vec<usize> = group
+            let rem: Vec<usize> = group
+                .iter()
+                .copied()
+                .filter(|li| !fused_a_layers.contains(li))
+                .collect();
+            let idxs: Vec<usize> = rem
                 .iter()
                 .filter_map(|li| layer_to_model.get(li).copied())
                 .collect();
-            if idxs.len() != group.len() || idxs.len() < 2 {
+            if idxs.len() != rem.len() || idxs.len() < 2 {
                 continue;
             }
             match prepare_chained_i8_job(dev, &mut models, &idxs) {
@@ -1301,11 +1543,16 @@ impl Int8Plan {
         }
         for groups in [&forced_single_chains, &forced_channel_chains] {
             for group in groups {
-                let idxs: Vec<usize> = group
+                let rem: Vec<usize> = group
+                    .iter()
+                    .copied()
+                    .filter(|li| !fused_a_layers.contains(li))
+                    .collect();
+                let idxs: Vec<usize> = rem
                     .iter()
                     .filter_map(|li| layer_to_model.get(li).copied())
                     .collect();
-                if idxs.len() != group.len() || idxs.len() < 2 {
+                if idxs.len() != rem.len() || idxs.len() < 2 {
                     continue;
                 }
                 match prepare_chained_i8_job(dev, &mut models, &idxs) {

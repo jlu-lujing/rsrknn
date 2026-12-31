@@ -2426,15 +2426,22 @@ impl ConvI8Model {
         let mut segs = [(0usize, 0usize); 3];
         if multicore {
             if preserve_job_order {
+                // Keep tile order while assigning contiguous chunks to each
+                // core (rather than round-robin), so each core owns adjacent
+                // row bands and matches the previous/following model's tile
+                // order for chained halo coverage.
                 let old = jobs;
                 let mut new_jobs = Vec::with_capacity(n_tasks);
+                let base = n_tasks / 3;
+                let rem = n_tasks % 3;
+                let mut src = 0usize;
                 for c in 0..3 {
+                    let cnt = base + usize::from(c < rem);
                     let start = new_jobs.len();
-                    for (i, j) in old.iter().enumerate() {
-                        if i % 3 == c {
-                            new_jobs.push(*j);
-                        }
+                    for j in old.iter().skip(src).take(cnt) {
+                        new_jobs.push(*j);
                     }
+                    src += cnt;
                     segs[c] = (start, new_jobs.len() - start);
                 }
                 jobs = new_jobs;
@@ -3011,6 +3018,44 @@ impl ConvI8Model {
         let zp = self.q.in_zp as f32;
         let raw = buf.as_mut_slice();
         let c1 = self.in_icp / 16;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let vinv = vdupq_n_f32(inv);
+            let vzp = vdupq_n_f32(zp);
+            for g in 0..c1 {
+                let base = g * 4 * 16;
+                let lanes = (self.in_c - g * 16).min(16);
+                if lanes == 16 {
+                    let sp = src.as_ptr().add(g * 16);
+                    macro_rules! q4 {
+                        ($off:expr) => {{
+                            vcvtnq_s32_f32(vfmaq_f32(
+                                vzp, vld1q_f32(sp.add($off)), vinv))
+                        }};
+                    }
+                    let y0 = q4!(0);
+                    let y1 = q4!(4);
+                    let y2 = q4!(8);
+                    let y3 = q4!(12);
+                    let lo = vqmovn_s16(vcombine_s16(
+                        vqmovn_s32(y0), vqmovn_s32(y1)));
+                    let hi = vqmovn_s16(vcombine_s16(
+                        vqmovn_s32(y2), vqmovn_s32(y3)));
+                    vst1q_s8(
+                        raw.as_mut_ptr().add(base) as *mut i8,
+                        vcombine_s8(lo, hi),
+                    );
+                } else {
+                    for lane in 0..lanes {
+                        let x = src[g * 16 + lane];
+                        raw[base + lane] =
+                            (x * inv + zp).round().clamp(-128.0, 127.0) as i8 as u8;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for g in 0..c1 {
             let base = g * 4 * 16;
             let lanes = (self.in_c - g * 16).min(16);
@@ -3028,11 +3073,35 @@ impl ConvI8Model {
         let plane = self.out_h * self.out_w;
         let q = self.q;
         let mut out = vec![0f32; n];
-        for oc in 0..n {
-            let g = oc / 16;
-            let lane = oc % 16;
+        let mut oc = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let zpv = vdupq_n_s32(q.out_zp);
+            let sc = vdupq_n_f32(q.out_scale);
+            while oc + 16 <= n {
+                let g = oc / 16;
+                let idx = g * plane * 16;
+                let v = vld1q_s8(raw.as_ptr().add(idx) as *const i8);
+                let lo16 = vmovl_s8(vget_low_s8(v));
+                let hi16 = vmovl_s8(vget_high_s8(v));
+                let v0 = vmovl_s16(vget_low_s16(lo16));
+                let v1 = vmovl_s16(vget_high_s16(lo16));
+                let v2 = vmovl_s16(vget_low_s16(hi16));
+                let v3 = vmovl_s16(vget_high_s16(hi16));
+                let op = out.as_mut_ptr().add(oc);
+                vst1q_f32(op, vmulq_f32(vcvtq_f32_s32(vsubq_s32(v0, zpv)), sc));
+                vst1q_f32(op.add(4), vmulq_f32(vcvtq_f32_s32(vsubq_s32(v1, zpv)), sc));
+                vst1q_f32(op.add(8), vmulq_f32(vcvtq_f32_s32(vsubq_s32(v2, zpv)), sc));
+                vst1q_f32(op.add(12), vmulq_f32(vcvtq_f32_s32(vsubq_s32(v3, zpv)), sc));
+                oc += 16;
+            }
+        }
+        for i in oc..n {
+            let g = i / 16;
+            let lane = i % 16;
             let idx = (g * plane) * 16 + lane;
-            out[oc] = (raw[idx] as i8 as f32 - q.out_zp as f32) * q.out_scale;
+            out[i] = (raw[idx] as i8 as f32 - q.out_zp as f32) * q.out_scale;
         }
         out
     }
@@ -3194,12 +3263,6 @@ pub fn prepare_chained_i8_job(
         let (left, right) = models.split_at_mut(ib);
         let a = &left[ia];
         let b = &right[0];
-        if !single_core && a.segs != b.segs {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "prepare_chained_i8_job: segment layouts differ",
-            ));
-        }
         if b.direct_dma != Some(a.out_dma()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3216,27 +3279,80 @@ pub fn prepare_chained_i8_job(
             }
             for c in 0..3 {
                 let (sta, cnta) = a.segs[c];
-                let (stb, _) = b.segs[c];
-                if cnta == 0 {
+                let (stb, cntb) = b.segs[c];
+                if cnta == 0 || cntb == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "prepare_chained_i8_job: empty core segment",
                     ));
                 }
-                for k in 0..cnta {
-                    if a.job_band(sta + k) != b.job_in_rows(stb + k) {
+                if chan_mode {
+                    if cnta != cntb {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            "prepare_chained_i8_job: row bands differ",
+                            "prepare_chained_i8_job: mixed channel split task counts",
                         ));
                     }
-                    if chan_mode {
+                    for k in 0..cnta {
+                        if a.job_band(sta + k) != b.job_in_rows(stb + k) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "prepare_chained_i8_job: row bands differ",
+                            ));
+                        }
                         if a.job_chan(sta + k) != b.job_chan(stb + k) {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidInput,
                                 "prepare_chained_i8_job: channel blocks differ",
                             ));
                         }
+                    }
+                    continue;
+                }
+                // Row-split chains: all of A's tasks on a core complete before
+                // any of B's tasks on that core start, so B's input rows only
+                // need to be covered by the union of A's output bands on that
+                // core. This allows A to use coarser bands (e.g. 3 tasks)
+                // feeding B's finer bands (e.g. 6 tasks).
+                let mut iv: Vec<(usize, usize)> = Vec::with_capacity(cnta);
+                for k in 0..cnta {
+                    let (oy, m) = a.job_band(sta + k).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "prepare_chained_i8_job: missing output band",
+                        )
+                    })?;
+                    iv.push((oy, oy + m));
+                }
+                iv.sort_unstable();
+                let mut merged: Vec<(usize, usize)> = Vec::with_capacity(iv.len());
+                for (s0, e0) in iv {
+                    if let Some(last) = merged.last_mut() {
+                        if s0 <= last.1 {
+                            if e0 > last.1 {
+                                last.1 = e0;
+                            }
+                            continue;
+                        }
+                    }
+                    merged.push((s0, e0));
+                }
+                for k in 0..cntb {
+                    let (rs, m) = b.job_in_rows(stb + k).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "prepare_chained_i8_job: missing input band",
+                        )
+                    })?;
+                    let end = rs + m;
+                    let covered = merged
+                        .iter()
+                        .any(|&(s0, e0)| s0 <= rs && end <= e0);
+                    if !covered {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "prepare_chained_i8_job: row bands not covered",
+                        ));
                     }
                 }
             }
