@@ -1422,7 +1422,10 @@ pub fn conv2d_f16(
     for cj in &chan_jobs {
         w_total += align_up(cj.weight.len() * FP16_BYTES, 16);
     }
-    let mut weight_buf = dev.alloc(w_total.max(256), data_flags)?;
+    let mut weight_buf = dev.alloc(w_total.max(256) + 65536, data_flags)?;
+    for b in weight_buf.as_mut_slice()[w_total.max(256)..].iter_mut() {
+        *b = 0;
+    }
     off = 0;
     for (ci, cj) in chan_jobs.iter().enumerate() {
         w_offs[ci] = off;
@@ -1903,6 +1906,35 @@ unsafe fn epilogue_u16_row_h(src: &[u16], dst: &mut [u16], bias_h: [u16; 8], lo_
 unsafe fn store_rgb_f16_row(dst: *mut u16, r: *const f32, g: *const f32, b: *const f32, w: usize) {
     use std::arch::aarch64::float32x4_t;
     let mut x = 0usize;
+    while x + 8 <= w {
+        let r0 = std::ptr::read_unaligned(r.add(x) as *const float32x4_t);
+        let r1 = std::ptr::read_unaligned(r.add(x + 4) as *const float32x4_t);
+        let g0 = std::ptr::read_unaligned(g.add(x) as *const float32x4_t);
+        let g1 = std::ptr::read_unaligned(g.add(x + 4) as *const float32x4_t);
+        let b0 = std::ptr::read_unaligned(b.add(x) as *const float32x4_t);
+        let b1 = std::ptr::read_unaligned(b.add(x + 4) as *const float32x4_t);
+        std::arch::asm!(
+            ".arch_extension fp16",
+            "fcvtn v0.4h, {r0:v}.4s",
+            "fcvtn2 v0.8h, {r1:v}.4s",
+            "fcvtn v1.4h, {g0:v}.4s",
+            "fcvtn2 v1.8h, {g1:v}.4s",
+            "fcvtn v2.4h, {b0:v}.4s",
+            "fcvtn2 v2.8h, {b1:v}.4s",
+            "st3 {{v0.8h, v1.8h, v2.8h}}, [{d}]",
+            r0 = in(vreg) r0,
+            r1 = in(vreg) r1,
+            g0 = in(vreg) g0,
+            g1 = in(vreg) g1,
+            b0 = in(vreg) b0,
+            b1 = in(vreg) b1,
+            d = in(reg) dst.add(x * 3),
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+        );
+        x += 8;
+    }
     while x + 4 <= w {
         let rv = std::ptr::read_unaligned(r.add(x) as *const float32x4_t);
         let gv = std::ptr::read_unaligned(g.add(x) as *const float32x4_t);
@@ -2164,6 +2196,7 @@ impl ConvModel {
         }
 
         // Build job list: (slice index, channel block index, oy0, m).
+        #[derive(Clone, Copy)]
         struct JobDef {
             slice: usize,
             chan: usize,
@@ -2198,6 +2231,48 @@ impl ConvModel {
         }
         let n_tasks = jobs.len();
 
+        // Multi-core segmentation: assign tasks to the 3 cores by estimated
+        // work (out_channels * rows) rather than by count, then reorder jobs
+        // so each core's tasks are contiguous. Tasks within a conv are
+        // independent (same input, disjoint outputs), so order is free.
+        let multicore = n_tasks >= 3
+            && std::env::var("RSRCNN_MULTICORE").as_deref() != Ok("0");
+        let mut segs = [(0usize, 0usize); 3];
+        if multicore {
+            let work_of = |j: &JobDef| -> usize {
+                let ci = j.chan;
+                let ch = if s.is_depthwise() {
+                    32.min(s.out_c - chans[ci].c0)
+                } else {
+                    chans[ci].sub.out_c
+                };
+                ch.max(1) * j.m.max(1)
+            };
+            let mut loads = [0usize; 3];
+            let mut core_of = vec![0usize; n_tasks];
+            let mut idxs: Vec<usize> = (0..n_tasks).collect();
+            idxs.sort_by_key(|&i| std::cmp::Reverse(work_of(&jobs[i])));
+            for &i in &idxs {
+                let c = (0..3).min_by_key(|&c| loads[c]).unwrap();
+                core_of[i] = c;
+                loads[c] += work_of(&jobs[i]);
+            }
+            let old_jobs = jobs;
+            let mut new_jobs = Vec::with_capacity(n_tasks);
+            for c in 0..3 {
+                let start = new_jobs.len();
+                for (i, j) in old_jobs.iter().enumerate() {
+                    if core_of[i] == c {
+                        new_jobs.push(*j);
+                    }
+                }
+                segs[c] = (start, new_jobs.len() - start);
+            }
+            jobs = new_jobs;
+        } else {
+            segs[0] = (0, n_tasks);
+        }
+
         // Allocate persistent buffers.
         let cacheable = true;
         let data_flags = RKNPU_MEM_NON_CONTIGUOUS
@@ -2231,7 +2306,13 @@ impl ConvModel {
             w_offs.push(w_total);
             w_total += align_up(cb.packed_weight.len() * FP16_BYTES, 16);
         }
-        let mut weight_buf = dev.alloc(w_total.max(16), data_flags)?;
+        // Guard tail: CNA weight DMA can over-read past the requested weight
+        // span (same issue that hung split GemmModel tasks at buffer end).
+        const WEIGHT_GUARD_BYTES: usize = 65536;
+        let mut weight_buf = dev.alloc(w_total.max(16) + WEIGHT_GUARD_BYTES, data_flags)?;
+        for b in weight_buf.as_mut_slice().iter_mut() {
+            *b = 0;
+        }
         for (ci, cb) in chans.iter().enumerate() {
             let bytes = unsafe {
                 std::slice::from_raw_parts(
@@ -2250,7 +2331,7 @@ impl ConvModel {
         let mut bias_buf: Option<Buffer> = None;
         if let Some(b) = bias {
             let n_ch = pg.out_channel_field + 1;
-            let mut buf = dev.alloc(n_ch * 4, data_flags)?;
+            let mut buf = dev.alloc(n_ch * 4 + 4096, data_flags)?;
             for x in buf.as_mut_slice().iter_mut() {
                 *x = 0;
             }
@@ -2325,23 +2406,7 @@ impl ConvModel {
             bases.push(regcmd_words);
             regcmd_words += align_up(regs.len() + PC_CHAIN_TAIL_QWORDS, 2);
         }
-        // Multi-core: split the task list into 3 contiguous segments; each
-        // core's PC chain terminates at its segment end.
-        let multicore = n_tasks >= 3
-            && std::env::var("RSRCNN_MULTICORE").as_deref() != Ok("0");
-        let mut segs = [(0usize, 0usize); 3];
-        if multicore {
-            let base = n_tasks / 3;
-            let rem = n_tasks % 3;
-            let mut st = 0usize;
-            for ci in 0..3 {
-                let cnt = base + if ci < rem { 1 } else { 0 };
-                segs[ci] = (st, cnt);
-                st += cnt;
-            }
-        } else {
-            segs[0] = (0, n_tasks);
-        }
+        // Each core's PC chain terminates at its segment end.
         let is_seg_end = |ji: usize| -> bool {
             if !multicore {
                 ji + 1 == n_tasks
