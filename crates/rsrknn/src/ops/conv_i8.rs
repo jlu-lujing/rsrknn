@@ -1661,7 +1661,7 @@ impl ConvI8Model {
         w_scales: Option<&[f32]>,
         direct: Option<DirectInputI8>,
     ) -> io::Result<ConvI8Model> {
-        Self::new_with_scales_opts(dev, s, weight, bias, q, w_scales, direct, None, false, None, false)
+        Self::new_with_scales_opts(dev, s, weight, bias, q, w_scales, direct, None, false, None, false, None)
     }
 
     /// Full plan control (forced row-tile count, single-core execution and
@@ -1678,10 +1678,11 @@ impl ConvI8Model {
         single_core: bool,
         ew_add: Option<I8EwAdd>,
         argb: bool,
+        target_tasks: Option<usize>,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
             dev, s, weight, bias, q, w_scales, direct, forced_nt, single_core, ew_add,
-            argb,
+            argb, target_tasks,
         )
     }
 
@@ -1697,7 +1698,7 @@ impl ConvI8Model {
         ew_add: Option<I8EwAdd>,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, None, false, ew_add, false,
+            dev, s, weight, bias, q, w_scales, direct, None, false, ew_add, false, None,
         )
     }
 
@@ -1715,7 +1716,7 @@ impl ConvI8Model {
         n_tiles: usize,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, None, false,
+            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, None, false, None,
         )
     }
 
@@ -1732,7 +1733,7 @@ impl ConvI8Model {
         ew_add: Option<I8EwAdd>,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, ew_add, false,
+            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, ew_add, false, None,
         )
     }
 
@@ -1816,6 +1817,7 @@ impl ConvI8Model {
         single_core: bool,
         ew_add: Option<I8EwAdd>,
         argb: bool,
+        target_tasks_override: Option<usize>,
     ) -> io::Result<ConvI8Model> {
         if !s.is_depthwise() {
             check_shape(s)?;
@@ -1960,6 +1962,8 @@ impl ConvI8Model {
         }
         let target_tasks: usize = if single_core {
             1
+        } else if let Some(t) = target_tasks_override {
+            t.max(1)
         } else {
             std::env::var("RSRCNN_I8_MIN_TASKS")
                 .ok()
@@ -2548,7 +2552,8 @@ impl ConvI8Model {
         };
         dev.submit(&mut submit)?;
         if sync_out && self.cacheable {
-            self.out_buf.sync_from_device()?;
+            let bytes = self.out_c1_alloc * self.out_ws * 16;
+            self.out_buf.sync_from_device_range(0, bytes)?;
         }
         Ok(())
     }
@@ -2584,8 +2589,7 @@ impl ConvI8Model {
                         let vinv = vdupq_n_f32(inv);
                         let vzp = vdupq_n_f32(zp);
                         let vz16 = vdup_n_s16(0);
-                        let vz8 = vdup_n_s8(0);
-                        let idx: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16];
+                        let idx: [u8; 16] = [0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 16, 16, 16, 16];
                         let vt = vld1q_u8(idx.as_ptr());
                         let base_ptr = raw.as_mut_ptr();
                         let mut p = 0usize;
@@ -2598,25 +2602,14 @@ impl ConvI8Model {
                                 let y0 = vcvtnq_s32_f32(vfmaq_f32(vzp, x0, vinv));
                                 let y1 = vcvtnq_s32_f32(vfmaq_f32(vzp, x1, vinv));
                                 let y2 = vcvtnq_s32_f32(vfmaq_f32(vzp, x2, vinv));
-                                let a8 = vqmovn_s16(vcombine_s16(vqmovn_s32(y0), vz16));
-                                let b8 = vqmovn_s16(vcombine_s16(vqmovn_s32(y1), vz16));
-                                let c8 = vqmovn_s16(vcombine_s16(vqmovn_s32(y2), vz16));
-                                let a16 = vcombine_s8(a8, vz8);
-                                let b16 = vcombine_s8(b8, vz8);
-                                let c16 = vcombine_s8(c8, vz8);
-                                let ab = vzip1q_u8(
-                                    vreinterpretq_u8_s8(a16),
-                                    vreinterpretq_u8_s8(b16),
-                                );
-                                let cd = vzip1q_u8(
-                                    vreinterpretq_u8_s8(c16),
-                                    vdupq_n_u8(0),
-                                );
-                                let packed = vzip1q_u16(
-                                    vreinterpretq_u16_u8(ab),
-                                    vreinterpretq_u16_u8(cd),
-                                );
-                                let outp = vqtbl1q_u8(vreinterpretq_u8_u16(packed), vt);
+                                let a16 = vqmovn_s32(y0);
+                                let b16 = vqmovn_s32(y1);
+                                let c16 = vqmovn_s32(y2);
+                                let ab8 = vqmovn_s16(vcombine_s16(a16, b16));
+                                let c8 = vqmovn_s16(vcombine_s16(c16, vz16));
+                                let abc = vcombine_s8(ab8, c8);
+                                let outp =
+                                    vqtbl1q_u8(vreinterpretq_u8_s8(abc), vt);
                                 // 12 valid bytes; the next chunk overwrites the
                                 // 4-byte tail, and the guard covers the final one.
                                 vst1q_u8(base_ptr.add(pp * 3), outp);
@@ -2816,7 +2809,8 @@ impl ConvI8Model {
 
     pub fn sync_out_cache(&self) -> io::Result<()> {
         if self.cacheable {
-            self.out_buf.sync_from_device()?;
+            let bytes = self.out_c1_alloc * self.out_ws * 16;
+            self.out_buf.sync_from_device_range(0, bytes)?;
         }
         Ok(())
     }

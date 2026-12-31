@@ -801,12 +801,12 @@ impl Int8Plan {
                         && shape.in_w % 16 == 0;
                     let model = ConvI8Model::new_with_plan(
                         dev, shape, &wq, &bias_q, q, Some(&w_scales),
-                        direct, nt_opt, single_sc, ew_add_opt, argb_ok,
+                        direct, nt_opt, single_sc, ew_add_opt, argb_ok, None,
                     )
                     .or_else(|_| {
                         ConvI8Model::new_with_plan(
                             dev, shape, &wq, &bias_q, q, Some(&w_scales),
-                            direct, None, false, ew_add_opt, false,
+                            direct, None, false, ew_add_opt, false, None,
                         )
                     })
                     .ok()?;
@@ -1002,10 +1002,13 @@ impl Int8Plan {
                                             out_scale: qout.scale,
                                         };
                                         let shape = Conv2dShape::valid(*k, 4, 1, *n, 1, 1);
+                                        let gemm_tasks = std::env::var("RSRCNN_I8_GEMM_TASKS")
+                                            .ok()
+                                            .and_then(|v| v.parse().ok());
                                         if let Ok(m) = ConvI8Model::new_with_plan(
                                             dev, &shape, &wq, &bias_q, iq,
                                             Some(&w_scales), None, None, false,
-                                            None, false,
+                                            None, false, gemm_tasks,
                                         ) {
                                             let idx = gemm_i8.len();
                                             gemm_i8.push(m);
