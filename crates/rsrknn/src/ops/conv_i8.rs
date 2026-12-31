@@ -2089,6 +2089,18 @@ impl ConvI8Model {
             let w_per_oc = in_icp * kh * kw;
             let units = out_c_padded / 32;
             let (usplit, tiles, _wbanks): (Vec<usize>, Vec<RowTile>, usize) = if let Some(bands) = row_bands.as_deref() {
+              if use_argb {
+                let tiles = plan_row_tiles_bands(
+                    in_h, out_h, kh, s.stride_h, s.pad_top, 1022, bands,
+                )
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ConvI8Model: cannot tile forced ARGB bands",
+                    )
+                })?;
+                Some((vec![units], tiles, 0))
+              } else {
                 let wbanks = div_ceil(units * 32 * w_per_oc, CBUF_BANK_SIZE);
                 if wbanks > 10 {
                     return Err(io::Error::new(
@@ -2115,6 +2127,7 @@ impl ConvI8Model {
                     )
                 })?;
                 Some((vec![units], tiles, wbanks))
+              }
             } else if use_argb {
                 let nt = out_h.min(3);
                 let tiles = plan_row_tiles_n(

@@ -962,6 +962,87 @@ impl Int8Plan {
                     li += if accepted { 2 } else { 1 };
                 }
             }
+            // If the graph starts with a standalone dense conv (the ARGB
+            // stem) feeding the first merged chain, extend the stem's output
+            // row bands to cover the first chain model's input bands and fold
+            // it into that chain job as well.
+            if let Some(first_group) = merged_chain_pairs.first_mut() {
+                let first_visible = first_group
+                    .iter()
+                    .copied()
+                    .find(|li| !fused_a_layers.contains(li));
+                if let Some(first_layer) = first_visible {
+                    let stem_ok = matches!(prog.layers.get(0).map(|l| &l.op), Some(LayerOp::Conv { .. }))
+                        && conv_prev.get(&first_layer).copied().flatten() == Some(0);
+                    if stem_ok {
+                        if let (Some(stem_sh), Some(first_sh)) = (
+                            match prog.layers.get(0).map(|l| &l.op) {
+                                Some(LayerOp::Conv { shape, .. }) => Some(*shape),
+                                _ => None,
+                            },
+                            match prog.layers.get(first_layer).map(|l| &l.op) {
+                                Some(LayerOp::Conv { shape, .. }) => Some(*shape),
+                                _ => None,
+                            },
+                        ) {
+                            let bands = custom_bands_by_layer
+                                .get(&first_layer)
+                                .cloned()
+                                .unwrap_or_default();
+                            if bands.len() == 3
+                                && stem_sh.out_h() == first_sh.in_h
+                                && stem_sh.out_w() == first_sh.in_w
+                            {
+                                let mut stem_bands = Vec::with_capacity(3);
+                                let mut good = true;
+                                for &(oy0, m) in &bands {
+                                    let iy_min = oy0 as isize * first_sh.stride_h as isize
+                                        - first_sh.pad_top as isize;
+                                    let iy_max = ((oy0 + m - 1) * first_sh.stride_h
+                                        + first_sh.kh - 1)
+                                        as isize
+                                        - first_sh.pad_top as isize;
+                                    let rs = iy_min.max(0) as usize;
+                                    let re = ((iy_max + 1).min(first_sh.in_h as isize))
+                                        .max(rs as isize)
+                                        as usize;
+                                    let h_sub = re - rs;
+                                    let pt = (-iy_min).max(0) as usize;
+                                    let need = (m - 1) * first_sh.stride_h + first_sh.kh;
+                                    if h_sub < pt
+                                        || h_sub < 4
+                                        || h_sub + pt > need
+                                        || oy0 + m > first_sh.out_h()
+                                    {
+                                        good = false;
+                                        break;
+                                    }
+                                    stem_bands.push((rs, h_sub));
+                                }
+                                if good {
+                                    let mut stem_ok2 = true;
+                                    for &(oy0, m) in &stem_bands {
+                                        if oy0 + m > stem_sh.out_h() {
+                                            stem_ok2 = false;
+                                        }
+                                    }
+                                    if stem_ok2 {
+                                        custom_bands_by_layer.insert(0, stem_bands);
+                                        preserve_order_layers.insert(0);
+                                        first_group.insert(0, 0);
+                                        if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                                            eprintln!(
+                                                "chain prepended stem layer0 to {:?}",
+                                                first_group
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             chains = viable;
         }
 
