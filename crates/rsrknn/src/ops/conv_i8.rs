@@ -1416,6 +1416,45 @@ fn plan_row_tiles_n(
     Some(tiles)
 }
 
+fn plan_row_tiles_bands(
+    in_h: usize,
+    out_h: usize,
+    kh: usize,
+    stride: usize,
+    pad_top: usize,
+    max_ih: usize,
+    bands: &[(usize, usize)],
+) -> Option<Vec<RowTile>> {
+    if bands.is_empty() || max_ih < 4 {
+        return None;
+    }
+    let mut tiles = Vec::with_capacity(bands.len());
+    for &(oy0, m) in bands {
+        if m == 0 || oy0 >= out_h || oy0 + m > out_h {
+            return None;
+        }
+        let iy_min = oy0 as isize * stride as isize - pad_top as isize;
+        let iy_max = ((oy0 + m - 1) * stride + kh - 1) as isize - pad_top as isize;
+        let rs = iy_min.max(0) as usize;
+        let re = ((iy_max + 1).min(in_h as isize)).max(rs as isize) as usize;
+        let h_sub = re - rs;
+        let pt = (-iy_min).max(0) as usize;
+        let need = (m - 1) * stride + kh;
+        if h_sub < pt {
+            return None;
+        }
+        let pb = need.saturating_sub(h_sub + pt);
+        if h_sub < 4 || h_sub > max_ih || h_sub + pt > need {
+            return None;
+        }
+        if (h_sub + pt + pb - kh) / stride + 1 != m {
+            return None;
+        }
+        tiles.push(RowTile { oy0, m, rs, h_sub, pad_top: pt, pad_bottom: pb });
+    }
+    Some(tiles)
+}
+
 /// Pick block/chunk count and row tiling so every layer has at least 3 tasks
 /// (and prefers a multiple of 3 for balanced 3-core execution).
 fn choose_plan(
@@ -1634,6 +1673,7 @@ pub struct ConvI8Model {
     job_bases: Vec<usize>,
     job_lens: Vec<usize>,
     job_bands: Vec<Option<(usize, usize)>>,
+    job_in_rows: Vec<Option<(usize, usize)>>,
     job_chan: Vec<Option<(usize, usize)>>,
     block_count: usize,
 }
@@ -1661,7 +1701,7 @@ impl ConvI8Model {
         w_scales: Option<&[f32]>,
         direct: Option<DirectInputI8>,
     ) -> io::Result<ConvI8Model> {
-        Self::new_with_scales_opts(dev, s, weight, bias, q, w_scales, direct, None, false, None, false, None, false)
+        Self::new_with_scales_opts(dev, s, weight, bias, q, w_scales, direct, None, false, None, false, None, false, None, false)
     }
 
     /// Full plan control (forced row-tile count, single-core execution and
@@ -1680,10 +1720,12 @@ impl ConvI8Model {
         argb: bool,
         target_tasks: Option<usize>,
         stream_weights: bool,
+        row_bands: Option<Vec<(usize, usize)>>,
+        preserve_job_order: bool,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
             dev, s, weight, bias, q, w_scales, direct, forced_nt, single_core, ew_add,
-            argb, target_tasks, stream_weights,
+            argb, target_tasks, stream_weights, row_bands, preserve_job_order,
         )
     }
 
@@ -1699,7 +1741,7 @@ impl ConvI8Model {
         ew_add: Option<I8EwAdd>,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, None, false, ew_add, false, None, false,
+            dev, s, weight, bias, q, w_scales, direct, None, false, ew_add, false, None, false, None, false,
         )
     }
 
@@ -1717,7 +1759,7 @@ impl ConvI8Model {
         n_tiles: usize,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, None, false, None, false,
+            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, None, false, None, false, None, false,
         )
     }
 
@@ -1734,7 +1776,7 @@ impl ConvI8Model {
         ew_add: Option<I8EwAdd>,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, ew_add, false, None, false,
+            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, ew_add, false, None, false, None, false,
         )
     }
 
@@ -1806,6 +1848,72 @@ impl ConvI8Model {
         }
     }
 
+    /// Whether a custom single-block per-core row-band plan is feasible.
+    pub fn forced_bands_feasible(
+        s: &Conv2dShape,
+        bands: &[(usize, usize)],
+    ) -> bool {
+        let is_dw = s.is_depthwise();
+        if (!is_dw && check_shape(s).is_err())
+            || (is_dw && (s.kh == 0 || s.kw == 0 || s.out_c == 0))
+            || (is_dw && s.in_c != s.out_c)
+        {
+            return false;
+        }
+        let in_h = s.in_h;
+        let in_w = s.in_w;
+        let out_h = s.out_h();
+        let out_w = s.out_w();
+        if in_h < 4 || out_h < 4 || out_w == 0 {
+            return false;
+        }
+        if is_dw {
+            let out_c_padded = align_up(s.out_c, 64);
+            let units = out_c_padded / 64;
+            let dw_compact = std::env::var("RSRCNN_I8_DW16").as_deref() != Ok("0");
+            let mut dw_icp = if dw_compact { align_up(s.out_c, 16) } else { out_c_padded };
+            if (dw_icp / 16) % 4 == 3 {
+                dw_icp += 16;
+            }
+            let wbanks = div_ceil(units * 64 * s.kh * s.kw, CBUF_BANK_SIZE);
+            let fd = div_ceil(8 * CBUF_BANK_SIZE, CBUF_BANK_SIZE);
+            if fd + 1 + wbanks > RK_CBUF_BANKS {
+                return false;
+            }
+            let feat_budget = 8 * CBUF_BANK_SIZE;
+            if feat_budget < in_w * dw_icp * 4 {
+                return false;
+            }
+            let max_ih = (feat_budget / (in_w * dw_icp)).min(1022);
+            plan_row_tiles_bands(
+                in_h, out_h, s.kh, s.stride_h, s.pad_top, max_ih, bands,
+            )
+            .is_some()
+        } else {
+            let mut in_icp = align_up(s.in_c, 16);
+            if (in_icp / 16) % 4 == 3 {
+                in_icp += 16;
+            }
+            let out_c_padded = align_up(s.out_c, 32);
+            let units = out_c_padded / 32;
+            let w_per_oc = in_icp * s.kh * s.kw;
+            let wbanks = div_ceil(units * 32 * w_per_oc, CBUF_BANK_SIZE);
+            if wbanks > 10 {
+                return false;
+            }
+            let bottleneck = (RK_CBUF_BANKS as usize).saturating_sub(1 + wbanks);
+            let feat_budget = (7 * CBUF_BANK_SIZE).min(bottleneck.max(1) * CBUF_BANK_SIZE);
+            if feat_budget < in_w * in_icp * 4 {
+                return false;
+            }
+            let max_ih = (feat_budget / (in_w * in_icp)).min(1022);
+            plan_row_tiles_bands(
+                in_h, out_h, s.kh, s.stride_h, s.pad_top, max_ih, bands,
+            )
+            .is_some()
+        }
+    }
+
     fn new_with_scales_opts(
         dev: &Device,
         s: &Conv2dShape,
@@ -1820,6 +1928,8 @@ impl ConvI8Model {
         argb: bool,
         target_tasks_override: Option<usize>,
         stream_weights: bool,
+        row_bands: Option<Vec<(usize, usize)>>,
+        preserve_job_order: bool,
     ) -> io::Result<ConvI8Model> {
         if !s.is_depthwise() {
             check_shape(s)?;
@@ -1978,7 +2088,34 @@ impl ConvI8Model {
         if !is_dw {
             let w_per_oc = in_icp * kh * kw;
             let units = out_c_padded / 32;
-            let (usplit, tiles, _wbanks): (Vec<usize>, Vec<RowTile>, usize) = if use_argb {
+            let (usplit, tiles, _wbanks): (Vec<usize>, Vec<RowTile>, usize) = if let Some(bands) = row_bands.as_deref() {
+                let wbanks = div_ceil(units * 32 * w_per_oc, CBUF_BANK_SIZE);
+                if wbanks > 10 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ConvI8Model: forced bands weight bank overflow",
+                    ));
+                }
+                let bottleneck = (RK_CBUF_BANKS as usize).saturating_sub(1 + wbanks);
+                let feat_budget = (7 * CBUF_BANK_SIZE).min(bottleneck.max(1) * CBUF_BANK_SIZE);
+                if feat_budget < in_w * in_icp * 4 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ConvI8Model: forced bands feature budget too small",
+                    ));
+                }
+                let max_ih = (feat_budget / (in_w * in_icp)).min(1022);
+                let tiles = plan_row_tiles_bands(
+                    in_h, out_h, kh, s.stride_h, s.pad_top, max_ih, bands,
+                )
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ConvI8Model: cannot tile forced bands",
+                    )
+                })?;
+                Some((vec![units], tiles, wbanks))
+            } else if use_argb {
                 let nt = out_h.min(3);
                 let tiles = plan_row_tiles_n(
                     in_h, out_h, kh, s.stride_h, s.pad_top, 1022, nt,
@@ -2080,7 +2217,34 @@ impl ConvI8Model {
         } else {
             let units = out_c_padded / 64;
             let dw_icp = if dw_compact { in_icp } else { out_c_padded };
-            let (usplit, tiles, _wbanks) = if let Some(nt) = forced_nt {
+            let (usplit, tiles, _wbanks) = if let Some(bands) = row_bands.as_deref() {
+                let wbanks = div_ceil(units * 64 * kh * kw, CBUF_BANK_SIZE);
+                let fd = div_ceil(8 * CBUF_BANK_SIZE, CBUF_BANK_SIZE);
+                if fd + 1 + wbanks > RK_CBUF_BANKS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ConvI8Model: forced bands dw weight bank overflow",
+                    ));
+                }
+                let feat_budget = 8 * CBUF_BANK_SIZE;
+                if feat_budget < in_w * dw_icp * 4 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ConvI8Model: forced bands dw feature budget too small",
+                    ));
+                }
+                let max_ih = (feat_budget / (in_w * dw_icp)).min(1022);
+                let tiles = plan_row_tiles_bands(
+                    in_h, out_h, kh, s.stride_h, s.pad_top, max_ih, bands,
+                )
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ConvI8Model: cannot tile forced bands dw",
+                    )
+                })?;
+                Some((vec![units], tiles, wbanks))
+            } else if let Some(nt) = forced_nt {
                 choose_plan_forced(
                     units, 64, kh * kw, 8, in_h, out_h, in_w, dw_icp,
                     kh, s.stride_h, s.pad_top, nt,
@@ -2261,31 +2425,46 @@ impl ConvI8Model {
             && std::env::var("RSRCNN_MULTICORE").as_deref() != Ok("0");
         let mut segs = [(0usize, 0usize); 3];
         if multicore {
-            let work_of = |j: &Job| -> usize {
-                let bd = &block_datas[j.bi];
-                bd.real_out.max(1) * j.tile.m.max(1)
-            };
-            let mut loads = [0usize; 3];
-            let mut core_of = vec![0usize; n_tasks];
-            let mut idxs: Vec<usize> = (0..n_tasks).collect();
-            idxs.sort_by_key(|&i| std::cmp::Reverse(work_of(&jobs[i])));
-            for &i in &idxs {
-                let c = (0..3).min_by_key(|&c| loads[c]).unwrap();
-                core_of[i] = c;
-                loads[c] += work_of(&jobs[i]);
-            }
-            let old = jobs;
-            let mut new_jobs = Vec::with_capacity(n_tasks);
-            for c in 0..3 {
-                let start = new_jobs.len();
-                for (i, j) in old.iter().enumerate() {
-                    if core_of[i] == c {
-                        new_jobs.push(*j);
+            if preserve_job_order {
+                let old = jobs;
+                let mut new_jobs = Vec::with_capacity(n_tasks);
+                for c in 0..3 {
+                    let start = new_jobs.len();
+                    for (i, j) in old.iter().enumerate() {
+                        if i % 3 == c {
+                            new_jobs.push(*j);
+                        }
                     }
+                    segs[c] = (start, new_jobs.len() - start);
                 }
-                segs[c] = (start, new_jobs.len() - start);
+                jobs = new_jobs;
+            } else {
+                let work_of = |j: &Job| -> usize {
+                    let bd = &block_datas[j.bi];
+                    bd.real_out.max(1) * j.tile.m.max(1)
+                };
+                let mut loads = [0usize; 3];
+                let mut core_of = vec![0usize; n_tasks];
+                let mut idxs: Vec<usize> = (0..n_tasks).collect();
+                idxs.sort_by_key(|&i| std::cmp::Reverse(work_of(&jobs[i])));
+                for &i in &idxs {
+                    let c = (0..3).min_by_key(|&c| loads[c]).unwrap();
+                    core_of[i] = c;
+                    loads[c] += work_of(&jobs[i]);
+                }
+                let old = jobs;
+                let mut new_jobs = Vec::with_capacity(n_tasks);
+                for c in 0..3 {
+                    let start = new_jobs.len();
+                    for (i, j) in old.iter().enumerate() {
+                        if core_of[i] == c {
+                            new_jobs.push(*j);
+                        }
+                    }
+                    segs[c] = (start, new_jobs.len() - start);
+                }
+                jobs = new_jobs;
             }
-            jobs = new_jobs;
         } else {
             segs[0] = (0, n_tasks);
         }
@@ -2294,6 +2473,10 @@ impl ConvI8Model {
         let job_bands: Vec<Option<(usize, usize)>> = jobs
             .iter()
             .map(|j| Some((j.tile.oy0, j.tile.m)))
+            .collect();
+        let job_in_rows: Vec<Option<(usize, usize)>> = jobs
+            .iter()
+            .map(|j| Some((j.tile.rs, j.tile.h_sub)))
             .collect();
         let job_chan: Vec<Option<(usize, usize)>> = jobs
             .iter()
@@ -2474,6 +2657,7 @@ impl ConvI8Model {
             job_bases: bases,
             job_lens: regs_per_job.iter().map(|r| r.len()).collect(),
             job_bands,
+            job_in_rows,
             job_chan,
             block_count,
         })
@@ -2481,6 +2665,9 @@ impl ConvI8Model {
 
     pub fn job_band(&self, ji: usize) -> Option<(usize, usize)> {
         self.job_bands.get(ji).copied().flatten()
+    }
+    pub fn job_in_rows(&self, ji: usize) -> Option<(usize, usize)> {
+        self.job_in_rows.get(ji).copied().flatten()
     }
     pub fn job_chan(&self, ji: usize) -> Option<(usize, usize)> {
         self.job_chan.get(ji).copied().flatten()
@@ -2616,6 +2803,31 @@ impl ConvI8Model {
                         let vt = vld1q_u8(idx.as_ptr());
                         let base_ptr = raw.as_mut_ptr();
                         let mut p = 0usize;
+                        macro_rules! pack16 {
+                            ($s:expr, $pp:expr) => {{
+                                let sp = $s.as_ptr().add($pp);
+                                let y0 = vcvtnq_s32_f32(vfmaq_f32(
+                                    vzp, vld1q_f32(sp), vinv));
+                                let y1 = vcvtnq_s32_f32(vfmaq_f32(
+                                    vzp, vld1q_f32(sp.add(4)), vinv));
+                                let y2 = vcvtnq_s32_f32(vfmaq_f32(
+                                    vzp, vld1q_f32(sp.add(8)), vinv));
+                                let y3 = vcvtnq_s32_f32(vfmaq_f32(
+                                    vzp, vld1q_f32(sp.add(12)), vinv));
+                                let lo = vqmovn_s16(vcombine_s16(
+                                    vqmovn_s32(y0), vqmovn_s32(y1)));
+                                let hi = vqmovn_s16(vcombine_s16(
+                                    vqmovn_s32(y2), vqmovn_s32(y3)));
+                                vreinterpretq_u8_s8(vcombine_s8(lo, hi))
+                            }};
+                        }
+                        while p + 16 <= plane {
+                            let rv = pack16!(s0, p);
+                            let gv = pack16!(s1, p);
+                            let bv = pack16!(s2, p);
+                            vst3q_u8(base_ptr.add(p * 3), uint8x16x3_t(rv, gv, bv));
+                            p += 16;
+                        }
                         macro_rules! do4 {
                             ($pp:expr) => {{
                                 let pp = $pp;
@@ -2637,11 +2849,6 @@ impl ConvI8Model {
                                 // 4-byte tail, and the guard covers the final one.
                                 vst1q_u8(base_ptr.add(pp * 3), outp);
                             }};
-                        }
-                        while p + 8 <= plane {
-                            do4!(p);
-                            do4!(p + 4);
-                            p += 8;
                         }
                         while p + 4 <= plane {
                             do4!(p);
@@ -3017,7 +3224,7 @@ pub fn prepare_chained_i8_job(
                     ));
                 }
                 for k in 0..cnta {
-                    if a.job_band(sta + k) != b.job_band(stb + k) {
+                    if a.job_band(sta + k) != b.job_in_rows(stb + k) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             "prepare_chained_i8_job: row bands differ",

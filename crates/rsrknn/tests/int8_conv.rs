@@ -362,7 +362,7 @@ fn conv_i8_chained_models_one_submit() {
     let want1 = host_model(&s1, &xq, &w1, &b1, &q1);
     let want2 = host_model(&s2, &want1, &w2, &b2, &q2);
     let mut m1 = ConvI8Model::new_with_plan(
-        &dev, &s1, &w1, &b1, q1, None, None, Some(3), false, None, false, None, false,
+        &dev, &s1, &w1, &b1, q1, None, None, Some(3), false, None, false, None, false, None, false,
     )
     .unwrap();
     let d = DirectInputI8 {
@@ -371,7 +371,7 @@ fn conv_i8_chained_models_one_submit() {
         planes_avail: m1.out_c1_alloc(),
     };
     let m2 = ConvI8Model::new_with_plan(
-        &dev, &s2, &w2, &b2, q2, None, Some(d), Some(3), false, None, false, None, false,
+        &dev, &s2, &w2, &b2, q2, None, Some(d), Some(3), false, None, false, None, false, None, false,
     )
     .unwrap();
     m1.fill_from_nchw_f32(&xf, s1.in_h, s1.in_w).unwrap();
@@ -476,7 +476,7 @@ fn conv_i8_argb_stem_matches_host() {
     let want = host_model(&s, &xq, &weight, &bias, &qq);
     let xf = deq_input(&s, &xq, &qq);
     let mut m = ConvI8Model::new_with_plan(
-        &dev, &s, &weight, &bias, qq, None, None, None, false, None, true, None, false,
+        &dev, &s, &weight, &bias, qq, None, None, None, false, None, true, None, false, None, false,
     ).unwrap();
     m.fill_from_nchw_f32(&xf, s.in_h, s.in_w).unwrap();
     m.submit(&dev).unwrap();

@@ -359,6 +359,10 @@ impl Int8Plan {
         let mut forced_single_chains: Vec<Vec<usize>> = Vec::new();
         let mut forced_single_layers: HashSet<usize> = HashSet::new();
         let mut forced_channel_chains: Vec<Vec<usize>> = Vec::new();
+        let mut custom_bands_by_layer: HashMap<usize, Vec<(usize, usize)>> =
+            HashMap::new();
+        let mut preserve_order_layers: HashSet<usize> = HashSet::new();
+        let mut merged_chain_pairs: Vec<Vec<usize>> = Vec::new();
         {
             let mut owner: HashMap<String, usize> = HashMap::new();
             let mut native_shapes: HashMap<String, (usize, usize, usize)> = HashMap::new();
@@ -611,6 +615,165 @@ impl Int8Plan {
                     eprintln!("chain channel layers={:?}", g);
                 }
             }
+            // Pair adjacent row-split chains when the previous chain directly
+            // feeds the next chain's leading depthwise conv (stride 1 or 2)
+            // and their spatial sizes are compatible. Extend the previous
+            // chain's per-core output bands to cover the following depthwise
+            // layer's input rows (including halo rows); both chains then run
+            // on the same core with no cross-core dependency.
+            if std::env::var("RSRCNN_I8_MERGE_CHAINS").as_deref() != Ok("0") {
+                let conv_shape = |li: usize| -> Option<&Conv2dShape> {
+                    match &prog.layers[li].op {
+                        LayerOp::Conv { shape, .. } => Some(shape),
+                        _ => None,
+                    }
+                };
+                let mut used = vec![false; viable.len()];
+                let mut idx = 0usize;
+                while idx + 1 < viable.len() {
+                    if used[idx] || used[idx + 1] {
+                        idx += 1;
+                        continue;
+                    }
+                    let a = &viable[idx];
+                    let b = &viable[idx + 1];
+                    let mut chosen_n: Option<usize> = None;
+                    let mut chosen_custom: Vec<(usize, usize)> = Vec::new();
+                    let mut ok = a.len() >= 2;
+                    let (mut h_in, mut w_in, mut h_out, mut w_out) = (0, 0, 0, 0);
+                    if ok {
+                        let Some(sa) = conv_shape(*a.last().unwrap()) else {
+                            ok = false;
+                            idx += 1;
+                            continue;
+                        };
+                        let Some(sb) = conv_shape(b[0]) else {
+                            ok = false;
+                            idx += 1;
+                            continue;
+                        };
+                        h_in = sb.in_h;
+                        w_in = sb.in_w;
+                        h_out = sb.out_h();
+                        w_out = sb.out_w();
+                        if !sb.is_depthwise()
+                            || sb.kh != 3
+                            || sb.kw != 3
+                            || (sb.stride_h != 1 && sb.stride_h != 2)
+                            || sb.stride_h != sb.stride_w
+                            || sb.out_h() != sb.in_h / sb.stride_h
+                            || sb.out_w() != sb.in_w / sb.stride_w
+                            || sa.out_h() != h_in
+                            || sa.out_w() != w_in
+                        {
+                            ok = false;
+                        }
+                        if ok {
+                            for &li in a {
+                                let Some(sh) = conv_shape(li) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if sh.out_h() != h_in || sh.out_w() != w_in {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            for &li in b {
+                                let Some(sh) = conv_shape(li) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if sh.out_h() != h_out || sh.out_w() != w_out {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            let max_nt = (h_out / 4).min(60);
+                            for n in (3..=max_nt).step_by(3) {
+                                if !b.iter().all(|&li| {
+                                    conv_shape(li)
+                                        .map(|sh| ConvI8Model::forced_nt_feasible(sh, n))
+                                        .unwrap_or(false)
+                                }) {
+                                    continue;
+                                }
+                                let base = h_out / n;
+                                let rem = h_out % n;
+                                if base == 0 {
+                                    continue;
+                                }
+                                let mut custom = Vec::with_capacity(n);
+                                let mut oy0 = 0usize;
+                                let mut good = true;
+                                for ti in 0..n {
+                                    let m = base + usize::from(ti < rem);
+                                    let iy_min = oy0 as isize * sb.stride_h as isize
+                                        - sb.pad_top as isize;
+                                    let iy_max = ((oy0 + m - 1) * sb.stride_h + sb.kh - 1)
+                                        as isize
+                                        - sb.pad_top as isize;
+                                    let rs = iy_min.max(0) as usize;
+                                    let re = ((iy_max + 1).min(h_in as isize))
+                                        .max(rs as isize)
+                                        as usize;
+                                    let h_sub = re - rs;
+                                    let pt = (-iy_min).max(0) as usize;
+                                    let need = (m - 1) * sb.stride_h + sb.kh;
+                                    if h_sub < pt || h_sub < 4 || h_sub + pt > need {
+                                        good = false;
+                                        break;
+                                    }
+                                    custom.push((rs, h_sub));
+                                    oy0 += m;
+                                }
+                                if !good || custom.len() != n {
+                                    continue;
+                                }
+                                if !a.iter().all(|&li| {
+                                    conv_shape(li)
+                                        .map(|sh| {
+                                            ConvI8Model::forced_bands_feasible(sh, &custom)
+                                        })
+                                        .unwrap_or(false)
+                                }) {
+                                    continue;
+                                }
+                                chosen_n = Some(n);
+                                chosen_custom = custom;
+                                break;
+                            }
+                        }
+                    }
+                    if let (Some(n), true) = (chosen_n, ok) {
+                        for &li in a {
+                            custom_bands_by_layer.insert(li, chosen_custom.clone());
+                        }
+                        for &li in b {
+                            forced_nt.insert(li, n);
+                            preserve_order_layers.insert(li);
+                        }
+                        let merged: Vec<usize> =
+                            a.iter().chain(b.iter()).copied().collect();
+                        if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                            eprintln!(
+                                "chain merged-pair n={} custom={:?} layers={:?} + {:?}",
+                                n, chosen_custom, a, b
+                            );
+                        }
+                        merged_chain_pairs.push(merged);
+                        used[idx] = true;
+                        used[idx + 1] = true;
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
             chains = viable;
         }
 
@@ -799,14 +962,19 @@ impl Int8Plan {
                         && !shape.is_depthwise()
                         && shape.in_c <= 4
                         && shape.in_w % 16 == 0;
+                    let row_bands = custom_bands_by_layer.get(&li).cloned();
+                    let preserve_order =
+                        row_bands.is_some() || preserve_order_layers.contains(&li);
                     let model = ConvI8Model::new_with_plan(
                         dev, shape, &wq, &bias_q, q, Some(&w_scales),
                         direct, nt_opt, single_sc, ew_add_opt, argb_ok, None, single_sc,
+                        row_bands.clone(), preserve_order,
                     )
                     .or_else(|_| {
                         ConvI8Model::new_with_plan(
                             dev, shape, &wq, &bias_q, q, Some(&w_scales),
-                            direct, None, false, ew_add_opt, false, None, false,
+                            direct, nt_opt, single_sc, ew_add_opt, false, None, false,
+                            None, false,
                         )
                     })
                     .ok()?;
@@ -815,8 +983,8 @@ impl Int8Plan {
                             .map(|j| model.job_band(j))
                             .collect();
                         eprintln!(
-                            "model {} {out} shape={}x{}x{}->{} k{} g{} s{} dw={} tasks={} segs={:?} bands={:?}",
-                            models.len(), shape.in_c, shape.in_h, shape.in_w, shape.out_c,
+                            "model {} layer={} {out} shape={}x{}x{}->{} k{} g{} s{} dw={} tasks={} segs={:?} bands={:?}",
+                            models.len(), li, shape.in_c, shape.in_h, shape.in_w, shape.out_c,
                             shape.kh, shape.groups, shape.stride_h, shape.is_depthwise(),
                             model.n_tasks(), [model.seg(0), model.seg(1), model.seg(2)], bands
                         );
@@ -1011,6 +1179,7 @@ impl Int8Plan {
                                             dev, &shape, &wq, &bias_q, iq,
                                             Some(&w_scales), None, None, false,
                                             None, false, gemm_tasks, gemm_stream,
+                                            None, false,
                                         )
                                         .or_else(|_| {
                                             if gemm_stream {
@@ -1018,6 +1187,7 @@ impl Int8Plan {
                                                     dev, &shape, &wq, &bias_q, iq,
                                                     Some(&w_scales), None, None, false,
                                                     None, false, gemm_tasks, false,
+                                                    None, false,
                                                 )
                                             } else {
                                                 Err(io::Error::new(
@@ -1074,7 +1244,38 @@ impl Int8Plan {
         let mut chain_jobs: Vec<ChainedI8Job> = Vec::new();
         let mut chain_first: HashMap<usize, (Vec<usize>, usize)> = HashMap::new();
         let mut chain_drop: HashSet<usize> = HashSet::new();
+        let mut merged_layers_used: HashSet<usize> = HashSet::new();
+        for group in &merged_chain_pairs {
+            let idxs: Vec<usize> = group
+                .iter()
+                .filter_map(|li| layer_to_model.get(li).copied())
+                .collect();
+            if idxs.len() != group.len() || idxs.len() < 2 {
+                continue;
+            }
+            match prepare_chained_i8_job(dev, &mut models, &idxs) {
+                Ok(job) => {
+                    let jidx = chain_jobs.len();
+                    chain_jobs.push(job);
+                    for &mi in &idxs[1..] {
+                        chain_drop.insert(mi);
+                    }
+                    chain_first.insert(idxs[0], (idxs, jidx));
+                    for &li in group {
+                        merged_layers_used.insert(li);
+                    }
+                }
+                Err(e) => {
+                    if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                        eprintln!("merged chain skipped: {e}");
+                    }
+                }
+            }
+        }
         for group in &chains {
+            if group.iter().any(|li| merged_layers_used.contains(li)) {
+                continue;
+            }
             let idxs: Vec<usize> = group
                 .iter()
                 .filter_map(|li| layer_to_model.get(li).copied())
@@ -1428,8 +1629,8 @@ impl Int8Plan {
                             while p < plane {
                                 let off = base + p * 16;
                                 let v = vld1q_s8(raw.as_ptr().add(off) as *const i8);
-                                acc_lo = vaddq_s16(acc_lo, vmovl_s8(vget_low_s8(v)));
-                                acc_hi = vaddq_s16(acc_hi, vmovl_s8(vget_high_s8(v)));
+                                acc_lo = vaddw_s8(acc_lo, vget_low_s8(v));
+                                acc_hi = vaddw_s8(acc_hi, vget_high_s8(v));
                                 p += 1;
                             }
                             let mut tmp = [0i16; 16];
