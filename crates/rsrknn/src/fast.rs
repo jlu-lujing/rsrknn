@@ -234,9 +234,78 @@ unsafe fn add_u16_row(
     }
 }
 
+/// Plain fp16 vector add (no bias/clamp): `dst = a + b` in place, 32 lanes per
+/// iteration via four independent 8h adds for latency hiding.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
+unsafe fn add_u16_plain_h(a: &[u16], b: &[u16], dst: &mut [u16]) {
+    use std::arch::aarch64::uint64x2_t;
+    let n = a.len().min(b.len()).min(dst.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let a0 = std::ptr::read_unaligned(ap.add(i) as *const uint64x2_t);
+        let a1 = std::ptr::read_unaligned(ap.add(i + 8) as *const uint64x2_t);
+        let a2 = std::ptr::read_unaligned(ap.add(i + 16) as *const uint64x2_t);
+        let a3 = std::ptr::read_unaligned(ap.add(i + 24) as *const uint64x2_t);
+        let b0 = std::ptr::read_unaligned(bp.add(i) as *const uint64x2_t);
+        let b1 = std::ptr::read_unaligned(bp.add(i + 8) as *const uint64x2_t);
+        let b2 = std::ptr::read_unaligned(bp.add(i + 16) as *const uint64x2_t);
+        let b3 = std::ptr::read_unaligned(bp.add(i + 24) as *const uint64x2_t);
+        let r0: uint64x2_t;
+        let r1: uint64x2_t;
+        let r2: uint64x2_t;
+        let r3: uint64x2_t;
+        std::arch::asm!(
+            ".arch_extension fp16",
+            "fadd {r0:v}.8h, {a0:v}.8h, {b0:v}.8h",
+            "fadd {r1:v}.8h, {a1:v}.8h, {b1:v}.8h",
+            "fadd {r2:v}.8h, {a2:v}.8h, {b2:v}.8h",
+            "fadd {r3:v}.8h, {a3:v}.8h, {b3:v}.8h",
+            a0 = in(vreg) a0,
+            a1 = in(vreg) a1,
+            a2 = in(vreg) a2,
+            a3 = in(vreg) a3,
+            b0 = in(vreg) b0,
+            b1 = in(vreg) b1,
+            b2 = in(vreg) b2,
+            b3 = in(vreg) b3,
+            r0 = out(vreg) r0,
+            r1 = out(vreg) r1,
+            r2 = out(vreg) r2,
+            r3 = out(vreg) r3,
+        );
+        std::ptr::write_unaligned(dp.add(i) as *mut uint64x2_t, r0);
+        std::ptr::write_unaligned(dp.add(i + 8) as *mut uint64x2_t, r1);
+        std::ptr::write_unaligned(dp.add(i + 16) as *mut uint64x2_t, r2);
+        std::ptr::write_unaligned(dp.add(i + 24) as *mut uint64x2_t, r3);
+        i += 32;
+    }
+    while i + 8 <= n {
+        let ra = std::ptr::read_unaligned(ap.add(i) as *const uint64x2_t);
+        let rb = std::ptr::read_unaligned(bp.add(i) as *const uint64x2_t);
+        let ro: uint64x2_t;
+        std::arch::asm!(
+            ".arch_extension fp16",
+            "fadd {r:v}.8h, {a:v}.8h, {b:v}.8h",
+            a = in(vreg) ra,
+            b = in(vreg) rb,
+            r = out(vreg) ro,
+        );
+        std::ptr::write_unaligned(dp.add(i) as *mut uint64x2_t, ro);
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = from_f32(to_f32(*ap.add(i)) + to_f32(*bp.add(i)));
+        i += 1;
+    }
+}
+
 /// dst[i] = f16( clamp(f16(a[i]) + biasA, clampA) + clamp(f16(b[i]) + biasB, clampB) )
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
 unsafe fn add_u16_row_h(
     a: &[u16],
     b: &[u16],
@@ -865,6 +934,12 @@ impl FastPlan {
                     }
                     let tt1 = std::time::Instant::now();
                     self.models[mi].submit_with_sync(dev, self.sync_needed[mi])?;
+                    let t2 = std::time::Instant::now();
+                    if timing {
+                        t_fill += tt1 - tt0;
+                        t_submit += t2 - tt1;
+                        n_conv += 1;
+                    }
                     if timing && std::env::var("RSRCNN_TIMING_VERBOSE").is_ok() {
                         let m = &self.models[mi];
                         let sh = &m.shape;
@@ -881,14 +956,8 @@ impl FastPlan {
                             m.n_tasks(),
                             *direct,
                             tt1 - tt0,
-                            std::time::Instant::now() - tt1
+                            t2 - tt1
                         );
-                    }
-                    if timing {
-                        let t2 = std::time::Instant::now();
-                        t_fill += tt1 - tt0;
-                        t_submit += t2 - tt1;
-                        n_conv += 1;
                     }
                 }
                 Step::Add(out) => {
@@ -940,8 +1009,18 @@ impl FastPlan {
                             let s = c1 * per_block;
                             let e = ((c1 + 1) * per_block).min(dst.len()).min(la.len()).min(lb.len());
                             if e > s {
+                                let plain = ba.is_none()
+                                    && bb.is_none()
+                                    && ca.0 == f32::NEG_INFINITY
+                                    && ca.1 == f32::INFINITY
+                                    && cb.0 == f32::NEG_INFINITY
+                                    && cb.1 == f32::INFINITY;
                                 unsafe {
-                                    add_u16_row_h(&la[s..e], &lb[s..e], &mut dst[s..e], b8a, b8b, ca_h, cb_h);
+                                    if plain {
+                                        add_u16_plain_h(&la[s..e], &lb[s..e], &mut dst[s..e]);
+                                    } else {
+                                        add_u16_row_h(&la[s..e], &lb[s..e], &mut dst[s..e], b8a, b8b, ca_h, cb_h);
+                                    }
                                 }
                             }
                         }
@@ -1176,4 +1255,34 @@ impl FastPlan {
 
 fn zeros_guard() -> usize {
     0
+}
+
+#[cfg(test)]
+mod neon_tests {
+    use super::*;
+    #[test]
+    fn plain_add_matches_scalar() {
+        let mut a = vec![0u16; 4096];
+        let mut b = vec![0u16; 4096];
+        let mut s: u64 = 12345;
+        for i in 0..a.len() {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            let x = ((s % 2001) as f32 - 1000.0) / 1000.0;
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            let y = ((s % 2001) as f32 - 1000.0) / 1000.0;
+            a[i] = from_f32(x);
+            b[i] = from_f32(y);
+        }
+        let mut dst = vec![0u16; 4096];
+        unsafe { add_u16_plain_h(&a, &b, &mut dst) };
+        let mut bad = 0;
+        for i in 0..a.len() {
+            let want = from_f32(to_f32(a[i]) + to_f32(b[i]));
+            if dst[i] != want {
+                if bad < 8 { println!("i={i} got={} want={} a={} b={}", dst[i], want, a[i], b[i]); }
+                bad += 1;
+            }
+        }
+        assert_eq!(bad, 0);
+    }
 }

@@ -410,15 +410,22 @@ pub fn build_merged_pair(
     }
     let blocks = unique_sorted(me.task_c0());
     let dblocks = unique_sorted(md.task_c0());
-    if blocks != dblocks || blocks.len() < 3 || blocks.len() % 3 != 0 {
+    if blocks != dblocks || blocks.len() < 3 {
         return Ok(None);
     }
-    let per = blocks.len() / 3;
+    // Distribute channel blocks across the 3 cores as evenly as possible.
+    // Blocks are independent (each depthwise block only reads the matching
+    // expand channels), so unequal counts like 5 -> (2, 2, 1) are valid.
+    let nb = blocks.len();
+    let base = nb / 3;
+    let rem = nb % 3;
     let mut order: Vec<(bool, usize)> = Vec::new(); // (is_d, task_idx)
     let mut segs = [(0usize, 0usize); 3];
+    let mut bi = 0usize;
     for ci in 0..3 {
+        let cnt = base + if ci < rem { 1 } else { 0 };
         let start = order.len();
-        for &b in &blocks[ci * per..(ci + 1) * per] {
+        for &b in &blocks[bi..bi + cnt] {
             for (ti, c) in me.task_c0().iter().enumerate() {
                 if *c == b {
                     order.push((false, ti));
@@ -430,6 +437,7 @@ pub fn build_merged_pair(
                 }
             }
         }
+        bi += cnt;
         segs[ci] = (start, order.len() - start);
     }
     if order.len() != me.n_tasks() + md.n_tasks() {
@@ -2107,6 +2115,27 @@ impl ConvModel {
                     c0: oc0,
                 });
                 oc0 += oc_tile;
+            }
+        }
+
+        // Use all 3 NPU cores for small dense convs that would otherwise have
+        // only 1-2 tasks: split output rows so the task count reaches 3
+        // (e.g. 96x56x56->24, 144x28x28->32, 384x14x14->64).
+        if !s.is_depthwise() {
+            let need = div_ceil(3, chans.len().max(1));
+            // Keep >= 4 rows per tile: the CNA input layout groups rows in
+            // 4-row stripes (dma_strides), which misbehaves for shorter tiles.
+            if row_tiles.len() < need && need <= out_h / 4 {
+                let n_tiles = need;
+                row_tiles.clear();
+                let base_m = out_h / n_tiles;
+                let rem = out_h % n_tiles;
+                let mut oy0 = 0usize;
+                for ti in 0..n_tiles {
+                    let m = base_m + if ti < rem { 1 } else { 0 };
+                    row_tiles.push((oy0, m));
+                    oy0 += m;
+                }
             }
         }
 
