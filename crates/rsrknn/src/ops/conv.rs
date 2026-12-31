@@ -2048,7 +2048,10 @@ impl ConvModel {
             // Use all CBUF banks not reserved for feature data for the weight
             // stream (allows 32-channel tasks even with large in_c).
             let weight_budget = (RK_CBUF_BANKS - est_data_bank(&s) as usize) * CBUF_BANK_SIZE;
-            let oc_block = if s.out_c % 32 == 0 && w32_bytes <= weight_budget {
+            // 32-channel tasks (last block may be partial) when the weight
+            // stream fits the available CBUF banks; fewer tasks and less
+            // duplicated input reads than 16-channel blocking.
+            let oc_block = if s.out_c > 16 && w32_bytes <= weight_budget {
                 32
             } else {
                 16
