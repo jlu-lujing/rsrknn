@@ -283,6 +283,35 @@ fn conv_params_hw(s: &Conv2dShape, hw_pad: bool) -> ConvParams {
     }
 }
 
+/// Estimated CBUF data-bank count for a conv shape (mirrors make_conv2d_regs_fused).
+fn est_data_bank(s: &Conv2dShape) -> u32 {
+    let p = conv_params_hw(s, false);
+    let aligned = align_up(s.in_c, p.align_c);
+    let floor_grains = if p.use_nhwc { p.in_h } else { p.in_h + s.kh };
+    let mut fg = feature_grains(
+        p.width_stride * aligned * FP16_BYTES,
+        floor_grains,
+        p.use_nhwc,
+        p.is_spatial,
+        p.is_depthwise,
+    );
+    data_bank(
+        p.width_stride,
+        fg,
+        aligned,
+        p.use_nhwc,
+        p.is_spatial,
+        p.is_depthwise,
+    )
+    .max(
+        div_ceil(
+            p.width_stride * aligned * FP16_BYTES * p.in_h,
+            CBUF_BANK_SIZE,
+        )
+        .clamp(1, RK_CBUF_BANKS - 1) as u32,
+    )
+}
+
 /// If the conv's input can be read directly from a producer conv's native
 /// `[c1][out_ws][8]` fp16 layout (unpadded rows of real width), returns the
 /// expected number of input C1 planes.
@@ -461,9 +490,6 @@ pub fn make_conv2d_regs_fused(
         p.is_spatial,
         p.is_depthwise,
     );
-    if !p.is_spatial {
-        feature_grains = feature_grains.max(52);
-    }
     let data_bank = data_bank(
         p.width_stride,
         feature_grains,
@@ -1500,7 +1526,13 @@ fn tile_out_rows(s: &Conv2dShape) -> usize {
     let p = conv_params(s);
     let out_h = p.out_h;
     let out_w = p.out_w;
-    let aligned = align_up(s.in_c, p.align_c);
+    // Depthwise tasks process at most 32 channels at a time, so the CBUF row
+    // budget is based on 32 channels (not the full in_c).
+    let aligned = if s.is_depthwise() {
+        32
+    } else {
+        align_up(s.in_c, p.align_c)
+    };
     let row_bytes = p.width_stride * aligned * FP16_BYTES;
     // CBUF: at most 11 data banks; padded input tile height = (rows-1)*stride + kh
     let mut max_in_h = (11 * CBUF_BANK_SIZE / row_bytes.max(1)).max(s.kh);
@@ -1794,7 +1826,10 @@ impl ConvModel {
             // weight stream is already 16-oc-block major.
             let aligned_in_c = align_up(s.in_c, conv_params(&s).align_c);
             let w32_bytes = 32 * s.kh * s.kw * aligned_in_c * FP16_BYTES;
-            let oc_block = if s.out_c % 32 == 0 && w32_bytes <= CBUF_BANK_SIZE {
+            // Use all CBUF banks not reserved for feature data for the weight
+            // stream (allows 32-channel tasks even with large in_c).
+            let weight_budget = (RK_CBUF_BANKS - est_data_bank(&s) as usize) * CBUF_BANK_SIZE;
+            let oc_block = if s.out_c % 32 == 0 && w32_bytes <= weight_budget {
                 32
             } else {
                 16
@@ -2542,6 +2577,11 @@ impl ConvModel {
     /// Number of allocated output planes (including zeroed spare planes).
     pub fn out_c1_alloc(&self) -> usize {
         self.out_c1 + OUT_EXTRA_PLANES
+    }
+
+    /// Total number of NPU tasks (jobs) in this conv.
+    pub fn n_tasks(&self) -> usize {
+        self.n_tasks
     }
 
     /// Output plane stride in 8-channel atoms.

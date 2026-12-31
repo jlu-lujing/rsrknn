@@ -43,6 +43,12 @@ fn gen_input() -> Vec<f32> {
 #[test]
 fn onnx_ops_chain() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/tmp/rsrknn_ops.onnx").exists()
+        || !std::path::Path::new("/tmp/rsrknn_ops_ref.bin").exists()
+    {
+        eprintln!("rsrknn_ops fixtures missing (run scripts/gen_fixtures.py), skipping");
+        return;
+    }
     let data = std::fs::read("/tmp/rsrknn_ops.onnx").expect("read model");
     let model = onnx::parse_model(&data).expect("parse");
     let prog = compile(&model).expect("compile");
@@ -75,6 +81,12 @@ fn onnx_ops_chain() {
 #[test]
 fn onnx_ops_intermediates() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !std::path::Path::new("/tmp/rsrknn_ops.onnx").exists()
+        || !std::path::Path::new("/tmp/rsrknn_ops_ref.bin").exists()
+    {
+        eprintln!("rsrknn_ops fixtures missing (run scripts/gen_fixtures.py), skipping");
+        return;
+    }
     let data = std::fs::read("/tmp/rsrknn_ops.onnx").expect("read model");
     let model = onnx::parse_model(&data).expect("parse");
     let prog = compile(&model).expect("compile");

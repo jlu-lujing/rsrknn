@@ -776,7 +776,7 @@ impl FastPlan {
                         let m = &self.models[mi];
                         let sh = &m.shape;
                         eprintln!(
-                            "  step {si}: {}x{}x{}->{} (k{} g{} s{}{}) direct={} fill={:?} submit={:?}",
+                            "  step {si}: {}x{}x{}->{} (k{} g{} s{}{}) tasks={} direct={} fill={:?} submit={:?}",
                             sh.in_c,
                             sh.in_h,
                             sh.in_w,
@@ -785,6 +785,7 @@ impl FastPlan {
                             sh.groups,
                             sh.stride_h,
                             if sh.pad_top == 0 { "p0" } else { "p" },
+                            m.n_tasks(),
                             *direct,
                             tt1 - tt0,
                             std::time::Instant::now() - tt1
