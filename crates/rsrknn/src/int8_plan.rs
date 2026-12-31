@@ -140,6 +140,12 @@ enum Step {
         alpha: f32,
         beta: f32,
     },
+    GemmI8 {
+        model: usize,
+        k: usize,
+        n: usize,
+        alpha: f32,
+    },
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -295,6 +301,7 @@ pub struct Int8Plan {
     chain_jobs: Vec<ChainedI8Job>,
     add_bufs: Vec<AddBuf>,
     gemms: Vec<GemmModel>,
+    gemm_i8: Vec<ConvI8Model>,
     steps: Vec<Step>,
     input_dims: Vec<usize>,
     output_dims: Vec<usize>,
@@ -351,6 +358,7 @@ impl Int8Plan {
         let mut chains: Vec<Vec<usize>> = Vec::new();
         let mut forced_single_chains: Vec<Vec<usize>> = Vec::new();
         let mut forced_single_layers: HashSet<usize> = HashSet::new();
+        let mut forced_channel_chains: Vec<Vec<usize>> = Vec::new();
         {
             let mut owner: HashMap<String, usize> = HashMap::new();
             let mut native_shapes: HashMap<String, (usize, usize, usize)> = HashMap::new();
@@ -488,6 +496,7 @@ impl Int8Plan {
             // splitting at 7x7 costs more in launch overhead than compute.
             let mut single_chains: Vec<Vec<usize>> = Vec::new();
             let mut single_core_layers: HashSet<usize> = HashSet::new();
+            let mut small_runs: Vec<Vec<usize>> = Vec::new();
             {
                 let mut run: Vec<usize> = Vec::new();
                 for &li in &conv_order {
@@ -504,7 +513,7 @@ impl Int8Plan {
                         run.push(li);
                     } else {
                         if run.len() >= 2 {
-                            single_chains.push(std::mem::take(&mut run));
+                            small_runs.push(std::mem::take(&mut run));
                         } else {
                             run.clear();
                         }
@@ -514,8 +523,35 @@ impl Int8Plan {
                     }
                 }
                 if run.len() >= 2 {
-                    single_chains.push(run);
+                    small_runs.push(run);
                 }
+            }
+            let tail_mc = std::env::var("RSRCNN_I8_TAIL_MC").as_deref() == Ok("1");
+            if tail_mc {
+                for run in &small_runs {
+                    for w in run.windows(2) {
+                        let (a, b) = (w[0], w[1]);
+                        let shapes = match (&prog.layers[a].op, &prog.layers[b].op) {
+                            (LayerOp::Conv { shape: sa, .. }, LayerOp::Conv { shape: sb, .. }) => {
+                                Some((sa, sb))
+                            }
+                            _ => None,
+                        };
+                        if let Some((sa, sb)) = shapes {
+                            if conv_prev.get(&b).copied().flatten() == Some(a)
+                                && !sa.is_depthwise()
+                                && sa.kh == 1
+                                && sa.kw == 1
+                                && sa.out_c == sb.in_c
+                                && sb.is_depthwise()
+                            {
+                                forced_channel_chains.push(vec![a, b]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                single_chains = small_runs;
                 for g in &single_chains {
                     for &li in g {
                         single_core_layers.insert(li);
@@ -571,6 +607,9 @@ impl Int8Plan {
                 for g in &forced_single_chains {
                     eprintln!("chain single-core layers={:?}", g);
                 }
+                for g in &forced_channel_chains {
+                    eprintln!("chain channel layers={:?}", g);
+                }
             }
             chains = viable;
         }
@@ -578,6 +617,7 @@ impl Int8Plan {
         let mut models: Vec<ConvI8Model> = Vec::new();
         let mut add_bufs: Vec<AddBuf> = Vec::new();
         let mut gemms: Vec<GemmModel> = Vec::new();
+        let mut gemm_i8: Vec<ConvI8Model> = Vec::new();
         let mut steps: Vec<Step> = Vec::new();
         let mut vals: HashMap<String, PlanVal> = HashMap::new();
         let mut fused_clips: HashSet<usize> = HashSet::new();
@@ -755,14 +795,18 @@ impl Int8Plan {
                     } else {
                         forced_nt.get(&li).copied()
                     };
+                    let argb_ok = fill
+                        && !shape.is_depthwise()
+                        && shape.in_c <= 4
+                        && shape.in_w % 16 == 0;
                     let model = ConvI8Model::new_with_plan(
                         dev, shape, &wq, &bias_q, q, Some(&w_scales),
-                        direct, nt_opt, single_sc, ew_add_opt,
+                        direct, nt_opt, single_sc, ew_add_opt, argb_ok,
                     )
                     .or_else(|_| {
                         ConvI8Model::new_with_plan(
                             dev, shape, &wq, &bias_q, q, Some(&w_scales),
-                            direct, None, false, ew_add_opt,
+                            direct, None, false, ew_add_opt, false,
                         )
                     })
                     .ok()?;
@@ -919,18 +963,80 @@ impl Int8Plan {
                         }
                         _ => return None,
                     }
-                    let gm = GemmModel::new(dev, *n, *k, weight_t).ok()?;
-                    let idx = gemms.len();
-                    gemms.push(gm);
-                    steps.push(Step::Gemm {
-                        model: idx,
-                        k: *k,
-                        n: *n,
-                        bias: bias.clone(),
-                        alpha: *alpha,
-                        beta: *beta,
-                    });
-                    vals.insert(out, PlanVal::F32 { len: *n });
+                    // Quantized int8 Gemv head: reshape the vector as a 4x1
+                    // feature cube, run a 1x1 conv, dequantize the first row.
+                    let mut built_i8 = false;
+                    if *alpha != 0.0 && *k > 0 && *n > 0 {
+                        let in_name = &layer.inputs[0];
+                        if let Some(&(mn, mx)) = ranges.get(in_name) {
+                            if let Some(qin) = quant_range(mn, mx) {
+                                if let Some(&(omn, omx)) = ranges.get(&out) {
+                                    if let Some(qout) = quant_range(omn, omx) {
+                                        let mut w_nk = vec![0u16; n * k];
+                                        for i in 0..*k {
+                                            for o in 0..*n {
+                                                w_nk[o * k + i] = weight_t[i * n + o];
+                                            }
+                                        }
+                                        let (wq, w_scales) =
+                                            quantize_weight_perc(&w_nk, *n, *k);
+                                        let mut bias_q = vec![0i32; *n];
+                                        if let Some(b) = bias {
+                                            for o in 0..*n {
+                                                let br = *beta * b[o] / *alpha;
+                                                let v = br as f64
+                                                    / (qin.scale as f64
+                                                        * w_scales[o] as f64);
+                                                bias_q[o] = v.round().clamp(
+                                                    i32::MIN as f64,
+                                                    i32::MAX as f64,
+                                                ) as i32;
+                                            }
+                                        }
+                                        let iq = I8Quant {
+                                            in_zp: qin.zp,
+                                            w_zp: 0,
+                                            out_zp: qout.zp,
+                                            in_scale: qin.scale,
+                                            w_scale: w_scales[0],
+                                            out_scale: qout.scale,
+                                        };
+                                        let shape = Conv2dShape::valid(*k, 4, 1, *n, 1, 1);
+                                        if let Ok(m) = ConvI8Model::new_with_plan(
+                                            dev, &shape, &wq, &bias_q, iq,
+                                            Some(&w_scales), None, None, false,
+                                            None, false,
+                                        ) {
+                                            let idx = gemm_i8.len();
+                                            gemm_i8.push(m);
+                                            steps.push(Step::GemmI8 {
+                                                model: idx,
+                                                k: *k,
+                                                n: *n,
+                                                alpha: *alpha,
+                                            });
+                                            vals.insert(out.clone(), PlanVal::F32 { len: *n });
+                                            built_i8 = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !built_i8 {
+                        let gm = GemmModel::new(dev, *n, *k, weight_t).ok()?;
+                        let idx = gemms.len();
+                        gemms.push(gm);
+                        steps.push(Step::Gemm {
+                            model: idx,
+                            k: *k,
+                            n: *n,
+                            bias: bias.clone(),
+                            alpha: *alpha,
+                            beta: *beta,
+                        });
+                        vals.insert(out, PlanVal::F32 { len: *n });
+                    }
                 }
                 LayerOp::Cpu { kind } => match kind {
                     crate::program::CpuOp::Identity => {
@@ -972,26 +1078,28 @@ impl Int8Plan {
                 }
             }
         }
-        for group in &forced_single_chains {
-            let idxs: Vec<usize> = group
-                .iter()
-                .filter_map(|li| layer_to_model.get(li).copied())
-                .collect();
-            if idxs.len() != group.len() || idxs.len() < 2 {
-                continue;
-            }
-            match prepare_chained_i8_job(dev, &mut models, &idxs) {
-                Ok(job) => {
-                    let jidx = chain_jobs.len();
-                    chain_jobs.push(job);
-                    for &mi in &idxs[1..] {
-                        chain_drop.insert(mi);
-                    }
-                    chain_first.insert(idxs[0], (idxs, jidx));
+        for groups in [&forced_single_chains, &forced_channel_chains] {
+            for group in groups {
+                let idxs: Vec<usize> = group
+                    .iter()
+                    .filter_map(|li| layer_to_model.get(li).copied())
+                    .collect();
+                if idxs.len() != group.len() || idxs.len() < 2 {
+                    continue;
                 }
-                Err(e) => {
-                    if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
-                        eprintln!("single chain skipped: {e}");
+                match prepare_chained_i8_job(dev, &mut models, &idxs) {
+                    Ok(job) => {
+                        let jidx = chain_jobs.len();
+                        chain_jobs.push(job);
+                        for &mi in &idxs[1..] {
+                            chain_drop.insert(mi);
+                        }
+                        chain_first.insert(idxs[0], (idxs, jidx));
+                    }
+                    Err(e) => {
+                        if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                            eprintln!("chain skipped: {e}");
+                        }
                     }
                 }
             }
@@ -1026,6 +1134,7 @@ impl Int8Plan {
             chain_jobs,
             add_bufs,
             gemms,
+            gemm_i8,
             steps,
             input_dims: prog.input_dims.clone(),
             output_dims: prog.output_dims.clone(),
@@ -1290,11 +1399,36 @@ impl Int8Plan {
                     for g in 0..c1 {
                         let mut sums = [0i32; 16];
                         let base = g * plane * 16;
-                        for p in 0..plane {
-                            let off = base + p * 16;
-                            let atom = &raw[off..off + 16];
-                            for lane in 0..16 {
-                                sums[lane] += atom[lane] as i8 as i32;
+                        #[cfg(target_arch = "aarch64")]
+                        let used_neon = plane <= 250 && unsafe {
+                            use std::arch::aarch64::*;
+                            let mut acc_lo = vdupq_n_s16(0);
+                            let mut acc_hi = vdupq_n_s16(0);
+                            let mut p = 0usize;
+                            while p < plane {
+                                let off = base + p * 16;
+                                let v = vld1q_s8(raw.as_ptr().add(off) as *const i8);
+                                acc_lo = vaddq_s16(acc_lo, vmovl_s8(vget_low_s8(v)));
+                                acc_hi = vaddq_s16(acc_hi, vmovl_s8(vget_high_s8(v)));
+                                p += 1;
+                            }
+                            let mut tmp = [0i16; 16];
+                            vst1q_s16(tmp.as_mut_ptr(), acc_lo);
+                            vst1q_s16(tmp.as_mut_ptr().add(8), acc_hi);
+                            for i in 0..16 {
+                                sums[i] = tmp[i] as i32;
+                            }
+                            true
+                        };
+                        #[cfg(not(target_arch = "aarch64"))]
+                        let used_neon = false;
+                        if !used_neon {
+                            for p in 0..plane {
+                                let off = base + p * 16;
+                                let atom = &raw[off..off + 16];
+                                for lane in 0..16 {
+                                    sums[lane] += atom[lane] as i8 as i32;
+                                }
                             }
                         }
                         let lanes = (c - g * 16).min(16);
@@ -1311,6 +1445,37 @@ impl Int8Plan {
                     f32_buf = out;
                 }
                 Step::F32Pass => {}
+                Step::GemmI8 {
+                    model,
+                    k,
+                    n,
+                    alpha,
+                } => {
+                    let tg0 = std::time::Instant::now();
+                    if f32_buf.len() != k {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "int8 plan gemv input {} != k {}",
+                                f32_buf.len(),
+                                k
+                            ),
+                        ));
+                    }
+                    let m = &mut self.gemm_i8[model];
+                    m.fill_gemv_f32(&f32_buf)?;
+                    m.submit_with_sync(dev, true)?;
+                    let mut out = m.read_gemv_dequant(n);
+                    if alpha != 1.0 {
+                        for v in out.iter_mut() {
+                            *v *= alpha;
+                        }
+                    }
+                    if timing {
+                        t_gemm += tg0.elapsed();
+                    }
+                    f32_buf = out;
+                }
                 Step::Gemm {
                     model,
                     k,

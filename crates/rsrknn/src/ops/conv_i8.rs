@@ -1103,6 +1103,7 @@ fn make_job_regs_i8(
     cvt: (u16, u32),
     bs_shift: Option<u32>,
     ew: Option<EwJob>,
+    argb: bool,
 ) -> Vec<u64> {
     let feature_bytes = in_w * ih_j * icp;
     let fd_banks = div_ceil(feature_bytes, CBUF_BANK_SIZE);
@@ -1120,6 +1121,28 @@ fn make_job_regs_i8(
     let size_e: u32 = if is_dw { 3 } else { 1 };
     let surf_factor: u32 = if is_dw { 4 } else { 2 };
     let conv_mode: u32 = if is_dw { 3 } else { 0 };
+    let conv_con1 = if argb {
+        0x6000_0000u32
+            | (((8u32 | (in_real as u32 - 1)) & 0xf) << 12)
+            | 0
+    } else {
+        conv_mode
+    };
+    let (cbuf_con0, cbuf_con1, cvt_con0) = if argb {
+        let wb = div_ceil(weight_total.max(1), CBUF_BANK_SIZE).max(1) as u32;
+        let db = (RK_CBUF_BANKS as u32).saturating_sub(wb).min(15);
+        (
+            (wb.min(15) << 4) | db,
+            (in_w as u32).saturating_mul(ih_j as u32),
+            0x09u32,
+        )
+    } else {
+        (
+            (weight_bank << 4) | data_bank,
+            data_entries,
+            0x0bu32,
+        )
+    };
     let tile_atoms = out_h as u32 * out_w as u32;
     let (ew_dma, ew_base, ew_stride, ew_notch, ew_er, ew_fmc) = if let Some(w) = ew {
         let notch = (2u32 * w.plane_atoms).saturating_sub(tile_atoms);
@@ -1145,7 +1168,7 @@ fn make_job_regs_i8(
     vec![
         e(T_DPU, DPU_S_POINTER, 0x0e),
         e(T_RDMA, RDMA_S_POINTER, 0x0e),
-        e(T_CNA, CNA_CONV_CON1, conv_mode),
+        e(T_CNA, CNA_CONV_CON1, conv_con1),
         e(T_CNA, CNA_CONV_CON2, grains << 4),
         e(
             T_CNA,
@@ -1167,9 +1190,9 @@ fn make_job_regs_i8(
             CNA_WEIGHT_SIZE2,
             ((kw as u32) << 24) | ((kh as u32) << 16) | kernels as u32,
         ),
-        e(T_CNA, CNA_CBUF_CON0, (weight_bank << 4) | data_bank),
-        e(T_CNA, CNA_CBUF_CON1, data_entries),
-        e(T_CNA, CNA_CVT_CON0, 0x0b),
+        e(T_CNA, CNA_CBUF_CON0, cbuf_con0),
+        e(T_CNA, CNA_CBUF_CON1, cbuf_con1),
+        e(T_CNA, CNA_CVT_CON0, cvt_con0),
         e(T_CNA, CNA_CVT_CON1, 1 << 16),
         e(T_CNA, CNA_CVT_CON2, 1 << 16),
         e(T_CNA, CNA_CVT_CON3, 1 << 16),
@@ -1597,6 +1620,7 @@ pub struct ConvI8Model {
     pub in_icp: usize,
     pub direct: bool,
     direct_dma: Option<u64>,
+    argb: bool,
     input_buf: Option<Buffer>,
     out_buf: Buffer,
     weight_buf: Buffer,
@@ -1610,6 +1634,8 @@ pub struct ConvI8Model {
     job_bases: Vec<usize>,
     job_lens: Vec<usize>,
     job_bands: Vec<Option<(usize, usize)>>,
+    job_chan: Vec<Option<(usize, usize)>>,
+    block_count: usize,
 }
 
 impl ConvI8Model {
@@ -1635,7 +1661,7 @@ impl ConvI8Model {
         w_scales: Option<&[f32]>,
         direct: Option<DirectInputI8>,
     ) -> io::Result<ConvI8Model> {
-        Self::new_with_scales_opts(dev, s, weight, bias, q, w_scales, direct, None, false, None)
+        Self::new_with_scales_opts(dev, s, weight, bias, q, w_scales, direct, None, false, None, false)
     }
 
     /// Full plan control (forced row-tile count, single-core execution and
@@ -1651,9 +1677,11 @@ impl ConvI8Model {
         forced_nt: Option<usize>,
         single_core: bool,
         ew_add: Option<I8EwAdd>,
+        argb: bool,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
             dev, s, weight, bias, q, w_scales, direct, forced_nt, single_core, ew_add,
+            argb,
         )
     }
 
@@ -1669,7 +1697,7 @@ impl ConvI8Model {
         ew_add: Option<I8EwAdd>,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, None, false, ew_add,
+            dev, s, weight, bias, q, w_scales, direct, None, false, ew_add, false,
         )
     }
 
@@ -1687,7 +1715,7 @@ impl ConvI8Model {
         n_tiles: usize,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, None,
+            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, None, false,
         )
     }
 
@@ -1704,7 +1732,7 @@ impl ConvI8Model {
         ew_add: Option<I8EwAdd>,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, ew_add,
+            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, ew_add, false,
         )
     }
 
@@ -1787,6 +1815,7 @@ impl ConvI8Model {
         forced_nt: Option<usize>,
         single_core: bool,
         ew_add: Option<I8EwAdd>,
+        argb: bool,
     ) -> io::Result<ConvI8Model> {
         if !s.is_depthwise() {
             check_shape(s)?;
@@ -1814,6 +1843,18 @@ impl ConvI8Model {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("ConvI8Model: unsupported tiny spatial shape {in_h}x{in_w}->{out_h}x{out_w}"),
+            ));
+        }
+        let use_argb = argb
+            && !is_dw
+            && s.in_c >= 1
+            && s.in_c <= 4
+            && s.in_w % 16 == 0
+            && direct.is_none();
+        if argb && !use_argb {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ConvI8Model: ARGB input requires dense conv, in_c<=4, in_w%16==0 and no direct input",
             ));
         }
         let out_ws = out_h * out_w;
@@ -1931,7 +1972,19 @@ impl ConvI8Model {
         if !is_dw {
             let w_per_oc = in_icp * kh * kw;
             let units = out_c_padded / 32;
-            let (usplit, tiles, _wbanks) = if let Some(nt) = forced_nt {
+            let (usplit, tiles, _wbanks): (Vec<usize>, Vec<RowTile>, usize) = if use_argb {
+                let nt = out_h.min(3);
+                let tiles = plan_row_tiles_n(
+                    in_h, out_h, kh, s.stride_h, s.pad_top, 1022, nt,
+                )
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ConvI8Model: cannot tile ARGB conv",
+                    )
+                })?;
+                Some((vec![units], tiles, 0))
+            } else if let Some(nt) = forced_nt {
                 choose_plan_forced(
                     units, 32, w_per_oc, 0, in_h, out_h, in_w, in_icp,
                     kh, s.stride_h, s.pad_top, nt,
@@ -2112,14 +2165,18 @@ impl ConvI8Model {
             input_dma = d.dma;
             input_plane_stride = d.plane_stride_atoms;
         } else {
-            let ibytes = (in_icp / 16) * in_h * in_w * 16;
+            let ibytes = if use_argb {
+                in_h * in_w * s.in_c
+            } else {
+                (in_icp / 16) * in_h * in_w * 16
+            };
             let mut b = dev.alloc(ibytes + 65536, data_flags)?;
             for x in b.as_mut_slice().iter_mut() {
                 *x = 0;
             }
             b.sync_to_device()?;
             input_dma = b.dma_addr();
-            input_plane_stride = in_h * in_w;
+            input_plane_stride = if use_argb { 0 } else { in_h * in_w };
             input_buf = Some(b);
         }
 
@@ -2211,6 +2268,14 @@ impl ConvI8Model {
             .iter()
             .map(|j| Some((j.tile.oy0, j.tile.m)))
             .collect();
+        let job_chan: Vec<Option<(usize, usize)>> = jobs
+            .iter()
+            .map(|j| {
+                let bd = &block_datas[j.bi];
+                Some((bd.c0, bd.real_out))
+            })
+            .collect();
+        let block_count = block_datas.len();
         let mut regs_per_job: Vec<Vec<u64>> = Vec::with_capacity(n_tasks);
         for j in &jobs {
             let bd = &block_datas[j.bi];
@@ -2221,14 +2286,25 @@ impl ConvI8Model {
             let in_bytes = if is_dw {
                 ((bd.c0 / 16) as u64) * (input_plane_stride as u64) * 16
                     + (t.rs as u64) * (in_w as u64) * 16
+            } else if use_argb {
+                (t.rs as u64) * (in_w as u64) * (s.in_c as u64)
             } else {
                 (t.rs as u64) * (in_w as u64) * 16
             };
             let out_bytes_off = (((bd.c0 / 16) as u64) * (out_ws as u64)
                 + (t.oy0 as u64) * (out_w as u64))
                 * 16;
-            let line_stride = (in_w * 4) as u32;
-            let surf_stride = input_plane_stride.saturating_sub(4 * in_w) as u32;
+            let (line_stride, surf_stride) = if use_argb {
+                (
+                    in_w as u32,
+                    (in_w * s.in_h.saturating_sub(1)) as u32,
+                )
+            } else {
+                (
+                    (in_w * 4) as u32,
+                    input_plane_stride.saturating_sub(4 * in_w) as u32,
+                )
+            };
             let ew_job = ew_params.as_ref().map(|&(ew, scale, shift, offset)| {
                 let plane = ew.plane_stride_atoms as u64;
                 let dma = ew.dma
@@ -2270,6 +2346,7 @@ impl ConvI8Model {
                 cvt_mul_shift,
                 bs_shift,
                 ew_job,
+                use_argb,
             );
             regs_per_job.push(regs);
         }
@@ -2356,6 +2433,7 @@ impl ConvI8Model {
             in_icp,
             direct: direct.is_some(),
             direct_dma: direct.map(|d| d.dma),
+            argb: use_argb,
             input_buf,
             out_buf,
             weight_buf,
@@ -2369,11 +2447,19 @@ impl ConvI8Model {
             job_bases: bases,
             job_lens: regs_per_job.iter().map(|r| r.len()).collect(),
             job_bands,
+            job_chan,
+            block_count,
         })
     }
 
     pub fn job_band(&self, ji: usize) -> Option<(usize, usize)> {
         self.job_bands.get(ji).copied().flatten()
+    }
+    pub fn job_chan(&self, ji: usize) -> Option<(usize, usize)> {
+        self.job_chan.get(ji).copied().flatten()
+    }
+    pub fn block_count(&self) -> usize {
+        self.block_count
     }
     pub fn seg(&self, c: usize) -> (usize, usize) {
         self.segs[c]
@@ -2486,6 +2572,97 @@ impl ConvI8Model {
         let inv = 1.0f32 / self.q.in_scale;
         let zp = self.q.in_zp as f32;
         let plane = h * w;
+        if self.argb {
+            if self.in_c == 3 {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    use std::arch::aarch64::*;
+                    unsafe {
+                        let s0 = &src[0..plane];
+                        let s1 = &src[plane..2 * plane];
+                        let s2 = &src[2 * plane..3 * plane];
+                        let vinv = vdupq_n_f32(inv);
+                        let vzp = vdupq_n_f32(zp);
+                        let vz16 = vdup_n_s16(0);
+                        let vz8 = vdup_n_s8(0);
+                        let idx: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16];
+                        let vt = vld1q_u8(idx.as_ptr());
+                        let base_ptr = raw.as_mut_ptr();
+                        let mut p = 0usize;
+                        macro_rules! do4 {
+                            ($pp:expr) => {{
+                                let pp = $pp;
+                                let x0 = vld1q_f32(s0.as_ptr().add(pp));
+                                let x1 = vld1q_f32(s1.as_ptr().add(pp));
+                                let x2 = vld1q_f32(s2.as_ptr().add(pp));
+                                let y0 = vcvtnq_s32_f32(vfmaq_f32(vzp, x0, vinv));
+                                let y1 = vcvtnq_s32_f32(vfmaq_f32(vzp, x1, vinv));
+                                let y2 = vcvtnq_s32_f32(vfmaq_f32(vzp, x2, vinv));
+                                let a8 = vqmovn_s16(vcombine_s16(vqmovn_s32(y0), vz16));
+                                let b8 = vqmovn_s16(vcombine_s16(vqmovn_s32(y1), vz16));
+                                let c8 = vqmovn_s16(vcombine_s16(vqmovn_s32(y2), vz16));
+                                let a16 = vcombine_s8(a8, vz8);
+                                let b16 = vcombine_s8(b8, vz8);
+                                let c16 = vcombine_s8(c8, vz8);
+                                let ab = vzip1q_u8(
+                                    vreinterpretq_u8_s8(a16),
+                                    vreinterpretq_u8_s8(b16),
+                                );
+                                let cd = vzip1q_u8(
+                                    vreinterpretq_u8_s8(c16),
+                                    vdupq_n_u8(0),
+                                );
+                                let packed = vzip1q_u16(
+                                    vreinterpretq_u16_u8(ab),
+                                    vreinterpretq_u16_u8(cd),
+                                );
+                                let outp = vqtbl1q_u8(vreinterpretq_u8_u16(packed), vt);
+                                // 12 valid bytes; the next chunk overwrites the
+                                // 4-byte tail, and the guard covers the final one.
+                                vst1q_u8(base_ptr.add(pp * 3), outp);
+                            }};
+                        }
+                        while p + 8 <= plane {
+                            do4!(p);
+                            do4!(p + 4);
+                            p += 8;
+                        }
+                        while p + 4 <= plane {
+                            do4!(p);
+                            p += 4;
+                        }
+                        while p < plane {
+                            let off = p * 3;
+                            let q0 = (s0[p] * inv + zp).round().clamp(-128.0, 127.0) as i8 as u8;
+                            let q1 = (s1[p] * inv + zp).round().clamp(-128.0, 127.0) as i8 as u8;
+                            let q2 = (s2[p] * inv + zp).round().clamp(-128.0, 127.0) as i8 as u8;
+                            raw[off] = q0;
+                            raw[off + 1] = q1;
+                            raw[off + 2] = q2;
+                            p += 1;
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for p in 0..plane {
+                    let off = p * 3;
+                    raw[off] = (src[p] * inv + zp).round().clamp(-128.0, 127.0) as i8 as u8;
+                    raw[off + 1] =
+                        (src[plane + p] * inv + zp).round().clamp(-128.0, 127.0) as i8 as u8;
+                    raw[off + 2] =
+                        (src[2 * plane + p] * inv + zp).round().clamp(-128.0, 127.0) as i8 as u8;
+                }
+            } else {
+                for p in 0..plane {
+                    for c in 0..self.in_c {
+                        let x = src[c * plane + p];
+                        let qv = (x * inv + zp).round().clamp(-128.0, 127.0) as i8;
+                        raw[p * self.in_c + c] = qv as u8;
+                    }
+                }
+            }
+            return buf.sync_to_device_range(0, plane * self.in_c);
+        }
         if self.in_c == 3 {
             #[cfg(target_arch = "aarch64")]
             {
@@ -2594,6 +2771,47 @@ impl ConvI8Model {
             eprintln!("  fill loop={:?} sync={:?}", tloop, tfill.elapsed() - tloop);
         }
         r
+    }
+
+    /// Quantize a length-`in_c` vector into row 0 of a 4-row feature cube
+    /// (used for the int8 Gemm head; rows 1..3 stay zero).
+    pub fn fill_gemv_f32(&mut self, src: &[f32]) -> io::Result<()> {
+        let buf = self.input_buf.as_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ConvI8Model::fill_gemv_f32: model has direct input",
+            )
+        })?;
+        assert_eq!(src.len(), self.in_c);
+        assert_eq!((self.in_h, self.in_w), (4, 1));
+        let inv = 1.0f32 / self.q.in_scale;
+        let zp = self.q.in_zp as f32;
+        let raw = buf.as_mut_slice();
+        let c1 = self.in_icp / 16;
+        for g in 0..c1 {
+            let base = g * 4 * 16;
+            let lanes = (self.in_c - g * 16).min(16);
+            for lane in 0..lanes {
+                let x = src[g * 16 + lane];
+                raw[base + lane] = (x * inv + zp).round().clamp(-128.0, 127.0) as i8 as u8;
+            }
+        }
+        buf.sync_to_device_range(0, c1 * 4 * 16)
+    }
+
+    /// Read the real first row of a 4-row quantized Gemm output and dequantize.
+    pub fn read_gemv_dequant(&self, n: usize) -> Vec<f32> {
+        let raw = self.out_raw();
+        let plane = self.out_h * self.out_w;
+        let q = self.q;
+        let mut out = vec![0f32; n];
+        for oc in 0..n {
+            let g = oc / 16;
+            let lane = oc % 16;
+            let idx = (g * plane) * 16 + lane;
+            out[oc] = (raw[idx] as i8 as f32 - q.out_zp as f32) * q.out_scale;
+        }
+        out
     }
 
     pub fn sync_out_cache(&self) -> io::Result<()> {
@@ -2765,6 +2983,13 @@ pub fn prepare_chained_i8_job(
             ));
         }
         if !single_core {
+            let chan_mode = a.block_count > 1 || b.block_count > 1;
+            if chan_mode && (a.block_count <= 1 || b.block_count <= 1) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "prepare_chained_i8_job: mixed channel/row split",
+                ));
+            }
             for c in 0..3 {
                 let (sta, cnta) = a.segs[c];
                 let (stb, _) = b.segs[c];
@@ -2780,6 +3005,14 @@ pub fn prepare_chained_i8_job(
                             io::ErrorKind::InvalidInput,
                             "prepare_chained_i8_job: row bands differ",
                         ));
+                    }
+                    if chan_mode {
+                        if a.job_chan(sta + k) != b.job_chan(stb + k) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "prepare_chained_i8_job: channel blocks differ",
+                            ));
+                        }
                     }
                 }
             }

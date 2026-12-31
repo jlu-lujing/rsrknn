@@ -362,7 +362,7 @@ fn conv_i8_chained_models_one_submit() {
     let want1 = host_model(&s1, &xq, &w1, &b1, &q1);
     let want2 = host_model(&s2, &want1, &w2, &b2, &q2);
     let mut m1 = ConvI8Model::new_with_plan(
-        &dev, &s1, &w1, &b1, q1, None, None, Some(3), false, None,
+        &dev, &s1, &w1, &b1, q1, None, None, Some(3), false, None, false,
     )
     .unwrap();
     let d = DirectInputI8 {
@@ -371,7 +371,7 @@ fn conv_i8_chained_models_one_submit() {
         planes_avail: m1.out_c1_alloc(),
     };
     let m2 = ConvI8Model::new_with_plan(
-        &dev, &s2, &w2, &b2, q2, None, Some(d), Some(3), false, None,
+        &dev, &s2, &w2, &b2, q2, None, Some(d), Some(3), false, None, false,
     )
     .unwrap();
     m1.fill_from_nchw_f32(&xf, s1.in_h, s1.in_w).unwrap();
@@ -460,5 +460,29 @@ fn conv_i8_ew_add_matches_host() {
         }
     }
     println!("ew add bad={bad}");
+    assert_eq!(bad, 0);
+}
+
+#[test]
+fn conv_i8_argb_stem_matches_host() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().unwrap();
+    let scale = |k: f64| (60.0 / (k.sqrt() * 3364.0)) as f32;
+    let s = mk(3, 64, 64, 32, 3, 2, 1);
+    let qq = q(0, 0, -128, scale(3.0 * 9.0));
+    let xq = rand_i8(s.in_c * s.in_h * s.in_w, 0x3333, -70, 70);
+    let weight = rand_i8(s.weight_len(), 0x1111, -60, 60);
+    let bias = rand_i32(s.out_c, 0x2222, -3000, 3000);
+    let want = host_model(&s, &xq, &weight, &bias, &qq);
+    let xf = deq_input(&s, &xq, &qq);
+    let mut m = ConvI8Model::new_with_plan(
+        &dev, &s, &weight, &bias, qq, None, None, None, false, None, true,
+    ).unwrap();
+    m.fill_from_nchw_f32(&xf, s.in_h, s.in_w).unwrap();
+    m.submit(&dev).unwrap();
+    let got = m.read_out_nchw_i8();
+    let bad = got.iter().zip(want.iter()).filter(|(a,b)| a != b).count();
+    let first = got.iter().zip(want.iter()).enumerate().find(|(_,(a,b))| a != b).map(|(i,(a,b))| (i%s.out_w(), (i/s.out_w())%s.out_h(), i/(s.out_w()*s.out_h()), *a, *b));
+    println!("argb stem bad={bad} first={first:?}");
     assert_eq!(bad, 0);
 }
