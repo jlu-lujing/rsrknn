@@ -243,3 +243,23 @@ fn conv_big_shapes() {
     check(&dev, mk(3, 64, 64, 32, 3, 1, 1), 0.5);
     check(&dev, mk(3, 224, 224, 32, 3, 2, 1), 0.5);
 }
+
+#[test]
+fn conv_tiny_shapes() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().expect("open");
+    // Non-spatial 1x1 convs with fewer than four rows/cols exercise the
+    // negative (28-bit two's complement) CNA surface stride below 4 rows.
+    for h in 1..=4usize {
+        for w in 1..=4usize {
+            check(&dev, Conv2dShape::valid(32, h, w, 32, 1, 1), 0.05);
+        }
+    }
+    // Tiny spatial 3x3 padded shapes as well.
+    let mut s = Conv2dShape::valid(32, 3, 3, 32, 3, 3);
+    s.pad_top = 1;
+    s.pad_left = 1;
+    s.pad_bottom = 1;
+    s.pad_right = 1;
+    check(&dev, s, 0.3);
+}

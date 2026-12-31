@@ -567,14 +567,14 @@ fn dma_strides(in_h: usize, width_stride: usize, use_nhwc: bool) -> (u32, u32) {
             },
         )
     } else {
-        (
-            (width_stride * 4) as u32,
-            if in_h > 4 {
-                (width_stride * (in_h - 4)) as u32
-            } else {
-                0
-            },
-        )
+        let surf = if in_h >= 4 {
+            (width_stride * (in_h - 4)) as i64
+        } else {
+            // Below four rows the CNA surface stride is negative (28-bit
+            // two's complement): line_stride/4 * (h - 4) = width * (h - 4).
+            (width_stride as i64) * (in_h as i64 - 4)
+        };
+        ((width_stride * 4) as u32, (surf as u32) & 0x0fff_ffff)
     }
 }
 

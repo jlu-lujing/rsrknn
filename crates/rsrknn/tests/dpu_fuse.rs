@@ -211,6 +211,8 @@ mod ew_add_hw {
         // Row tiles + 2 channel blocks (4 tasks) and 3 row tiles of 16.
         check_one(&dev, Conv2dShape::valid(32, 8, 8, 64, 1, 1), "ew-add-8x8-64c-tiled");
         check_one(&dev, Conv2dShape::valid(32, 16, 16, 32, 1, 1), "ew-add-16x16-tiled");
+        // Tiny 3x3 output (non-spatial width_stride=12, notch=15).
+        check_one(&dev, Conv2dShape::valid(32, 3, 3, 32, 1, 1), "ew-add-3x3");
         // Spatial dense convs: 3x3 padded and stride-2 stem.
         check_one(&dev, mk_pad(32, 14, 14, 32, 3, 1), "ew-add-3x3conv");
         let mut s2 = mk_pad(3, 224, 224, 32, 3, 1);
