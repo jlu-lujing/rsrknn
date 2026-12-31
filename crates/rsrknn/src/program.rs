@@ -1072,6 +1072,56 @@ impl Program {
         self.run_observed_map(dev, &map, |_, _, _| {})
     }
 
+    /// Snapshot the packed ARGB int8 input produced by the int8 plan's first
+    /// input layer (available after an int8 plan has been built by a first
+    /// `run`).
+    pub fn int8_input_snapshot(&self) -> Option<Vec<u8>> {
+        let cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        match &*cache {
+            crate::fast::FastCache::ReadyI8(plan) => plan.packed_input_snapshot(),
+            _ => None,
+        }
+    }
+
+    /// Run the cached int8 plan with a pre-quantized packed RGB int8 input
+    /// (`w*h*3` bytes; see [`int8_input_snapshot`](Self::int8_input_snapshot)).
+    /// The int8 plan must already have been built by a prior `run` with f32
+    /// input.  This copies the packed bytes into the NPU input buffer on each
+    /// call; for repeated runs with the same input use
+    /// [`prepare_packed_argb_input`](Self::prepare_packed_argb_input) once and
+    /// then [`run_prefilled`](Self::run_prefilled).
+    pub fn run_packed_argb(&self, dev: &Device, packed: &[u8]) -> io::Result<Tensor> {
+        let mut cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *cache {
+            crate::fast::FastCache::ReadyI8(plan) => plan.run_packed_argb(dev, packed),
+            _ => Err(err("run_packed_argb: int8 plan not ready (run once with f32 input)")),
+        }
+    }
+
+    /// Copy a pre-quantized packed RGB int8 input into the int8 plan's input
+    /// buffer once; call [`run_prefilled`](Self::run_prefilled) afterwards.
+    pub fn prepare_packed_argb_input(&self, packed: &[u8]) -> io::Result<()> {
+        let mut cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *cache {
+            crate::fast::FastCache::ReadyI8(plan) => plan.fill_packed_input(packed),
+            _ => Err(err(
+                "prepare_packed_argb_input: int8 plan not ready (run once with f32 input)",
+            )),
+        }
+    }
+
+    /// Run the cached int8 plan without touching the input buffer (already
+    /// filled by a prior `run`/`prepare_packed_argb_input`).
+    pub fn run_prefilled(&self, dev: &Device) -> io::Result<Tensor> {
+        let mut cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *cache {
+            crate::fast::FastCache::ReadyI8(plan) => plan.run_prefilled(dev),
+            _ => Err(err(
+                "run_prefilled: int8 plan not ready (run once with f32 input)",
+            )),
+        }
+    }
+
     /// Run with explicit tensors for every graph input (missing ones are
     /// zero-filled).
     pub fn run_map(&self, dev: &Device, inputs: &HashMap<String, Tensor>) -> io::Result<Tensor> {

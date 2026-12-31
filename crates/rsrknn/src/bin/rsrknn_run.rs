@@ -31,6 +31,7 @@ fn run() -> Result<(), String> {
     let mut output_path: Option<PathBuf> = None;
     let mut repeats: usize = 1;
     let mut bench = false;
+    let mut packed = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -52,6 +53,7 @@ fn run() -> Result<(), String> {
                 repeats = args[i].parse().map_err(|_| "bad -n")?;
             }
             "--bench" => bench = true,
+            "--packed" => packed = true,
             other => {
                 if model_path.is_none() {
                     model_path = Some(PathBuf::from(other));
@@ -60,7 +62,9 @@ fn run() -> Result<(), String> {
         }
         i += 1;
     }
-    let model_path = model_path.ok_or("usage: rsrknn-run model.onnx [-i in.f32] [-o out.f32] [-n N] [--bench]")?;
+    let model_path = model_path.ok_or(
+        "usage: rsrknn-run model.onnx [-i in.f32] [-o out.f32] [-n N] [--bench] [--packed]",
+    )?;
 
     let data = std::fs::read(&model_path).map_err(|e| format!("read {}: {e}", model_path.display()))?;
     let model = onnx::parse_model(&data).map_err(|e| format!("parse {}: {e}", model_path.display()))?;
@@ -116,13 +120,34 @@ fn run() -> Result<(), String> {
     let dev = Device::open_default().map_err(|e| format!("open npu: {e}"))?;
 
     let mut out = None;
-    if repeats > 1 {
+    let mut packed = packed;
+    if packed {
+        // one untimed run to build the int8 plan and produce packed input
+        let _ = prog.run_map(&dev, &input_map).map_err(|e| format!("run: {e}"))?;
+        let pb = prog
+            .int8_input_snapshot()
+            .ok_or_else(|| "packed input unavailable (plan is not ARGB int8)".to_string())?;
+        prog.prepare_packed_argb_input(&pb)
+            .map_err(|e| format!("prepare packed: {e}"))?;
+    } else if repeats > 1 {
         // one untimed warm-up run (lazy plan build, caches)
         let _ = prog.run_map(&dev, &input_map).map_err(|e| format!("run: {e}"))?;
     }
+    if packed && repeats == 0 {
+        packed = false;
+    }
     let t0 = std::time::Instant::now();
-    for _ in 0..repeats {
-        out = Some(prog.run_map(&dev, &input_map).map_err(|e| format!("run: {e}"))?);
+    if packed {
+        for _ in 0..repeats {
+            out = Some(
+                prog.run_prefilled(&dev)
+                    .map_err(|e| format!("run prefilled: {e}"))?,
+            );
+        }
+    } else {
+        for _ in 0..repeats {
+            out = Some(prog.run_map(&dev, &input_map).map_err(|e| format!("run: {e}"))?);
+        }
     }
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     let out = out.unwrap();

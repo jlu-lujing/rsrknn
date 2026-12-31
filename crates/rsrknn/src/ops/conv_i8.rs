@@ -2857,19 +2857,18 @@ impl ConvI8Model {
                                 vreinterpretq_u8_s8(vqmovn_high_s16(lo, t23))
                             }};
                         }
-                        while p + 32 <= plane {
-                            let rv0 = pack16!(s0, p);
-                            let gv0 = pack16!(s1, p);
-                            let bv0 = pack16!(s2, p);
-                            vst3q_u8(base_ptr.add(p * 3), uint8x16x3_t(rv0, gv0, bv0));
-                            let rv1 = pack16!(s0, p + 16);
-                            let gv1 = pack16!(s1, p + 16);
-                            let bv1 = pack16!(s2, p + 16);
-                            vst3q_u8(
-                                base_ptr.add((p + 16) * 3),
-                                uint8x16x3_t(rv1, gv1, bv1),
-                            );
-                            p += 32;
+                        while p + 64 <= plane {
+                            for k in 0..4 {
+                                let q = p + k * 16;
+                                let rv = pack16!(s0, q);
+                                let gv = pack16!(s1, q);
+                                let bv = pack16!(s2, q);
+                                vst3q_u8(
+                                    base_ptr.add(q * 3),
+                                    uint8x16x3_t(rv, gv, bv),
+                                );
+                            }
+                            p += 64;
                         }
                         while p + 16 <= plane {
                             let rv = pack16!(s0, p);
@@ -3044,6 +3043,49 @@ impl ConvI8Model {
             eprintln!("  fill loop={:?} sync={:?}", tloop, tfill.elapsed() - tloop);
         }
         r
+    }
+
+    /// Size in bytes of the packed ARGB int8 input consumed by this model,
+    /// if this is an ARGB (3-channel packed) input model.
+    pub fn packed_input_len(&self) -> Option<usize> {
+        if self.argb && self.in_c == 3 && self.input_buf.is_some() {
+            Some(self.in_h * self.in_w * 3)
+        } else {
+            None
+        }
+    }
+
+    /// Copy of the currently filled packed int8 RGB input (for prequantized
+    /// input reuse).
+    pub fn packed_input_snapshot(&self) -> Option<Vec<u8>> {
+        let n = self.packed_input_len()?;
+        let buf = self.input_buf.as_ref()?;
+        Some(buf.as_slice()[..n].to_vec())
+    }
+
+    /// Copy pre-quantized packed RGB int8 bytes into the input buffer.  The
+    /// byte layout is `[pixel0_rgb, pixel1_rgb, ...]` (`w*h*3` bytes), the
+    /// same layout produced by `fill_from_nchw_f32` for an ARGB input model.
+    pub fn fill_packed_argb(&mut self, packed: &[u8]) -> io::Result<()> {
+        let need = self.packed_input_len().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ConvI8Model::fill_packed_argb: model is not an ARGB input",
+            )
+        })?;
+        if packed.len() != need {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ConvI8Model::fill_packed_argb: packed len {} != {}",
+                    packed.len(),
+                    need
+                ),
+            ));
+        }
+        let buf = self.input_buf.as_mut().unwrap();
+        buf.as_mut_slice()[..need].copy_from_slice(packed);
+        buf.sync_to_device_range(0, need)
     }
 
     /// Quantize a length-`in_c` vector into row 0 of a 4-row feature cube

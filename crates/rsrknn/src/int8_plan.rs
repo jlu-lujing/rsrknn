@@ -1722,7 +1722,55 @@ impl Int8Plan {
         }
     }
 
+    fn first_input_model(&self) -> Option<usize> {
+        match self.steps.first()? {
+            Step::Conv { model, fill, .. } if *fill => Some(*model),
+            Step::ConvChain { models, fill, .. } if *fill => Some(models[0]),
+            _ => None,
+        }
+    }
+
+    /// Copy of the packed ARGB int8 input currently held by the plan's first
+    /// model, if the plan starts from an ARGB int8 input.
+    pub fn packed_input_snapshot(&self) -> Option<Vec<u8>> {
+        let m = self.first_input_model()?;
+        self.models[m].packed_input_snapshot()
+    }
+
+    /// Fill the plan's first input buffer from pre-quantized packed RGB int8
+    /// bytes, then call [`run_prefilled`](Self::run_prefilled).
+    pub fn fill_packed_input(&mut self, packed: &[u8]) -> io::Result<()> {
+        let m = self.first_input_model().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Int8Plan::fill_packed_input: plan has no packed ARGB input",
+            )
+        })?;
+        self.models[m].fill_packed_argb(packed)
+    }
+
+    /// Run with the input buffer already filled (e.g. via
+    /// [`fill_packed_input`](Self::fill_packed_input)).
+    pub fn run_prefilled(&mut self, dev: &Device) -> io::Result<Tensor> {
+        self.run_inner(dev, None, None)
+    }
+
+    /// Run with a pre-quantized packed RGB int8 input (`w*h*3` bytes),
+    /// copying it into the input buffer each call.
+    pub fn run_packed_argb(&mut self, dev: &Device, packed: &[u8]) -> io::Result<Tensor> {
+        self.run_inner(dev, None, Some(packed))
+    }
+
     pub fn run(&mut self, dev: &Device, input: &[f32]) -> io::Result<Tensor> {
+        self.run_inner(dev, Some(input), None)
+    }
+
+    fn run_inner(
+        &mut self,
+        dev: &Device,
+        input: Option<&[f32]>,
+        packed: Option<&[u8]>,
+    ) -> io::Result<Tensor> {
         let _ = self.input_q;
         let timing = std::env::var("RSRCNN_TIMING").as_deref() == Ok("1");
         let verbose = std::env::var("RSRCNN_TIMING_VERBOSE").is_ok();
@@ -1756,11 +1804,15 @@ impl Int8Plan {
                     _ => (2usize, 0usize),
                 };
                 if fill_kind < 2 {
-                    let (h, w) = (
-                        self.models[fill_model].in_h,
-                        self.models[fill_model].in_w,
-                    );
-                    self.models[fill_model].fill_from_nchw_f32(input, h, w)?;
+                    if let Some(input) = input {
+                        let (h, w) = (
+                            self.models[fill_model].in_h,
+                            self.models[fill_model].in_w,
+                        );
+                        self.models[fill_model].fill_from_nchw_f32(input, h, w)?;
+                    } else if let Some(packed) = packed {
+                        self.models[fill_model].fill_packed_argb(packed)?;
+                    }
                 }
                 let t1 = std::time::Instant::now();
                 let mut phases: Vec<crate::ioctl::RknpuSubmit> =
@@ -1825,8 +1877,17 @@ impl Int8Plan {
                 Step::Conv { model, fill, name } => {
                     let t0 = std::time::Instant::now();
                     if fill {
-                        let (h, w) = (self.models[model].in_h, self.models[model].in_w);
-                        self.models[model].fill_from_nchw_f32(input, h, w)?;
+                        if let Some(input) = input {
+                            let (h, w) = (self.models[model].in_h, self.models[model].in_w);
+                            self.models[model].fill_from_nchw_f32(input, h, w)?;
+                        } else if let Some(packed) = packed {
+                            self.models[model].fill_packed_argb(packed)?;
+                        } else if si != 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "run_prefilled: later graph input needs explicit fill",
+                            ));
+                        }
                     }
                     let t1 = std::time::Instant::now();
                     if block_here {
@@ -1863,12 +1924,21 @@ impl Int8Plan {
                 Step::ConvChain { models, job, fill, name } => {
                     let t0 = std::time::Instant::now();
                     if fill {
-                        let (h, w) = (
-                            self.models[models[0]].in_h,
-                            self.models[models[0]].in_w,
-                        );
-                        self.models[models[0]]
-                            .fill_from_nchw_f32(input, h, w)?;
+                        if let Some(input) = input {
+                            let (h, w) = (
+                                self.models[models[0]].in_h,
+                                self.models[models[0]].in_w,
+                            );
+                            self.models[models[0]]
+                                .fill_from_nchw_f32(input, h, w)?;
+                        } else if let Some(packed) = packed {
+                            self.models[models[0]].fill_packed_argb(packed)?;
+                        } else if si != 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "run_prefilled: later graph input needs explicit fill",
+                            ));
+                        }
                     }
                     let t1 = std::time::Instant::now();
                     if block_here {

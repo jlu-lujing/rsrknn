@@ -104,6 +104,16 @@ fn mobilenetv2_run() {
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     println!("mobilenet run: {:.1} ms, dims {:?}", ms, out.dims);
     assert_eq!(out.dims, vec![1, 1000]);
+    if let Some(packed) = prog.int8_input_snapshot() {
+        let out_p = prog
+            .run_packed_argb(&dev, &packed)
+            .expect("packed argb run");
+        assert_eq!(out_p.data, out.data, "packed input path must match f32 path");
+        prog.prepare_packed_argb_input(&packed)
+            .expect("prepare packed");
+        let out_q = prog.run_prefilled(&dev).expect("prefilled run");
+        assert_eq!(out_q.data, out.data, "prefilled input path must match");
+    }
     // top-5
     let mut idx: Vec<usize> = (0..1000).collect();
     idx.sort_by(|&a, &b| out.data[b].partial_cmp(&out.data[a]).unwrap());
