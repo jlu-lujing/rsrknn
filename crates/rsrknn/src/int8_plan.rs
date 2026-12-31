@@ -801,12 +801,12 @@ impl Int8Plan {
                         && shape.in_w % 16 == 0;
                     let model = ConvI8Model::new_with_plan(
                         dev, shape, &wq, &bias_q, q, Some(&w_scales),
-                        direct, nt_opt, single_sc, ew_add_opt, argb_ok, None,
+                        direct, nt_opt, single_sc, ew_add_opt, argb_ok, None, single_sc,
                     )
                     .or_else(|_| {
                         ConvI8Model::new_with_plan(
                             dev, shape, &wq, &bias_q, q, Some(&w_scales),
-                            direct, None, false, ew_add_opt, false, None,
+                            direct, None, false, ew_add_opt, false, None, false,
                         )
                     })
                     .ok()?;
@@ -1005,11 +1005,28 @@ impl Int8Plan {
                                         let gemm_tasks = std::env::var("RSRCNN_I8_GEMM_TASKS")
                                             .ok()
                                             .and_then(|v| v.parse().ok());
-                                        if let Ok(m) = ConvI8Model::new_with_plan(
+                                        let gemm_stream = std::env::var("RSRCNN_I8_GEMM_STREAM")
+                                            .as_deref() != Ok("0");
+                                        let gemm_model = ConvI8Model::new_with_plan(
                                             dev, &shape, &wq, &bias_q, iq,
                                             Some(&w_scales), None, None, false,
-                                            None, false, gemm_tasks,
-                                        ) {
+                                            None, false, gemm_tasks, gemm_stream,
+                                        )
+                                        .or_else(|_| {
+                                            if gemm_stream {
+                                                ConvI8Model::new_with_plan(
+                                                    dev, &shape, &wq, &bias_q, iq,
+                                                    Some(&w_scales), None, None, false,
+                                                    None, false, gemm_tasks, false,
+                                                )
+                                            } else {
+                                                Err(io::Error::new(
+                                                    io::ErrorKind::InvalidInput,
+                                                    "gemv layout rejected",
+                                                ))
+                                            }
+                                        });
+                                        if let Ok(m) = gemm_model {
                                             let idx = gemm_i8.len();
                                             gemm_i8.push(m);
                                             steps.push(Step::GemmI8 {

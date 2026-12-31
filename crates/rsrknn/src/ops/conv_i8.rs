@@ -1431,6 +1431,7 @@ fn choose_plan(
     stride: usize,
     pad_top: usize,
     target_tasks: usize,
+    max_wbanks: usize,
 ) -> Option<(Vec<usize>, Vec<RowTile>, usize)> {
     let target_tasks = target_tasks.max(1);
     let rows_min = in_w * icp * 4;
@@ -1444,13 +1445,12 @@ fn choose_plan(
         let max_u = *usplit.iter().max().unwrap();
         let block_weight = max_u * unit_size * block_weight_per_unit;
         let wbanks = div_ceil(block_weight, CBUF_BANK_SIZE);
-        if wbanks > 10 {
+        if wbanks > max_wbanks {
             continue;
         }
         let feat_budget = if bank_cap_banks == 0 {
-            (7 * CBUF_BANK_SIZE).min(
-                (RK_CBUF_BANKS as usize - 1 - wbanks) * CBUF_BANK_SIZE,
-            )
+            let leftover = (RK_CBUF_BANKS as usize).saturating_sub(1 + wbanks);
+            (7 * CBUF_BANK_SIZE).min(leftover.max(1) * CBUF_BANK_SIZE)
         } else {
             // depthwise: fixed 8-bank feature budget, weight must fit left-over banks
             let fb = bank_cap_banks * CBUF_BANK_SIZE;
@@ -1661,7 +1661,7 @@ impl ConvI8Model {
         w_scales: Option<&[f32]>,
         direct: Option<DirectInputI8>,
     ) -> io::Result<ConvI8Model> {
-        Self::new_with_scales_opts(dev, s, weight, bias, q, w_scales, direct, None, false, None, false, None)
+        Self::new_with_scales_opts(dev, s, weight, bias, q, w_scales, direct, None, false, None, false, None, false)
     }
 
     /// Full plan control (forced row-tile count, single-core execution and
@@ -1679,10 +1679,11 @@ impl ConvI8Model {
         ew_add: Option<I8EwAdd>,
         argb: bool,
         target_tasks: Option<usize>,
+        stream_weights: bool,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
             dev, s, weight, bias, q, w_scales, direct, forced_nt, single_core, ew_add,
-            argb, target_tasks,
+            argb, target_tasks, stream_weights,
         )
     }
 
@@ -1698,7 +1699,7 @@ impl ConvI8Model {
         ew_add: Option<I8EwAdd>,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, None, false, ew_add, false, None,
+            dev, s, weight, bias, q, w_scales, direct, None, false, ew_add, false, None, false,
         )
     }
 
@@ -1716,7 +1717,7 @@ impl ConvI8Model {
         n_tiles: usize,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, None, false, None,
+            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, None, false, None, false,
         )
     }
 
@@ -1733,7 +1734,7 @@ impl ConvI8Model {
         ew_add: Option<I8EwAdd>,
     ) -> io::Result<ConvI8Model> {
         Self::new_with_scales_opts(
-            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, ew_add, false, None,
+            dev, s, weight, bias, q, w_scales, direct, Some(n_tiles), false, ew_add, false, None, false,
         )
     }
 
@@ -1818,6 +1819,7 @@ impl ConvI8Model {
         ew_add: Option<I8EwAdd>,
         argb: bool,
         target_tasks_override: Option<usize>,
+        stream_weights: bool,
     ) -> io::Result<ConvI8Model> {
         if !s.is_depthwise() {
             check_shape(s)?;
@@ -1997,6 +1999,7 @@ impl ConvI8Model {
                 choose_plan(
                     units, 32, w_per_oc, 0, in_h, out_h, in_w, in_icp,
                     kh, s.stride_h, s.pad_top, target_tasks,
+                    if stream_weights { 64 } else { 10 },
                 )
             }
             .ok_or_else(|| {
@@ -2005,6 +2008,26 @@ impl ConvI8Model {
                     "ConvI8Model: cannot tile dense conv",
                 )
             })?;
+            if stream_weights {
+                // Weight cube may exceed the weight banks only when the CNA's
+                // streamed-weight floor is met on every task.
+                let atom_banks = div_ceil(w_per_oc * 32, CBUF_BANK_SIZE).max(2);
+                let min_wbanks = atom_banks + 1;
+                let max_units = *usplit.iter().max().unwrap_or(&1);
+                let block_w = max_units * 32 * w_per_oc;
+                for t in &tiles {
+                    let fb = in_w * t.h_sub.max(4) * in_icp;
+                    let fd = div_ceil(fb, CBUF_BANK_SIZE);
+                    let db = (fd + 1).min(RK_CBUF_BANKS - 1);
+                    let wb = RK_CBUF_BANKS - db;
+                    if block_w > wb * CBUF_BANK_SIZE && wb < min_wbanks {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "ConvI8Model: streamed weight banks below hardware floor",
+                        ));
+                    }
+                }
+            }
             let mut c0 = 0usize;
             for u in usplit {
                 let ocp = u * 32;
@@ -2065,7 +2088,7 @@ impl ConvI8Model {
             } else {
                 choose_plan(
                     units, 64, kh * kw, 8, in_h, out_h, in_w, dw_icp,
-                    kh, s.stride_h, s.pad_top, target_tasks,
+                    kh, s.stride_h, s.pad_top, target_tasks, 10,
                 )
             }
             .ok_or_else(|| {
@@ -2526,7 +2549,7 @@ impl ConvI8Model {
             };
             1u32
         };
-        let mut submit_flags = if std::env::var("RSRCNN_I8_PP").as_deref() == Ok("1") {
+        let mut submit_flags = if std::env::var("RSRCNN_I8_PP").as_deref() != Ok("0") {
             RKNPU_JOB_PC | RKNPU_JOB_PINGPONG
         } else {
             RKNPU_JOB_PC | RKNPU_JOB_BLOCK
@@ -2880,7 +2903,7 @@ impl ChainedI8Job {
             }
             core_mask = 0x7u32;
         }
-        let mut submit_flags = if std::env::var("RSRCNN_I8_PP").as_deref() == Ok("1") {
+        let mut submit_flags = if std::env::var("RSRCNN_I8_PP").as_deref() != Ok("0") {
             RKNPU_JOB_PC | RKNPU_JOB_PINGPONG
         } else {
             RKNPU_JOB_PC | RKNPU_JOB_BLOCK
@@ -3210,7 +3233,7 @@ pub fn submit_chained_i8(
             task_number: per_core[c] as u32,
         };
     }
-    let submit_flags = if std::env::var("RSRCNN_I8_PP").as_deref() == Ok("1") {
+    let submit_flags = if std::env::var("RSRCNN_I8_PP").as_deref() != Ok("0") {
         RKNPU_JOB_PC | RKNPU_JOB_PINGPONG
     } else {
         RKNPU_JOB_PC | RKNPU_JOB_BLOCK
