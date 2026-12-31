@@ -244,6 +244,31 @@ impl Device {
         }
         Ok(())
     }
+
+    /// Execute an ordered batch of phases synchronously in the driver.
+    /// Returns the driver-measured hardware elapsed time in nanoseconds.
+    pub fn submit_batch(
+        &self,
+        phases: &mut [RknpuSubmit],
+        timeout_ms: u32,
+    ) -> io::Result<i64> {
+        if phases.is_empty() {
+            return Ok(0);
+        }
+        let mut b = RknpuSubmitBatch {
+            flags: 0,
+            phase_count: phases.len() as u32,
+            submits_addr: phases.as_mut_ptr() as u64,
+            timeout: timeout_ms,
+            reserved: 0,
+            hw_elapse_time: 0,
+        };
+        let ret = unsafe { ioctl(self.fd(), DRM_IOCTL_RKNPU_SUBMIT_BATCH, &mut b) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(b.hw_elapse_time)
+    }
 }
 
 /// Result of `DRM_IOCTL_VERSION`.

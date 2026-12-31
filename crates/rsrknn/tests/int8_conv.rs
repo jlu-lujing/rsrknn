@@ -486,3 +486,33 @@ fn conv_i8_argb_stem_matches_host() {
     println!("argb stem bad={bad} first={first:?}");
     assert_eq!(bad, 0);
 }
+
+
+#[test]
+fn zz_batch_submit_matches_single() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().unwrap();
+    if dev.driver_version().unwrap_or(0) < 909 {
+        return;
+    }
+    let s = mk(16, 12, 4, 96, 1, 1, 0);
+    let qq = q(0, 0, 0, 0.01);
+    let w = rand_i8(s.weight_len(), 7, -60, 60);
+    let b: Vec<i32> = rand_i32(s.out_c, 9, -500, 500);
+    let x: Vec<f32> = (0..s.in_c * s.in_h * s.in_w)
+        .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+        .collect();
+    let mut m = ConvI8Model::new_with_plan(
+        &dev, &s, &w, &b, qq, None, None, Some(3), false, None, false, None, false, None, false,
+    )
+    .unwrap();
+    m.fill_from_nchw_f32(&x, s.in_h, s.in_w).unwrap();
+    m.submit_with_sync(&dev, true).unwrap();
+    let want = m.read_out_nchw_i8();
+    let phase = m.make_submit(true);
+    let mut phases = [phase, phase];
+    dev.submit_batch(&mut phases, 6000).unwrap();
+    m.sync_out_cache().unwrap();
+    let got = m.read_out_nchw_i8();
+    assert_eq!(got, want);
+}

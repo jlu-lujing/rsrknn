@@ -17,7 +17,7 @@ pub mod gemm;
 pub mod pool;
 
 const FAMILY_NONE: u8 = 0;
-const FAMILY_CNA: u8 = 1;
+pub(crate) const FAMILY_CNA: u8 = 1;
 const FAMILY_EW: u8 = 2;
 const FAMILY_PPU: u8 = 3;
 

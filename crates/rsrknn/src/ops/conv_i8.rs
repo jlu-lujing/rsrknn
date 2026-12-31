@@ -2737,13 +2737,9 @@ impl ConvI8Model {
         self.submit_with_options(dev, false, false)
     }
 
-    fn submit_with_options(
-        &self,
-        dev: &Device,
-        sync_out: bool,
-        block: bool,
-    ) -> io::Result<()> {
-        super::ensure_family(dev, super::FAMILY_CNA)?;
+    /// Build the submit descriptor for this model (used by normal submits
+    /// and by the batched kernel job path).
+    pub fn make_submit(&self, block: bool) -> RknpuSubmit {
         let mut subcore = [
             RknpuSubcoreTask::default(),
             RknpuSubcoreTask::default(),
@@ -2775,7 +2771,7 @@ impl ConvI8Model {
         if !block {
             submit_flags |= RKNPU_JOB_NONBLOCK;
         }
-        let mut submit = RknpuSubmit {
+        RknpuSubmit {
             flags: submit_flags,
             timeout: 6000,
             task_start: 0,
@@ -2790,7 +2786,17 @@ impl ConvI8Model {
             core_mask,
             fence_fd: -1,
             subcore_task: subcore,
-        };
+        }
+    }
+
+    fn submit_with_options(
+        &self,
+        dev: &Device,
+        sync_out: bool,
+        block: bool,
+    ) -> io::Result<()> {
+        super::ensure_family(dev, super::FAMILY_CNA)?;
+        let mut submit = self.make_submit(block);
         dev.submit(&mut submit)?;
         if sync_out && self.cacheable {
             let bytes = self.out_c1_alloc * self.out_ws * 16;
@@ -3197,8 +3203,7 @@ impl ChainedI8Job {
         self.submit_with_block(dev, false)
     }
 
-    fn submit_with_block(&self, dev: &Device, block: bool) -> io::Result<()> {
-        super::ensure_family(dev, super::FAMILY_CNA)?;
+    pub fn make_submit(&self, block: bool) -> RknpuSubmit {
         let mut subcore = [RknpuSubcoreTask::default(); 5];
         let core_mask;
         if self.single_core {
@@ -3224,7 +3229,7 @@ impl ChainedI8Job {
         if !block {
             submit_flags |= RKNPU_JOB_NONBLOCK;
         }
-        let mut submit = RknpuSubmit {
+        RknpuSubmit {
             flags: submit_flags,
             timeout: 6000,
             task_start: 0,
@@ -3239,7 +3244,12 @@ impl ChainedI8Job {
             core_mask,
             fence_fd: -1,
             subcore_task: subcore,
-        };
+        }
+    }
+
+    fn submit_with_block(&self, dev: &Device, block: bool) -> io::Result<()> {
+        super::ensure_family(dev, super::FAMILY_CNA)?;
+        let mut submit = self.make_submit(block);
         dev.submit(&mut submit)?;
         Ok(())
     }

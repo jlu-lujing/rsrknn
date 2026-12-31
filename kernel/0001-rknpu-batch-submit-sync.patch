@@ -1,0 +1,615 @@
+diff --git a/drivers/rknpu/include/rknpu_drv.h b/drivers/rknpu/include/rknpu_drv.h
+index 3f3804ad7..3a950b8bb 100644
+--- a/drivers/rknpu/include/rknpu_drv.h
++++ b/drivers/rknpu/include/rknpu_drv.h
+@@ -32,7 +32,7 @@
+ #define DRIVER_DATE "20240828"
+ #define DRIVER_MAJOR 0
+ #define DRIVER_MINOR 9
+-#define DRIVER_PATCHLEVEL 8
++#define DRIVER_PATCHLEVEL 9
+ 
+ #define LOG_TAG "RKNPU"
+ 
+@@ -128,6 +128,9 @@ struct rknpu_device {
+ 	struct mutex domain_lock;
+ 	struct rknpu_subcore_data subcore_datas[RKNPU_MAX_CORES];
+ 	const struct rknpu_config *config;
++	int registered_irqs[RKNPU_MAX_CORES];
++	int n_registered_irqs;
++	bool batch_active;
+ 	void __iomem *bw_priority_base;
+ 	struct rknpu_fence_context *fence_ctx;
+ 	bool iommu_en;
+diff --git a/drivers/rknpu/include/rknpu_ioctl.h b/drivers/rknpu/include/rknpu_ioctl.h
+index f4e3b83bf..717449217 100644
+--- a/drivers/rknpu/include/rknpu_ioctl.h
++++ b/drivers/rknpu/include/rknpu_ioctl.h
+@@ -279,6 +279,25 @@ struct rknpu_submit {
+ 	struct rknpu_subcore_task subcore_task[5];
+ };
+ 
++/**
++ * struct rknpu_submit_batch - execute ordered phases in one synchronous ioctl
++ *
++ * @flags: reserved (0)
++ * @phase_count: number of phases in submits_addr (max RKNPU_MAX_BATCH_PHASES)
++ * @submits_addr: user pointer to phase_count struct rknpu_submit entries
++ * @timeout: per-phase timeout in milliseconds (0 = 6000)
++ * @reserved: padding
++ * @hw_elapse_time: total hardware elapsed time in ns (output)
++ */
++struct rknpu_submit_batch {
++	__u32 flags;
++	__u32 phase_count;
++	__u64 submits_addr;
++	__u32 timeout;
++	__u32 reserved;
++	__s64 hw_elapse_time;
++};
++
+ /**
+  * struct rknpu_task structure for action (GET, SET or ACT)
+  *
+@@ -293,6 +312,8 @@ struct rknpu_action {
+ 
+ #define RKNPU_ACTION 0x00
+ #define RKNPU_SUBMIT 0x01
++#define RKNPU_SUBMIT_BATCH 0x06
++#define RKNPU_MAX_BATCH_PHASES 32
+ #define RKNPU_MEM_CREATE 0x02
+ #define RKNPU_MEM_MAP 0x03
+ #define RKNPU_MEM_DESTROY 0x04
+@@ -309,6 +330,8 @@ struct rknpu_action {
+ 	DRM_IOWR(DRM_COMMAND_BASE + RKNPU_ACTION, struct rknpu_action)
+ #define DRM_IOCTL_RKNPU_SUBMIT \
+ 	DRM_IOWR(DRM_COMMAND_BASE + RKNPU_SUBMIT, struct rknpu_submit)
++#define DRM_IOCTL_RKNPU_SUBMIT_BATCH \
++	DRM_IOWR(DRM_COMMAND_BASE + RKNPU_SUBMIT_BATCH, struct rknpu_submit_batch)
+ #define DRM_IOCTL_RKNPU_MEM_CREATE \
+ 	DRM_IOWR(DRM_COMMAND_BASE + RKNPU_MEM_CREATE, struct rknpu_mem_create)
+ #define DRM_IOCTL_RKNPU_MEM_MAP \
+diff --git a/drivers/rknpu/include/rknpu_job.h b/drivers/rknpu/include/rknpu_job.h
+index b4d40d96f..3779ddd21 100644
+--- a/drivers/rknpu/include/rknpu_job.h
++++ b/drivers/rknpu/include/rknpu_job.h
+@@ -58,6 +58,8 @@ irqreturn_t rknpu_core2_irq_handler(int irq, void *data);
+ #ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
+ int rknpu_submit_ioctl(struct drm_device *dev, void *data,
+ 		       struct drm_file *file_priv);
++int rknpu_submit_batch_ioctl(struct drm_device *dev, void *data,
++			     struct drm_file *file_priv);
+ #endif
+ #ifdef CONFIG_ROCKCHIP_RKNPU_DMA_HEAP
+ int rknpu_submit_ioctl(struct rknpu_device *rknpu_dev, unsigned long data);
+diff --git a/drivers/rknpu/rknpu_drv.c b/drivers/rknpu/rknpu_drv.c
+index a1c98ed04..c035b9b91 100644
+--- a/drivers/rknpu/rknpu_drv.c
++++ b/drivers/rknpu/rknpu_drv.c
+@@ -695,6 +695,7 @@ static int rknpu_action_ioctl(struct drm_device *dev, void *data,
+ 
+ RKNPU_IOCTL(rknpu_action_ioctl);
+ RKNPU_IOCTL(rknpu_submit_ioctl);
++RKNPU_IOCTL(rknpu_submit_batch_ioctl);
+ RKNPU_IOCTL(rknpu_gem_create_ioctl);
+ RKNPU_IOCTL(rknpu_gem_map_ioctl);
+ RKNPU_IOCTL(rknpu_gem_destroy_ioctl);
+@@ -703,6 +704,8 @@ RKNPU_IOCTL(rknpu_gem_sync_ioctl);
+ static const struct drm_ioctl_desc rknpu_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(RKNPU_ACTION, __rknpu_action_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(RKNPU_SUBMIT, __rknpu_submit_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(RKNPU_SUBMIT_BATCH, __rknpu_submit_batch_ioctl,
++			  DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(RKNPU_MEM_CREATE, __rknpu_gem_create_ioctl,
+ 			  DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(RKNPU_MEM_MAP, __rknpu_gem_map_ioctl,
+@@ -1109,6 +1112,7 @@ static int rknpu_register_irq(struct platform_device *pdev,
+ 	struct device *dev = &pdev->dev;
+ 	int i, ret, irq;
+ 
++	rknpu_dev->n_registered_irqs = 0;
+ 	irq = platform_get_irq_byname_optional(pdev,
+ 					       config->irqs[0].name);
+ 	if (irq > 0) {
+@@ -1128,6 +1132,10 @@ static int rknpu_register_irq(struct platform_device *pdev,
+ 					      config->irqs[i].name, ret);
+ 				return ret;
+ 			}
++			if (i < RKNPU_MAX_CORES) {
++				rknpu_dev->registered_irqs[i] = irq;
++				rknpu_dev->n_registered_irqs = i + 1;
++			}
+ 		}
+ 	} else {
+ 		/* no irq names in dts */
+@@ -1143,6 +1151,8 @@ static int rknpu_register_irq(struct platform_device *pdev,
+ 			LOG_DEV_ERROR(dev, "request irq failed: %d\n", ret);
+ 			return ret;
+ 		}
++		rknpu_dev->registered_irqs[0] = irq;
++		rknpu_dev->n_registered_irqs = 1;
+ 	}
+ 
+ 	return 0;
+diff --git a/drivers/rknpu/rknpu_job.c b/drivers/rknpu/rknpu_job.c
+index 57d67d81f..a41fc25ae 100644
+--- a/drivers/rknpu/rknpu_job.c
++++ b/drivers/rknpu/rknpu_job.c
+@@ -8,6 +8,8 @@
+ #include <linux/delay.h>
+ #include <linux/sync_file.h>
+ #include <linux/io.h>
++#include <linux/uaccess.h>
++#include <linux/interrupt.h>
+ 
+ #include "rknpu_ioctl.h"
+ #include "rknpu_drv.h"
+@@ -23,6 +25,8 @@
+ 
+ #define REG_READ(offset) _REG_READ(rknpu_core_base, offset)
+ #define REG_WRITE(value, offset) _REG_WRITE(rknpu_core_base, value, offset)
++#define REG_WRITE_RELAXED(value, offset) \
++	writel_relaxed((value), rknpu_core_base + (offset))
+ 
+ static int rknpu_wait_core_index(int core_mask)
+ {
+@@ -305,8 +309,8 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
+ 	if (rknpu_dev->config->num_irqs > 1) {
+ 		for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
+ 			if (i == core_index) {
+-				REG_WRITE((0xe + 0x10000000 * i), 0x1004);
+-				REG_WRITE((0xe + 0x10000000 * i), 0x3004);
++				REG_WRITE_RELAXED((0xe + 0x10000000 * i), 0x1004);
++				REG_WRITE_RELAXED((0xe + 0x10000000 * i), 0x3004);
+ 			}
+ 		}
+ 
+@@ -346,30 +350,35 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
+ 		REG_WRITE(first_task->regcmd_addr, RKNPU_OFFSET_PC_DATA_ADDR);
+ 		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+ 	} else {
+-		REG_WRITE(first_task->regcmd_addr, RKNPU_OFFSET_PC_DATA_ADDR);
++		REG_WRITE_RELAXED(first_task->regcmd_addr,
++				  RKNPU_OFFSET_PC_DATA_ADDR);
+ 	}
+ 
+-	REG_WRITE((first_task->regcfg_amount + RKNPU_PC_DATA_EXTRA_AMOUNT +
+-		   pc_data_amount_scale - 1) /
+-				  pc_data_amount_scale -
+-			  1,
+-		  RKNPU_OFFSET_PC_DATA_AMOUNT);
++	REG_WRITE_RELAXED((first_task->regcfg_amount +
++			    RKNPU_PC_DATA_EXTRA_AMOUNT +
++			    pc_data_amount_scale - 1) /
++				   pc_data_amount_scale -
++			   1,
++			   RKNPU_OFFSET_PC_DATA_AMOUNT);
+ 
+-	REG_WRITE(last_task->int_mask, RKNPU_OFFSET_INT_MASK);
++	REG_WRITE_RELAXED(last_task->int_mask, RKNPU_OFFSET_INT_MASK);
+ 
+-	REG_WRITE(first_task->int_mask, RKNPU_OFFSET_INT_CLEAR);
++	REG_WRITE_RELAXED(first_task->int_mask, RKNPU_OFFSET_INT_CLEAR);
+ 
+-	REG_WRITE(((0x6 | task_pp_en) << pc_task_number_bits) | task_number,
+-		  RKNPU_OFFSET_PC_TASK_CONTROL);
++	REG_WRITE_RELAXED(((0x6 | task_pp_en) << pc_task_number_bits) |
++				  task_number,
++			  RKNPU_OFFSET_PC_TASK_CONTROL);
+ 
+-	REG_WRITE(args->task_base_addr, RKNPU_OFFSET_PC_DMA_BASE_ADDR);
++	REG_WRITE_RELAXED(args->task_base_addr,
++			  RKNPU_OFFSET_PC_DMA_BASE_ADDR);
+ 
+ 	job->first_task = first_task;
+ 	job->last_task = last_task;
+ 	job->int_mask[core_index] = last_task->int_mask;
+ 
+-	REG_WRITE(0x1, RKNPU_OFFSET_PC_OP_EN);
+-	REG_WRITE(0x0, RKNPU_OFFSET_PC_OP_EN);
++	dma_wmb();
++	writel_relaxed(0x1, rknpu_core_base + RKNPU_OFFSET_PC_OP_EN);
++	writel_relaxed(0x0, rknpu_core_base + RKNPU_OFFSET_PC_OP_EN);
+ 
+ 	return 0;
+ }
+@@ -388,7 +397,7 @@ static inline int rknpu_job_subcore_commit(struct rknpu_job *job,
+ 		REG_WRITE(0x1, RKNPU_OFFSET_PC_DATA_ADDR);
+ 		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+ 	} else {
+-		REG_WRITE(0x1, RKNPU_OFFSET_PC_DATA_ADDR);
++		REG_WRITE_RELAXED(0x1, RKNPU_OFFSET_PC_DATA_ADDR);
+ 	}
+ 
+ 	if (!(args->flags & RKNPU_JOB_PC)) {
+@@ -493,13 +502,15 @@ static void rknpu_job_done(struct rknpu_job *job, int ret, int core_index)
+ 		if (job->fence)
+ 			dma_fence_signal(job->fence);
+ 
+-		if (job->flags & RKNPU_JOB_ASYNC)
++		if (job->flags & RKNPU_JOB_ASYNC) {
+ 			schedule_work(&job->cleanup_work);
+-
+-		if (use_core_num > 1)
+-			wake_up(&(&rknpu_dev->subcore_datas[0])->job_done_wq);
+-		else
+-			wake_up(&subcore_data->job_done_wq);
++		} else {
++			if (use_core_num > 1)
++				wake_up(&(&rknpu_dev->subcore_datas[0])
++						->job_done_wq);
++			else
++				wake_up(&subcore_data->job_done_wq);
++		}
+ 	}
+ 
+ 	rknpu_job_next(rknpu_dev, core_index);
+@@ -652,14 +663,15 @@ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
+ 	job = subcore_data->job;
+ 	if (!job) {
+ 		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-		REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
++		writel_relaxed(RKNPU_INT_CLEAR,
++				rknpu_core_base + RKNPU_OFFSET_INT_CLEAR);
+ 		rknpu_job_next(rknpu_dev, core_index);
+ 		return IRQ_HANDLED;
+ 	}
+ 	job->irq_entry[core_index] = true;
+ 	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+ 
+-	status = REG_READ(RKNPU_OFFSET_INT_STATUS);
++	status = readl_relaxed(rknpu_core_base + RKNPU_OFFSET_INT_STATUS);
+ 
+ 	job->int_status[core_index] = status;
+ 
+@@ -670,11 +682,13 @@ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
+ 			job->int_mask[core_index],
+ 			(REG_READ(rknpu_dev->config->pc_task_status_offset) &
+ 			 rknpu_dev->config->pc_task_number_mask));
+-		REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
++		writel_relaxed(RKNPU_INT_CLEAR,
++				rknpu_core_base + RKNPU_OFFSET_INT_CLEAR);
+ 		return IRQ_HANDLED;
+ 	}
+ 
+-	REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
++	writel_relaxed(RKNPU_INT_CLEAR,
++			rknpu_core_base + RKNPU_OFFSET_INT_CLEAR);
+ 
+ 	rknpu_job_done(job, 0, core_index);
+ 
+@@ -696,6 +710,309 @@ irqreturn_t rknpu_core2_irq_handler(int irq, void *data)
+ 	return rknpu_irq_handler(irq, data, 2);
+ }
+ 
++#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
++static int rknpu_batch_validate_phase(struct rknpu_device *rknpu_dev,
++				      struct rknpu_submit *args)
++{
++	int i;
++	int cores = 0;
++
++	if (!(args->flags & RKNPU_JOB_PC) || !args->task_obj_addr)
++		return -EINVAL;
++	if (args->core_mask == 0 ||
++	    (args->core_mask & ~rknpu_dev->config->core_mask))
++		return -EINVAL;
++	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
++		if (args->core_mask & rknpu_core_mask(i))
++			cores++;
++	}
++	if (cores <= 0 || cores > RKNPU_MAX_CORES)
++		return -EINVAL;
++	if (args->core_mask == RKNPU_CORE_AUTO_MASK)
++		return -EINVAL;
++	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
++		u32 task_num = args->task_number;
++
++		if (!(args->core_mask & rknpu_core_mask(i)))
++			continue;
++		if (rknpu_dev->config->num_irqs > 1) {
++			if (cores == 1 || cores == 2)
++				task_num = args->subcore_task[i].task_number;
++			else if (cores == 3)
++				task_num = args->subcore_task[i + 2].task_number;
++		}
++		if (task_num == 0 ||
++		    task_num > rknpu_dev->config->max_submit_number)
++			return -EINVAL;
++	}
++	return 0;
++}
++
++struct rknpu_batch_state {
++	u32 int_mask[RKNPU_MAX_CORES];
++	u32 s_ptr_done[RKNPU_MAX_CORES];
++	u32 dma_base_done;
++	u64 dma_base;
++};
++
++static int rknpu_batch_commit_phase(struct rknpu_device *rknpu_dev,
++				    struct rknpu_submit *args, int core_index,
++				    struct rknpu_batch_state *st, u32 *out_mask)
++{
++	struct rknpu_gem_object *task_obj =
++		(struct rknpu_gem_object *)(uintptr_t)args->task_obj_addr;
++	struct rknpu_task *task_base = task_obj->kv_addr;
++	void __iomem *base = rknpu_dev->base[core_index];
++	int task_start = args->task_start;
++	int task_number = args->task_number;
++	int use_core_num = 0;
++	int pp = (args->flags & RKNPU_JOB_PINGPONG) ? 1 : 0;
++	int scale = rknpu_dev->config->pc_data_amount_scale;
++	int bits = rknpu_dev->config->pc_task_number_bits;
++	u32 amount;
++	struct rknpu_task *first_task;
++	struct rknpu_task *last_task;
++	int i;
++
++	if (!task_base)
++		return -EINVAL;
++	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
++		if (args->core_mask & rknpu_core_mask(i))
++			use_core_num++;
++	}
++	if (rknpu_dev->config->num_irqs > 1) {
++		if (use_core_num == 1 || use_core_num == 2) {
++			task_start = args->subcore_task[core_index].task_start;
++			task_number =
++				args->subcore_task[core_index].task_number;
++		} else if (use_core_num == 3) {
++			task_start =
++				args->subcore_task[core_index + 2].task_start;
++			task_number =
++				args->subcore_task[core_index + 2].task_number;
++		}
++	}
++	if (task_number <= 0)
++		return -EINVAL;
++	first_task = &task_base[task_start];
++	last_task = &task_base[task_start + task_number - 1];
++	amount = (first_task->regcfg_amount + RKNPU_PC_DATA_EXTRA_AMOUNT +
++		  scale - 1) /
++			 scale -
++		 1;
++
++	if (!st->s_ptr_done[core_index]) {
++		writel_relaxed(0xe + 0x10000000 * core_index, base + 0x1004);
++		writel_relaxed(0xe + 0x10000000 * core_index, base + 0x3004);
++		st->s_ptr_done[core_index] = 1;
++	}
++	if (!st->dma_base_done) {
++		writel_relaxed(args->task_base_addr,
++			       base + RKNPU_OFFSET_PC_DMA_BASE_ADDR);
++		st->dma_base = args->task_base_addr;
++		st->dma_base_done = 1;
++	} else if (st->dma_base != args->task_base_addr) {
++		writel_relaxed(args->task_base_addr,
++			       base + RKNPU_OFFSET_PC_DMA_BASE_ADDR);
++		st->dma_base = args->task_base_addr;
++	}
++	if (st->int_mask[core_index] != last_task->int_mask) {
++		writel_relaxed(last_task->int_mask,
++			       base + RKNPU_OFFSET_INT_MASK);
++		st->int_mask[core_index] = last_task->int_mask;
++	}
++	writel_relaxed(first_task->regcmd_addr,
++		       base + RKNPU_OFFSET_PC_DATA_ADDR);
++	writel_relaxed(amount, base + RKNPU_OFFSET_PC_DATA_AMOUNT);
++	writel_relaxed(((0x6 | pp) << bits) | task_number,
++		       base + RKNPU_OFFSET_PC_TASK_CONTROL);
++	dma_wmb();
++	writel_relaxed(0x1, base + RKNPU_OFFSET_PC_OP_EN);
++	writel_relaxed(0x0, base + RKNPU_OFFSET_PC_OP_EN);
++	*out_mask = last_task->int_mask;
++	return 0;
++}
++
++static int rknpu_batch_run_phase(struct rknpu_device *rknpu_dev,
++				 struct rknpu_submit *args, u64 timeout_ns,
++				 struct rknpu_batch_state *st)
++{
++	u32 pending = 0;
++	u32 masks[RKNPU_MAX_CORES] = { 0 };
++	ktime_t start, now;
++	u64 loops = 0;
++	int i;
++	int ret;
++
++	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
++		if (!(args->core_mask & rknpu_core_mask(i)))
++			continue;
++		ret = rknpu_batch_commit_phase(rknpu_dev, args, i, st,
++					       &masks[i]);
++		if (ret)
++			return ret;
++		pending |= (1u << i);
++	}
++	start = ktime_get();
++	while (pending) {
++		for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
++			void __iomem *base;
++			u32 status;
++
++			if (!(pending & (1u << i)))
++				continue;
++			base = rknpu_dev->base[i];
++			status = readl_relaxed(base +
++					       RKNPU_OFFSET_INT_STATUS);
++			if (rknpu_fuzz_status(status) == masks[i]) {
++				writel_relaxed(RKNPU_INT_CLEAR,
++					       base + RKNPU_OFFSET_INT_CLEAR);
++				pending &= ~(1u << i);
++			}
++		}
++		if (!pending)
++			break;
++		if (!(++loops & 0x3ff)) {
++			now = ktime_get();
++			if (timeout_ns &&
++			    ktime_to_ns(ktime_sub(now, start)) >
++				    (s64)timeout_ns) {
++				LOG_ERROR(
++					"batch phase timeout, mask=%#x pending=%#x\n",
++					args->core_mask, pending);
++				return -ETIMEDOUT;
++			}
++		}
++	}
++	return 0;
++}
++
++static int rknpu_submit_batch_run(struct rknpu_device *rknpu_dev,
++				  struct rknpu_submit_batch *bargs)
++{
++	struct rknpu_submit *phases = NULL;
++	unsigned long flags;
++	u64 timeout_ns;
++	ktime_t t0, t1;
++	u32 i;
++	int got_refs = 0;
++	int irq_disabled = 0;
++	bool batch_marked = false;
++	bool iommu_got = false;
++	int ret = -EINVAL;
++
++	if (bargs->phase_count == 0 ||
++	    bargs->phase_count > RKNPU_MAX_BATCH_PHASES)
++		return -EINVAL;
++	phases = kcalloc(bargs->phase_count, sizeof(*phases), GFP_KERNEL);
++	if (!phases)
++		return -ENOMEM;
++	if (copy_from_user(phases,
++			   (void __user *)(uintptr_t)bargs->submits_addr,
++			   bargs->phase_count * sizeof(*phases))) {
++		ret = -EFAULT;
++		goto out;
++	}
++	for (i = 0; i < bargs->phase_count; i++) {
++		ret = rknpu_batch_validate_phase(rknpu_dev, &phases[i]);
++		if (ret)
++			goto out;
++		if (i && phases[i].iommu_domain_id !=
++				phases[0].iommu_domain_id) {
++			ret = -EINVAL;
++			goto out;
++		}
++	}
++	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
++	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
++		if (rknpu_dev->subcore_datas[i].job ||
++		    !list_empty(&rknpu_dev->subcore_datas[i].todo_list)) {
++			ret = -EBUSY;
++			break;
++		}
++	}
++	if (!ret) {
++		rknpu_dev->batch_active = true;
++		batch_marked = true;
++	}
++	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < bargs->phase_count; i++) {
++		struct rknpu_gem_object *task_obj =
++			(struct rknpu_gem_object *)(uintptr_t)
++				phases[i].task_obj_addr;
++
++		rknpu_gem_object_get(&task_obj->base);
++		got_refs++;
++	}
++	ret = rknpu_iommu_domain_get_and_switch(rknpu_dev,
++						 phases[0].iommu_domain_id);
++	if (ret) {
++		ret = -EINVAL;
++		goto out_refs;
++	}
++	iommu_got = true;
++	for (i = 0; i < (u32)rknpu_dev->n_registered_irqs; i++) {
++		disable_irq(rknpu_dev->registered_irqs[i]);
++		irq_disabled++;
++	}
++	timeout_ns = (u64)(bargs->timeout ? bargs->timeout : 6000) *
++		     NSEC_PER_MSEC;
++	{
++		struct rknpu_batch_state st;
++		int ci;
++
++		memset(&st, 0, sizeof(st));
++		for (ci = 0; ci < RKNPU_MAX_CORES; ci++)
++			st.int_mask[ci] = 0xffffffffu;
++		for (ci = 0; ci < rknpu_dev->config->num_irqs; ci++)
++			writel_relaxed(RKNPU_INT_CLEAR,
++				       rknpu_dev->base[ci] +
++					       RKNPU_OFFSET_INT_CLEAR);
++		t0 = ktime_get();
++		for (i = 0; i < bargs->phase_count; i++) {
++			ret = rknpu_batch_run_phase(rknpu_dev, &phases[i],
++						    timeout_ns, &st);
++			if (ret) {
++				LOG_ERROR("batch phase %u failed: %d\n", i,
++					  ret);
++				break;
++			}
++		}
++		t1 = ktime_get();
++	}
++	bargs->hw_elapse_time = ktime_to_ns(ktime_sub(t1, t0));
++	for (i = 0; i < (u32)irq_disabled; i++)
++		enable_irq(rknpu_dev->registered_irqs[i]);
++	irq_disabled = 0;
++	if (ret)
++		rknpu_soft_reset(rknpu_dev);
++	if (iommu_got) {
++		rknpu_iommu_domain_put(rknpu_dev);
++		iommu_got = false;
++	}
++
++out_refs:
++	for (i = 0; i < (u32)got_refs; i++) {
++		struct rknpu_gem_object *task_obj =
++			(struct rknpu_gem_object *)(uintptr_t)
++				phases[i].task_obj_addr;
++
++		rknpu_gem_object_put(&task_obj->base);
++	}
++	if (batch_marked) {
++		spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
++		rknpu_dev->batch_active = false;
++		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
++	}
++out:
++	kfree(phases);
++	return ret;
++}
++#endif
++
+ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+ 				    int core_mask)
+ {
+@@ -749,6 +1066,8 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
+ 	struct rknpu_job *job = NULL;
+ 	int ret = -EINVAL;
+ 
++	if (rknpu_dev->batch_active)
++		return -EBUSY;
+ 	if (args->task_number == 0) {
+ 		LOG_ERROR("invalid rknpu task number!\n");
+ 		return -EINVAL;
+@@ -854,6 +1173,15 @@ int rknpu_submit_ioctl(struct drm_device *dev, void *data,
+ 
+ 	return rknpu_submit(rknpu_dev, args);
+ }
++
++int rknpu_submit_batch_ioctl(struct drm_device *dev, void *data,
++			     struct drm_file *file_priv)
++{
++	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev->dev);
++	struct rknpu_submit_batch *args = data;
++
++	return rknpu_submit_batch_run(rknpu_dev, args);
++}
+ #endif
+ 
+ #ifdef CONFIG_ROCKCHIP_RKNPU_DMA_HEAP

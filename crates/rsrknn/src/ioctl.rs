@@ -185,8 +185,20 @@ pub struct RknpuSubmit {
     pub subcore_task: [RknpuSubcoreTask; 5],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RknpuSubmitBatch {
+    pub flags: u32,
+    pub phase_count: u32,
+    pub submits_addr: u64,
+    pub timeout: u32,
+    pub reserved: u32,
+    pub hw_elapse_time: i64,
+}
+
 pub const DRM_IOCTL_RKNPU_ACTION: u64 = iowr(b'd', DRM_COMMAND_BASE + 0x00, size_of::<RknpuAction>());
 pub const DRM_IOCTL_RKNPU_SUBMIT: u64 = iowr(b'd', DRM_COMMAND_BASE + 0x01, size_of::<RknpuSubmit>());
+pub const DRM_IOCTL_RKNPU_SUBMIT_BATCH: u64 = iowr(b'd', DRM_COMMAND_BASE + 0x06, size_of::<RknpuSubmitBatch>());
 pub const DRM_IOCTL_RKNPU_MEM_CREATE: u64 =
     iowr(b'd', DRM_COMMAND_BASE + 0x02, size_of::<RknpuMemCreate>());
 pub const DRM_IOCTL_RKNPU_MEM_MAP: u64 =
@@ -231,8 +243,10 @@ mod tests {
         assert_eq!(size_of::<RknpuTask>(), 40);
         assert_eq!(size_of::<RknpuSubcoreTask>(), 8);
         assert_eq!(size_of::<RknpuSubmit>(), 104);
+        assert_eq!(size_of::<RknpuSubmitBatch>(), 32);
         assert_eq!(size_of::<DrmVersion>(), 64);
         assert_eq!(DRM_IOCTL_RKNPU_MEM_CREATE, (3u64 << 30) | (48 << 16) | (b'd' as u64) << 8 | 0x42);
         assert_eq!(DRM_IOCTL_RKNPU_SUBMIT, (3u64 << 30) | (104 << 16) | (b'd' as u64) << 8 | 0x41);
+        assert_eq!(DRM_IOCTL_RKNPU_SUBMIT_BATCH, (3u64 << 30) | (32 << 16) | (b'd' as u64) << 8 | 0x46);
     }
 }

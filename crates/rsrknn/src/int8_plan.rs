@@ -343,6 +343,7 @@ fn debug_compare(name: &str, got: &[f32]) {
 }
 
 pub struct Int8Plan {
+    batch: bool,
     models: Vec<ConvI8Model>,
     chain_jobs: Vec<ChainedI8Job>,
     add_bufs: Vec<AddBuf>,
@@ -374,6 +375,12 @@ impl Int8Plan {
         let (imn, imx) = minmax(calib)?;
         let input_q = quant_range(imn, imx)?;
 
+        // Kernel batch-submit capability (patched rknpu driver >= 0.9.9).
+        let batch_cap = match std::env::var("RSRCNN_I8_BATCH").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => dev.driver_version().map(|v| v >= 909).unwrap_or(false),
+        };
         // Which Conv outputs are followed immediately by a single-consumer
         // Clip(0, max)? Those fuse into the conv's int8 output range.
         let mut clip_after: HashMap<usize, usize> = HashMap::new();
@@ -579,7 +586,11 @@ impl Int8Plan {
                     small_runs.push(run);
                 }
             }
-            let tail_mc = std::env::var("RSRCNN_I8_TAIL_MC").as_deref() == Ok("1");
+            let tail_mc = match std::env::var("RSRCNN_I8_TAIL_MC").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => batch_cap,
+            };
             if tail_mc {
                 for run in &small_runs {
                     for w in run.windows(2) {
@@ -685,7 +696,15 @@ impl Int8Plan {
             // chain's per-core output bands to cover the following depthwise
             // layer's input rows (including halo rows); both chains then run
             // on the same core with no cross-core dependency.
-            if std::env::var("RSRCNN_I8_MERGE_CHAINS").as_deref() != Ok("0") {
+            let merge_chains = match std::env::var("RSRCNN_I8_MERGE_CHAINS")
+                .ok()
+                .as_deref()
+            {
+                Some("1") => true,
+                Some("0") => false,
+                _ => !batch_cap,
+            };
+            if merge_chains {
                 let conv_shape = |li: usize| -> Option<&Conv2dShape> {
                     match &prog.layers[li].op {
                         LayerOp::Conv { shape, .. } => Some(shape),
@@ -1681,6 +1700,7 @@ impl Int8Plan {
             _ => return None,
         }
         Some(Int8Plan {
+            batch: batch_cap,
             models,
             chain_jobs,
             add_bufs,
@@ -1714,7 +1734,87 @@ impl Int8Plan {
         let mut f32_buf: Vec<f32> = Vec::new();
         let debug_dump = std::env::var("RSRCNN_INT8_DUMP").is_ok();
         let sync_each = std::env::var("RSRCNN_INT8_SYNC_EACH").is_ok();
-        for si in 0..self.steps.len() {
+        let mut si_begin = 0usize;
+        if !debug_dump && !sync_each && self.batch {
+            let mut nprefix = 0usize;
+            while let Some(step) = self.steps.get(nprefix) {
+                match step {
+                    Step::Conv { fill, .. } | Step::ConvChain { fill, .. } => {
+                        if *fill && nprefix > 0 {
+                            break;
+                        }
+                        nprefix += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if nprefix >= 2 {
+                let t0 = std::time::Instant::now();
+                let (fill_kind, fill_model) = match &self.steps[0] {
+                    Step::Conv { model, fill, .. } if *fill => (0usize, *model),
+                    Step::ConvChain { models, fill, .. } if *fill => (1usize, models[0]),
+                    _ => (2usize, 0usize),
+                };
+                if fill_kind < 2 {
+                    let (h, w) = (
+                        self.models[fill_model].in_h,
+                        self.models[fill_model].in_w,
+                    );
+                    self.models[fill_model].fill_from_nchw_f32(input, h, w)?;
+                }
+                let t1 = std::time::Instant::now();
+                let mut phases: Vec<crate::ioctl::RknpuSubmit> =
+                    Vec::with_capacity(nprefix);
+                let mut batch_tasks = 0usize;
+                for si in 0..nprefix {
+                    match &self.steps[si] {
+                        Step::Conv { model, .. } => {
+                            batch_tasks += self.models[*model].n_tasks();
+                            phases.push(self.models[*model].make_submit(true));
+                        }
+                        Step::ConvChain { job, .. } => {
+                            batch_tasks += self.chain_jobs[*job].n_tasks();
+                            phases.push(self.chain_jobs[*job].make_submit(true));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                crate::ops::ensure_family(dev, crate::ops::FAMILY_CNA)?;
+                let t2 = std::time::Instant::now();
+                match dev.submit_batch(&mut phases, 6000) {
+                    Ok(hw_ns) => {
+                        let t3 = std::time::Instant::now();
+                        if timing {
+                            t_fill += t1 - t0;
+                            t_submit += t3 - t2;
+                            n_tasks_total += batch_tasks;
+                            if verbose {
+                                eprintln!(
+                                    "  i8 batch {} phases tasks={} fill={:?} submit={:?} hw={}ns",
+                                    nprefix,
+                                    batch_tasks,
+                                    t1 - t0,
+                                    t3 - t2,
+                                    hw_ns
+                                );
+                            }
+                        }
+                        si_begin = nprefix;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(1) | Some(13) | Some(16) | Some(22) | Some(25) | Some(38)
+                        ) =>
+                    {
+                        // Old/unsupported kernel or busy queue: fall back to
+                        // the normal per-step submission path.
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        for si in si_begin..self.steps.len() {
             let step = self.steps[si].clone();
             let next_is_compute = matches!(
                 self.steps.get(si + 1),
@@ -2077,7 +2177,14 @@ impl Int8Plan {
                     }
                     let m = &mut self.gemm_i8[model];
                     m.fill_gemv_f32(&f32_buf)?;
-                    m.submit_with_sync(dev, true)?;
+                    if self.batch && !sync_each && !debug_dump {
+                        crate::ops::ensure_family(dev, crate::ops::FAMILY_CNA)?;
+                        let mut sub = m.make_submit(true);
+                        dev.submit_batch(std::slice::from_mut(&mut sub), 6000)?;
+                        m.sync_out_cache()?;
+                    } else {
+                        m.submit_with_sync(dev, true)?;
+                    }
                     let mut out = m.read_gemv_dequant(n);
                     if alpha != 1.0 {
                         for v in out.iter_mut() {
