@@ -13,7 +13,9 @@ use crate::buffer::Buffer;
 use crate::device::Device;
 use crate::half::{from_f32, to_f32};
 use crate::ioctl::{RKNPU_MEM_CACHEABLE, RKNPU_MEM_IOMMU, RKNPU_MEM_NON_CONTIGUOUS};
-use crate::ops::conv::{direct_input_c1, ConvModel, Conv2dShape, DirectInput};
+use crate::ops::conv::{
+    build_merged_pair, direct_input_c1, ConvModel, Conv2dShape, DirectInput, MergedConvPair,
+};
 use crate::ops::gemm::GemmModel;
 use crate::ops::eltwise::EltwiseOp;
 use crate::program::{LayerOp, Program, Tensor};
@@ -76,6 +78,9 @@ enum Step {
         model: usize,
         input: Option<SrcRef>, // None => graph input f32 (or direct input)
         direct: bool,          // input read straight from the producer's output
+        source_model: Option<usize>,
+        merged: Option<usize>, // harness with a following depthwise conv
+        skip: bool,            // consumed by a previous merged pair
         is_reshape_noop: bool,
     },
     Add(usize),
@@ -122,6 +127,7 @@ pub struct FastPlan {
     add_infos: Vec<ConvInfo>,
     add_bufs: Vec<Buffer>,
     sync_needed: Vec<bool>,
+    merged: Vec<MergedConvPair>,
     gemms: Vec<GemmModel>,
     steps: Vec<Step>,
     input_dims: Vec<usize>,
@@ -494,10 +500,20 @@ impl FastPlan {
                             mark_cpu_read(&mut sync_needed, sr);
                         }
                     }
+                    let source_model = match input_src {
+                        Some(sr) => match sr.base {
+                            NativeRef::Conv(k) => Some(k),
+                            _ => None,
+                        },
+                        None => None,
+                    };
                     steps.push(Step::Conv {
                         model: model_idx,
                         input: if direct.is_some() { None } else { input_src },
                         direct: direct.is_some(),
+                        source_model,
+                        merged: None,
+                        skip: false,
                         is_reshape_noop: false,
                     });
                     vals.insert(
@@ -670,6 +686,53 @@ impl FastPlan {
             }
             Val::F32 { .. } => (OutKind::F32, prog.output_dims.clone()),
         };
+        // Merge adjacent (1x1 expand conv -> depthwise conv) pairs into one
+        // 3-core submit when channel blocks align 1:1 and divide by 3.
+        let mut merged: Vec<MergedConvPair> = Vec::new();
+        let mut si = 0usize;
+        while si + 1 < steps.len() {
+            let (e_model, e_direct, e_skip, e_merged, d_model, d_direct, d_skip, d_src) =
+                match (&steps[si], &steps[si + 1]) {
+                    (
+                        Step::Conv {
+                            model: em,
+                            direct: ed,
+                            skip: es,
+                            merged: emg,
+                            ..
+                        },
+                        Step::Conv {
+                            model: dm,
+                            direct: dd,
+                            skip: ds,
+                            source_model: dsrc,
+                            ..
+                        },
+                    ) => (*em, *ed, *es, *emg, *dm, *dd, *ds, *dsrc),
+                    _ => (usize::MAX, false, false, None, usize::MAX, false, false, None),
+                };
+            if e_direct
+                && !e_skip
+                && e_merged.is_none()
+                && d_direct
+                && !d_skip
+                && d_src == Some(e_model)
+            {
+                if let Some(pair) = build_merged_pair(dev, &models, e_model, d_model).ok().flatten() {
+                    let idx = merged.len();
+                    merged.push(pair);
+                    if let Step::Conv { merged: em, .. } = &mut steps[si] {
+                        *em = Some(idx);
+                    }
+                    if let Step::Conv { skip: ds, .. } = &mut steps[si + 1] {
+                        *ds = true;
+                    }
+                    si += 2;
+                    continue;
+                }
+            }
+            si += 1;
+        }
         Some(FastPlan {
             models,
             infos,
@@ -678,6 +741,7 @@ impl FastPlan {
             add_infos,
             add_bufs,
             sync_needed,
+            merged,
             gemms,
             steps,
             input_dims: prog.input_dims.clone(),
@@ -735,9 +799,38 @@ impl FastPlan {
                     model,
                     input,
                     direct,
+                    merged,
+                    skip,
                     ..
                 } => {
+                    if *skip {
+                        continue;
+                    }
                     let mi = *model;
+                    if let Some(midx) = *merged {
+                        let mp = &self.merged[midx];
+                        let (d_model, _e_model) = (mp.d_model, mp.e_model);
+                        let ts0 = std::time::Instant::now();
+                        mp.submit(dev)?;
+                        if self.sync_needed[d_model] {
+                            self.models[d_model].sync_out_cache()?;
+                        }
+                        let t2 = std::time::Instant::now();
+                        if timing {
+                            t_submit += t2 - ts0;
+                            n_conv += 2;
+                            if std::env::var("RSRCNN_TIMING_VERBOSE").is_ok() {
+                                eprintln!(
+                                    "  step {si}: merged pair (conv {}+{}) tasks={} submit={:?}",
+                                    mp.e_model,
+                                    mp.d_model,
+                                    mp.n_tasks(),
+                                    t2 - ts0
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     let tt0 = std::time::Instant::now();
                     if *direct {
                         // input lives in the producer conv's output buffer

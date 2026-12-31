@@ -312,6 +312,215 @@ fn est_data_bank(s: &Conv2dShape) -> u32 {
     )
 }
 
+/// Two adjacent convs (1x1 expand -> depthwise) submitted as one PC job:
+/// channel blocks are aligned so each NPU core runs the producer's channel
+/// blocks followed by the consumer's matching blocks (no cross-core barrier
+/// needed because depthwise blocks depend only on the same input channels).
+pub struct MergedConvPair {
+    regcmd: Buffer,
+    tasks: Buffer,
+    segs: [(usize, usize); 3],
+    n_tasks: usize,
+    pub e_model: usize,
+    pub d_model: usize,
+}
+
+impl MergedConvPair {
+    pub fn submit(&self, dev: &Device) -> io::Result<()> {
+        super::ensure_family(dev, super::FAMILY_CNA)?;
+        let mut subcore = [
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+            RknpuSubcoreTask::default(),
+        ];
+        for ci in 0..3 {
+            let (st, cnt) = self.segs[ci];
+            subcore[2 + ci] = RknpuSubcoreTask {
+                task_start: st as u32,
+                task_number: cnt as u32,
+            };
+        }
+        let mut submit = RknpuSubmit {
+            flags: RKNPU_JOB_PC | RKNPU_JOB_BLOCK,
+            timeout: 6000,
+            task_start: 0,
+            task_number: self.n_tasks as u32,
+            task_counter: 0,
+            priority: 0,
+            task_obj_addr: self.tasks.obj_addr(),
+            iommu_domain_id: 0,
+            reserved: 0,
+            task_base_addr: 0,
+            hw_elapse_time: 0,
+            core_mask: 0x7,
+            fence_fd: -1,
+            subcore_task: subcore,
+        };
+        dev.submit(&mut submit)?;
+        Ok(())
+    }
+
+    pub fn n_tasks(&self) -> usize {
+        self.n_tasks
+    }
+}
+
+fn unique_sorted(v: &[usize]) -> Vec<usize> {
+    let mut u: Vec<usize> = v.to_vec();
+    u.sort_unstable();
+    u.dedup();
+    u
+}
+
+/// Try to merge conv `e` (1x1 pointwise) followed by conv `d` (depthwise,
+/// reading e's output directly) into one 3-core PC submit. Returns Ok(None)
+/// when the pair is not eligible.
+pub fn build_merged_pair(
+    dev: &Device,
+    models: &[ConvModel],
+    e_idx: usize,
+    d_idx: usize,
+) -> io::Result<Option<MergedConvPair>> {
+    let me = &models[e_idx];
+    let md = &models[d_idx];
+    let se = &me.shape;
+    let sd = &md.shape;
+    if !(se.kh == 1
+        && se.kw == 1
+        && se.groups == 1
+        && se.stride_h == 1
+        && se.stride_w == 1
+        && se.pad_top == 0
+        && se.pad_bottom == 0
+        && se.pad_left == 0
+        && se.pad_right == 0)
+    {
+        return Ok(None);
+    }
+    if !(sd.is_depthwise()
+        && sd.in_c == sd.out_c
+        && sd.in_c == se.out_c
+        && me.out_c == md.out_c
+        && md.in_h == me.out_h
+        && md.in_w == me.out_w)
+    {
+        return Ok(None);
+    }
+    let blocks = unique_sorted(me.task_c0());
+    let dblocks = unique_sorted(md.task_c0());
+    if blocks != dblocks || blocks.len() < 3 || blocks.len() % 3 != 0 {
+        return Ok(None);
+    }
+    let per = blocks.len() / 3;
+    let mut order: Vec<(bool, usize)> = Vec::new(); // (is_d, task_idx)
+    let mut segs = [(0usize, 0usize); 3];
+    for ci in 0..3 {
+        let start = order.len();
+        for &b in &blocks[ci * per..(ci + 1) * per] {
+            for (ti, c) in me.task_c0().iter().enumerate() {
+                if *c == b {
+                    order.push((false, ti));
+                }
+            }
+            for (ti, c) in md.task_c0().iter().enumerate() {
+                if *c == b {
+                    order.push((true, ti));
+                }
+            }
+        }
+        segs[ci] = (start, order.len() - start);
+    }
+    if order.len() != me.n_tasks() + md.n_tasks() {
+        return Ok(None);
+    }
+    let n_tasks = order.len();
+    let mut bases = Vec::with_capacity(n_tasks);
+    let mut total_words = 0usize;
+    for &(is_d, ti) in &order {
+        let regs = if is_d {
+            &md.task_regs()[ti]
+        } else {
+            &me.task_regs()[ti]
+        };
+        bases.push(total_words);
+        total_words += align_up(regs.len() + PC_CHAIN_TAIL_QWORDS, 2);
+    }
+    let data_flags = RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU;
+    let task_flags = data_flags | RKNPU_MEM_KERNEL_MAPPING;
+    let mut regcmd = dev.alloc(total_words * 8, data_flags)?;
+    let mut tasks = dev.alloc(n_tasks * std::mem::size_of::<RknpuTask>(), task_flags)?;
+    let mut words = vec![0u64; total_words];
+    let tsize = std::mem::size_of::<RknpuTask>();
+    let is_seg_end = |t: usize| -> bool {
+        segs.iter().any(|&(st, cnt)| cnt > 0 && t + 1 == st + cnt)
+    };
+    for t in 0..n_tasks {
+        let (is_d, ti) = order[t];
+        let m = if is_d { md } else { me };
+        let regs = &m.task_regs()[ti];
+        let base = bases[t];
+        words[base..base + regs.len()].copy_from_slice(regs);
+        let enable = e(T_PC, PC_OPERATION_ENABLE, m.pc_enable());
+        let tail: [u64; 4] = if !is_seg_end(t) {
+            let (nd, nti) = order[t + 1];
+            let nregs = if nd {
+                &md.task_regs()[nti]
+            } else {
+                &me.task_regs()[nti]
+            };
+            let next_addr = regcmd.dma_addr() + (bases[t + 1] * 8) as u64;
+            [
+                e(
+                    T_PC_REG,
+                    PC_BASE_ADDRESS,
+                    (next_addr & 0xffff_fff0) as u32,
+                ),
+                e(
+                    T_PC_REG,
+                    PC_REGISTER_AMOUNTS,
+                    (div_ceil(nregs.len(), 2) + 1) as u32,
+                ),
+                e(T_VERSION, 0, 0),
+                enable,
+            ]
+        } else {
+            [
+                e(T_PC_REG, PC_BASE_ADDRESS, 0),
+                e(T_PC_REG, PC_REGISTER_AMOUNTS, 0),
+                e(T_VERSION, 0, 0),
+                enable,
+            ]
+        };
+        words[base + regs.len()..base + regs.len() + 4].copy_from_slice(&tail);
+        let task = RknpuTask {
+            op_idx: 1,
+            enable_mask: 0xd,
+            int_mask: (1 << 8) | (1 << 9),
+            int_clear: 0x1ffff,
+            regcfg_amount: regs.len() as u32,
+            regcmd_addr: regcmd.dma_addr() + (base * 8) as u64,
+            ..Default::default()
+        };
+        let bytes = unsafe {
+            std::slice::from_raw_parts((&task as *const RknpuTask) as *const u8, tsize)
+        };
+        tasks.as_mut_slice()[t * tsize..t * tsize + bytes.len()].copy_from_slice(bytes);
+    }
+    write_u64_slice(&mut regcmd, &words);
+    regcmd.sync_to_device()?;
+    tasks.sync_to_device()?;
+    Ok(Some(MergedConvPair {
+        regcmd,
+        tasks,
+        segs,
+        n_tasks,
+        e_model: e_idx,
+        d_model: d_idx,
+    }))
+}
+
 /// If the conv's input can be read directly from a producer conv's native
 /// `[c1][out_ws][8]` fp16 layout (unpadded rows of real width), returns the
 /// expected number of input C1 planes.
@@ -1555,14 +1764,21 @@ fn tile_out_rows(s: &Conv2dShape) -> usize {
         let r = ((grain_budget.saturating_sub(s.kh)) / s.stride_h.max(1) + 1).max(1);
         max_rows = max_rows.min(r);
     }
-    // bound the output surface atoms per task
-    max_rows = max_rows.min((4096 / out_w.max(1)).max(1));
+    if p.is_depthwise {
+        // dw feature_grains = h_sub + kh (data_bank fixed 11 banks); keep the
+        // whole window within 11 data banks.
+        let limit = (11 * CBUF_BANK_SIZE / row_bytes.max(1)).max(s.kh * 2);
+        let dw_cap = (limit.saturating_sub(2 * s.kh)) / s.stride_h.max(1) + 1;
+        max_rows = max_rows.min(dw_cap.max(1));
+    }
+    // bound the output surface atoms per task (64 rows / 8192 atoms)
+    max_rows = max_rows.min((8192 / out_w.max(1)).max(1));
     if let Ok(v) = std::env::var("RSRCNN_MAX_ROWS") {
         if let Ok(v) = v.parse::<usize>() {
             max_rows = v.max(1);
         }
     }
-    max_rows = max_rows.clamp(1, 32);
+    max_rows = max_rows.clamp(1, 64);
     if out_h <= max_rows {
         out_h
     } else {
@@ -1626,6 +1842,9 @@ pub struct ConvModel {
     weight_buf: Buffer,
     regcmd: Buffer,
     tasks: Buffer,
+    task_regs: Vec<Vec<u64>>,
+    task_c0: Vec<usize>,
+    pc_enable: u32,
     bias_buf: Option<Buffer>,
     n_tasks: usize,
     multicore: bool,
@@ -2054,6 +2273,7 @@ impl ConvModel {
 
         // Register programs and task descriptors.
         let mut regs_per_job: Vec<Vec<u64>> = Vec::with_capacity(n_tasks);
+        let mut task_c0: Vec<usize> = Vec::with_capacity(n_tasks);
         for jd in &jobs {
             let cb = &chans[jd.chan];
             let cj = ChanJob {
@@ -2094,6 +2314,7 @@ impl ConvModel {
                 hw_pad,
             );
             regs_per_job.push(regs);
+            task_c0.push(cb.c0);
         }
         let mut bases = Vec::with_capacity(n_tasks);
         let mut regcmd_words = 0usize;
@@ -2130,11 +2351,8 @@ impl ConvModel {
         let mut words = vec![0u64; regcmd_words];
         // PC enable: 0x1d adds the DPU RDMA unit (needed for the bias operand);
         // clamp-only fusion keeps the normal 0x0d mask.
-        let enable = e(
-            T_PC,
-            PC_OPERATION_ENABLE,
-            if bias.is_some() { 0x1d } else { (6 << 1) | 1 },
-        );
+        let pc_enable = if bias.is_some() { 0x1d } else { 0x0d };
+        let enable = e(T_PC, PC_OPERATION_ENABLE, pc_enable);
         let tsize = std::mem::size_of::<RknpuTask>();
         for (ji, regs) in regs_per_job.iter().enumerate() {
             let base = bases[ji];
@@ -2199,6 +2417,9 @@ impl ConvModel {
             weight_buf,
             regcmd,
             tasks,
+            task_regs: regs_per_job,
+            task_c0,
+            pc_enable,
             bias_buf,
             n_tasks,
             multicore,
@@ -2582,6 +2803,29 @@ impl ConvModel {
     /// Total number of NPU tasks (jobs) in this conv.
     pub fn n_tasks(&self) -> usize {
         self.n_tasks
+    }
+
+    /// Per-task register programs (used to build merged multi-layer submits).
+    pub fn task_regs(&self) -> &[Vec<u64>] {
+        &self.task_regs
+    }
+
+    /// Output-channel block start (c0) for each task, same order as task_regs.
+    pub fn task_c0(&self) -> &[usize] {
+        &self.task_c0
+    }
+
+    /// PC_OPERATION_ENABLE value for this model's tasks (0x1d with DPU RDMA).
+    pub fn pc_enable(&self) -> u32 {
+        self.pc_enable
+    }
+
+    /// Invalidate CPU cache for the output buffer (for CPU-side consumers).
+    pub fn sync_out_cache(&self) -> io::Result<()> {
+        if self.cacheable {
+            self.out_buf.sync_from_device()?;
+        }
+        Ok(())
     }
 
     /// Output plane stride in 8-channel atoms.
