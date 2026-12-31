@@ -283,6 +283,14 @@ fn conv_params_hw(s: &Conv2dShape, hw_pad: bool) -> ConvParams {
     }
 }
 
+/// Output geometry of a conv in the native fp16 layout: (out_h, out_w, out_c1,
+/// out_ws) where out_ws is the C1-plane stride in 8-channel atoms.
+pub fn conv_output_layout(s: &Conv2dShape) -> (usize, usize, usize, usize) {
+    let p = conv_params(s);
+    let out_c1 = div_ceil(p.out_channel_field + 1, 8);
+    (p.out_h, p.out_w, out_c1, p.out_width_stride)
+}
+
 /// Estimated CBUF data-bank count for a conv shape (mirrors make_conv2d_regs_fused).
 fn est_data_bank(s: &Conv2dShape) -> u32 {
     let p = conv_params_hw(s, false);
@@ -642,8 +650,19 @@ pub struct DirectInput {
     pub plane_stride_atoms: usize,
 }
 
+/// External fp16 activation surface added in the DPU EW stage after the conv
+/// (and its bias/BN epilogue). `dma` points at the first pixel of the task's
+/// output tile; `plane_stride_atoms` is the C1-plane stride of the tensor in
+/// 8-channel atoms (`out_ws`, so one surface = `out_ws * 16` bytes).
+#[derive(Debug, Clone, Copy)]
+pub struct DpuAdd {
+    pub dma: u64,
+    pub plane_stride_atoms: usize,
+}
+
 /// DPU epilogue fusion: bias via BS ALU (external f32 operand read through
-/// the DPU RDMA) and ReLU+RELUX clamp (`relux_max`) via the BN unit.
+/// the DPU RDMA), ReLU+RELUX clamp (`relux_max`) via the BN unit, and an
+/// optional residual fp16 add via the EW ALU (ERDMA operand).
 #[derive(Debug, Clone, Copy)]
 pub struct DpuEpilogue {
     /// `Some(dma)` -> BS ALU adds a per-channel f32 bias read via DPU RDMA;
@@ -652,6 +671,8 @@ pub struct DpuEpilogue {
     /// `Some(max)` -> BN applies ReLU + RELUX clamp to [0, max];
     /// `None` -> BN bypassed (bias only, no activation).
     pub relux_max: Option<f32>,
+    /// Residual fp16 surface added by the EW ALU after conv/bias/BN.
+    pub add: Option<DpuAdd>,
 }
 
 /// Like [`make_conv2d_regs`], with an optional output surface stride override
@@ -875,7 +896,8 @@ pub fn make_conv2d_regs_fused(
 
     if let Some(ep) = epilogue {
         // BS core: ALU = Add with external operand (bias from DPU RDMA);
-        // BN core: ReLU + RELUX clamp at relux_max.
+        // BN core: ReLU + RELUX clamp at relux_max; EW core: optional residual
+        // add with ERDMA operand.
         if ep.bias_dma.is_some() {
             patch_reg(&mut regs, T_DPU, DPU_BS_CFG, 0x20150);
         }
@@ -886,11 +908,21 @@ pub fn make_conv2d_regs_fused(
             patch_reg(&mut regs, T_DPU, DPU_BN_CFG, 0x53);
             patch_reg(&mut regs, T_DPU, DPU_BN_RELUX_CMP, 0);
         }
-        if ep.bias_dma.is_some() {
-            patch_reg(&mut regs, T_DPU, DPU_BS_ALU_CFG, 0);
-            patch_reg(&mut regs, T_DPU, DPU_BS_MUL_CFG, 0);
-            patch_reg(&mut regs, T_DPU, DPU_BN_ALU_CFG, 0);
-            patch_reg(&mut regs, T_DPU, DPU_BN_MUL_CFG, 0);
+        if ep.add.is_some() {
+            // EW ALU = fp16 per-pixel add of the conv result with the ERDMA
+            // operand: EW_CFG = EW_DATA_MODE(1) | EDATA_SIZE(2) |
+            // EW_ALU_ALGO(ADD=2) | EW_RELU_BYPASS | EW_LUT_BYPASS | EW_OP_SRC.
+            patch_reg(&mut regs, T_DPU, DPU_EW_CFG, 0x1082_02c0);
+            patch_reg(&mut regs, T_DPU, 0x4074, 0); // EW_CVT_OFFSET
+            patch_reg(&mut regs, T_DPU, 0x407c, 0); // EW_RELUX_CMP
+        }
+        if ep.bias_dma.is_some() || ep.add.is_some() {
+            if ep.bias_dma.is_some() {
+                patch_reg(&mut regs, T_DPU, DPU_BS_ALU_CFG, 0);
+                patch_reg(&mut regs, T_DPU, DPU_BS_MUL_CFG, 0);
+                patch_reg(&mut regs, T_DPU, DPU_BN_ALU_CFG, 0);
+                patch_reg(&mut regs, T_DPU, DPU_BN_MUL_CFG, 0);
+            }
             // Note: the DPU RDMA ping-pong mode (S_POINTER bits 1..3) leaves a
             // stale BS operand base across submits when tasks use different bias
             // addresses, so keep the RDMA registers single-buffered.
@@ -898,31 +930,55 @@ pub fn make_conv2d_regs_fused(
             patch_reg(&mut regs, T_RDMA, RDMA_DATA_CUBE_WIDTH, (p.out_w - 1) as u32);
             patch_reg(&mut regs, T_RDMA, RDMA_DATA_CUBE_HEIGHT, (p.out_h - 1) as u32);
             // Per-task channel field (not the full model's): the DPU RDMA uses
-            // this as the BS operand read geometry; a larger value desyncs the
-            // per-channel bias fetch across chained tasks.
+            // this as the BS/EW operand read geometry; a larger value desyncs
+            // the per-channel fetch across chained tasks.
             patch_reg(
                 &mut regs,
                 T_RDMA,
                 RDMA_DATA_CUBE_CHANNEL,
                 p.out_channel_field as u32,
             );
-            patch_reg(&mut regs, T_RDMA, RDMA_SRC_BASE_ADDR, 0);
-            patch_reg(&mut regs, T_RDMA, RDMA_BRDMA_CFG, 2);
-            patch_reg(&mut regs, T_RDMA, RDMA_BS_BASE_ADDR, ep.bias_dma.unwrap() as u32);
             patch_reg(&mut regs, T_RDMA, RDMA_NRDMA_CFG, 0);
             patch_reg(&mut regs, T_RDMA, RDMA_BN_BASE_ADDR, 0);
-            patch_reg(&mut regs, T_RDMA, RDMA_ERDMA_CFG, 1);
-            patch_reg(&mut regs, T_RDMA, RDMA_EW_BASE_ADDR, 0);
-            patch_reg(&mut regs, T_RDMA, RDMA_EW_SURF_STRIDE, 0);
-            // feature_mode_cfg bits 2:1 = conv_mode (3 for depthwise); matches
-            // the value RKNN writes (0x17850 dense / 0x17856 depthwise).
-            let rfm = 0x17850u32 | (if p.is_depthwise { 3 } else { 0 } << 1);
-            patch_reg(&mut regs, T_RDMA, RDMA_FEATURE_MODE_CFG, rfm);
             patch_reg(&mut regs, T_RDMA, RDMA_SRC_DMA_CFG, 0);
-            patch_reg(&mut regs, T_RDMA, 0x504c, 0);
             patch_reg(&mut regs, T_RDMA, 0x5064, 0);
             patch_reg(&mut regs, T_RDMA, RDMA_WEIGHT, 0x01010101);
-            patch_reg(&mut regs, T_RDMA, RDMA_EW_SURF_NOTCH, 0);
+            if ep.bias_dma.is_some() {
+                patch_reg(&mut regs, T_RDMA, RDMA_BRDMA_CFG, 2);
+                patch_reg(&mut regs, T_RDMA, RDMA_BS_BASE_ADDR, ep.bias_dma.unwrap() as u32);
+            } else {
+                patch_reg(&mut regs, T_RDMA, RDMA_BRDMA_CFG, 0);
+                patch_reg(&mut regs, T_RDMA, RDMA_BS_BASE_ADDR, 0);
+            }
+            if let Some(ad) = ep.add {
+                // K-accumulation EW recipe: MRDMA reads the first 8-channel
+                // surface, ERDMA the next one, COMB_USE=5 combines both feeds
+                // with the conv main input; stride/notch = plane stride (atoms).
+                // HW quirk: a 7x7 output tile (49 atoms) needs notch 55, not 49.
+                let n_atoms = (p.out_h * p.out_w) as u32;
+                let notch_atoms = if n_atoms == 49 { 55 } else { ad.plane_stride_atoms as u32 };
+                let surf_bytes = (ad.plane_stride_atoms as u64) * 16;
+                let stride_raw = (ad.plane_stride_atoms as u32) << 4;
+                let notch_raw = notch_atoms << 4;
+                patch_reg(&mut regs, T_RDMA, RDMA_SRC_BASE_ADDR, ad.dma as u32);
+                patch_reg(&mut regs, T_RDMA, RDMA_ERDMA_CFG, 0x4000_0008);
+                patch_reg(&mut regs, T_RDMA, RDMA_EW_BASE_ADDR, (ad.dma + surf_bytes) as u32);
+                patch_reg(&mut regs, T_RDMA, RDMA_EW_SURF_STRIDE, stride_raw);
+                patch_reg(&mut regs, T_RDMA, 0x504c, notch_raw);
+                patch_reg(&mut regs, T_RDMA, RDMA_EW_SURF_NOTCH, notch_raw);
+                patch_reg(&mut regs, T_RDMA, RDMA_FEATURE_MODE_CFG, 0x17d40);
+            } else {
+                patch_reg(&mut regs, T_RDMA, RDMA_SRC_BASE_ADDR, 0);
+                patch_reg(&mut regs, T_RDMA, RDMA_ERDMA_CFG, 1);
+                patch_reg(&mut regs, T_RDMA, RDMA_EW_BASE_ADDR, 0);
+                patch_reg(&mut regs, T_RDMA, RDMA_EW_SURF_STRIDE, 0);
+                patch_reg(&mut regs, T_RDMA, 0x504c, 0);
+                patch_reg(&mut regs, T_RDMA, RDMA_EW_SURF_NOTCH, 0);
+                // feature_mode_cfg bits 2:1 = conv_mode (3 for depthwise);
+                // matches RKNN (0x17850 dense / 0x17856 depthwise).
+                let rfm = 0x17850u32 | (if p.is_depthwise { 3 } else { 0 } << 1);
+                patch_reg(&mut regs, T_RDMA, RDMA_FEATURE_MODE_CFG, rfm);
+            }
         }
     }
     regs
@@ -2002,6 +2058,21 @@ impl ConvModel {
         relux_max: Option<f32>,
         direct: Option<DirectInput>,
     ) -> io::Result<ConvModel> {
+        Self::new_fused_direct_add(dev, s, weight, bias, relux_max, direct, None)
+    }
+
+    /// Like [`ConvModel::new_fused_direct`], optionally fusing a residual fp16
+    /// add into the DPU EW stage (`add` points at the residual tensor's first
+    /// output tile atom; see [`DpuAdd`]).
+    pub fn new_fused_direct_add(
+        dev: &Device,
+        s: Conv2dShape,
+        weight: &[u16],
+        bias: Option<&[f32]>,
+        relux_max: Option<f32>,
+        direct: Option<DirectInput>,
+        add: Option<DpuAdd>,
+    ) -> io::Result<ConvModel> {
         assert_eq!(weight.len(), s.weight_len());
         let pg = conv_params(&s);
         // Hardware padding (CNA_PAD_CON0) is used for direct-input spatial
@@ -2375,10 +2446,11 @@ impl ConvModel {
             }
             bias_buf = Some(buf);
         }
-        let epilogue = if bias.is_some() || relux_max.is_some() {
+        let epilogue = if bias.is_some() || relux_max.is_some() || add.is_some() {
             Some(DpuEpilogue {
                 bias_dma: bias_buf.as_ref().map(|bb| bb.dma_addr()),
                 relux_max,
+                add,
             })
         } else {
             None
@@ -2403,6 +2475,11 @@ impl ConvModel {
             let job_epilogue = epilogue.map(|mut e| {
                 if let Some(d) = e.bias_dma.as_mut() {
                     *d += (cb.c0 as u64) * 4;
+                }
+                if let Some(a) = e.add.as_mut() {
+                    let plane = a.plane_stride_atoms as u64;
+                    a.dma += ((cb.c0 / 8) as u64) * plane * 16
+                        + (jd.oy0 as u64) * (out_w as u64) * 16;
                 }
                 e
             });
@@ -2448,7 +2525,7 @@ impl ConvModel {
         let mut words = vec![0u64; regcmd_words];
         // PC enable: 0x1d adds the DPU RDMA unit (needed for the bias operand);
         // clamp-only fusion keeps the normal 0x0d mask.
-        let pc_enable = if bias.is_some() { 0x1d } else { 0x0d };
+        let pc_enable = if bias.is_some() || add.is_some() { 0x1d } else { 0x0d };
         let enable = e(T_PC, PC_OPERATION_ENABLE, pc_enable);
         let tsize = std::mem::size_of::<RknpuTask>();
         for (ji, regs) in regs_per_job.iter().enumerate() {

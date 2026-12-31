@@ -14,7 +14,8 @@ use crate::device::Device;
 use crate::half::{from_f32, to_f32};
 use crate::ioctl::{RKNPU_MEM_CACHEABLE, RKNPU_MEM_IOMMU, RKNPU_MEM_NON_CONTIGUOUS};
 use crate::ops::conv::{
-    build_merged_pair, direct_input_c1, ConvModel, Conv2dShape, DirectInput, MergedConvPair,
+    build_merged_pair, conv_output_layout, direct_input_c1, ConvModel, Conv2dShape, DirectInput,
+    DpuAdd, MergedConvPair,
 };
 use crate::ops::gemm::GemmModel;
 use crate::ops::eltwise::EltwiseOp;
@@ -423,11 +424,21 @@ impl FastPlan {
         };
 
         let mut fused_clips: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut fused_add_src: std::collections::HashMap<usize, String> =
+            std::collections::HashMap::new();
         for (li, layer) in prog.layers.iter().enumerate() {
             let out = layer.output.clone();
             if fused_clips.contains(&li) {
                 // Clip already executed in hardware by the producing conv's DPU.
                 if let Some(v) = vals.get(&layer.inputs[0]).cloned() {
+                    vals.insert(out, v);
+                    continue;
+                }
+                return None;
+            }
+            if let Some(src_name) = fused_add_src.get(&li).cloned() {
+                // Residual Add already fused into the preceding conv's DPU EW.
+                if let Some(v) = vals.get(&src_name).cloned() {
                     vals.insert(out, v);
                     continue;
                 }
@@ -478,6 +489,56 @@ impl FastPlan {
                     } else {
                         bias.is_some() || fused_clip.is_some()
                     };
+                    // Fuse a following residual Add into the DPU EW stage when
+                    // no activation/clamp sits between the conv and the Add and
+                    // the other Add operand has the same native layout.
+                    // Gated by RSRCNN_EW_ADD: the EW operand surface geometry
+                    // is HW-validated only for a small set of shapes (see
+                    // docs/11), so the default stays on the CPU add.
+                    let mut fused_add: Option<DpuAdd> = None;
+                    let mut fused_add_layer: Option<usize> = None;
+                    let ew_add_enabled = std::env::var("RSRCNN_EW_ADD").is_ok();
+                    if ew_add_enabled && relux.is_none() && !next_clip_unfusible {
+                        if let Some(next) = prog.layers.get(li + 1) {
+                            if let LayerOp::Eltwise { op } = &next.op {
+                                if matches!(op, EltwiseOp::Add) && next.inputs.len() == 2 {
+                                    let other = if next.inputs[0] == out {
+                                        Some(&next.inputs[1])
+                                    } else if next.inputs[1] == out {
+                                        Some(&next.inputs[0])
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(rn) = other {
+                                        if rn != &out {
+                                            if let Some(Val::Native(sr)) = vals.get(rn) {
+                                                if sr.bias.is_none() && sr.clamp.is_none() {
+                                                    let info = src_info(sr, &infos, &add_infos);
+                                                    let (oh, ow, c1, ws) = conv_output_layout(shape);
+                                                    if info.c == shape.out_c
+                                                        && info.h == oh
+                                                        && info.w == ow
+                                                        && info.out_c1 == c1
+                                                        && info.out_ws == ws
+                                                    {
+                                                        let dma = match sr.base {
+                                                            NativeRef::Conv(k) => models[k].out_dma(),
+                                                            NativeRef::Add(k) => add_bufs[k].dma_addr(),
+                                                        };
+                                                        fused_add = Some(DpuAdd {
+                                                            dma,
+                                                            plane_stride_atoms: ws,
+                                                        });
+                                                        fused_add_layer = Some(li + 1);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Zero-copy: read the input straight from the producer
                     // conv's native fp16 output layout (CNA hardware padding
                     // handles spatial convs when needed).
@@ -518,17 +579,23 @@ impl FastPlan {
                             }
                         }
                     }
-                    let model = if do_fuse {
-                        if let Some(ci) = fused_clip {
-                            fused_clips.insert(ci);
+                    let model = if do_fuse || fused_add.is_some() {
+                        if do_fuse {
+                            if let Some(ci) = fused_clip {
+                                fused_clips.insert(ci);
+                            }
                         }
-                        ConvModel::new_fused_direct(
+                        if let Some(ai) = fused_add_layer {
+                            fused_add_src.insert(ai, out.clone());
+                        }
+                        ConvModel::new_fused_direct_add(
                             dev,
                             *shape,
                             weight,
                             bias.as_deref(),
                             relux,
                             direct,
+                            fused_add,
                         )
                         .ok()?
                     } else {

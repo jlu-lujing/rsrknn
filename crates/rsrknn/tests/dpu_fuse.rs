@@ -125,3 +125,73 @@ fn dpu_repeat_and_sequence() {
     check(&dev, mk_pad(24, 14, 14, 16, 1, 0), None, "seq-pw24-16");
     check(&dev, mk_pad(32, 56, 56, 64, 1, 0), Some(6.0), "seq-2tiles-2blk-again");
 }
+
+#[cfg(test)]
+mod ew_add_hw {
+    use super::*;
+    use rsrknn::ops::conv::DpuAdd;
+
+    /// Residual add fused into a conv's DPU EW stage (ERDMA operand).
+    /// HW-validated on RK3588 (t62): correct for one 8-channel-surface task
+    /// whose output fits the validated geometry rules; 7x7 tiles need the
+    /// notch=55 quirk handled in `make_conv2d_regs_fused`.
+    fn check_one(dev: &Device, s: Conv2dShape, name: &str) {
+        let oh = s.out_h();
+        let ow = s.out_w();
+        // Residual: zero-conv output plus a constant per-channel bias.
+        let s_res = Conv2dShape::valid(16, s.in_h, s.in_w, s.out_c, 1, 1);
+        let zero_w = vec![0u16; s_res.weight_len()];
+        let rb: Vec<f32> = (0..s.out_c).map(|c| c as f32 + 0.5).collect();
+        let mut res = ConvModel::new_fused(dev, s_res, &zero_w, Some(&rb), None).unwrap();
+        res.fill_from_nchw_f32(&vec![0.0f32; 16 * s.in_h * s.in_w], s.in_h, s.in_w, None)
+            .unwrap();
+        res.submit(dev).unwrap();
+        let res_out = res.read_out_f32();
+
+        let input32: Vec<f32> = (0..s.in_c * s.in_h * s.in_w)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.15)
+            .collect();
+        let input16: Vec<u16> = input32.iter().map(|&x| from_f32(x)).collect();
+        let weight = pr(s.weight_len(), 0x4321);
+        let bias: Vec<f32> = (0..s.out_c).map(|i| (i as f32 - 12.0) * 0.05).collect();
+        let base = conv2d_f16(dev, s, &input16, &weight).unwrap();
+        let mut want = base.clone();
+        for c in 0..s.out_c {
+            for i in 0..oh * ow {
+                want[c * oh * ow + i] += bias[c] + res_out[c * oh * ow + i];
+            }
+        }
+        let mut m = ConvModel::new_fused_direct_add(
+            dev,
+            s,
+            &weight,
+            Some(&bias),
+            None,
+            None,
+            Some(DpuAdd {
+                dma: res.out_dma(),
+                plane_stride_atoms: res.out_ws(),
+            }),
+        )
+        .unwrap();
+        m.fill_from_nchw_f32(&input32, s.in_h, s.in_w, None).unwrap();
+        m.submit(dev).unwrap();
+        let got = m.read_out_f32();
+        let mut maxd = 0f32;
+        for (a, b) in got.iter().zip(want.iter()) {
+            maxd = maxd.max((a - b).abs());
+        }
+        eprintln!("{name}: max_diff={maxd}");
+        assert!(maxd < 0.05, "{name}: max_diff {maxd}");
+    }
+
+    #[test]
+    fn dpu_fused_add_validated_shapes() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = Device::open_default().unwrap();
+        check_one(&dev, Conv2dShape::valid(32, 8, 8, 32, 1, 1), "ew-add-8x8");
+        check_one(&dev, Conv2dShape::valid(32, 7, 7, 32, 1, 1), "ew-add-7x7");
+        check_one(&dev, Conv2dShape::valid(32, 6, 6, 96, 1, 1), "ew-add-6x6-96c");
+        check_one(&dev, Conv2dShape::valid(32, 8, 16, 32, 1, 1), "ew-add-8x16");
+    }
+}
