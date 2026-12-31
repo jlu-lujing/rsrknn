@@ -108,6 +108,7 @@ pub enum FastCache {
     Unbuilt,
     Unavailable,
     Ready(FastPlan),
+    ReadyI8(Box<crate::int8_plan::Int8Plan>),
 }
 
 impl std::fmt::Debug for FastCache {
@@ -116,6 +117,7 @@ impl std::fmt::Debug for FastCache {
             FastCache::Unbuilt => write!(f, "Unbuilt"),
             FastCache::Unavailable => write!(f, "Unavailable"),
             FastCache::Ready(p) => write!(f, "Ready({p:?})"),
+            FastCache::ReadyI8(p) => write!(f, "ReadyI8(models={})", p.model_count()),
         }
     }
 }

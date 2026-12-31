@@ -64,18 +64,37 @@ impl Buffer {
 
     /// `DRM_IOCTL_RKNPU_MEM_SYNC` for the whole buffer.
     pub fn sync(&self, flags: u32) -> io::Result<()> {
+        self.sync_range(flags, 0, self.size as u64)
+    }
+
+    /// `DRM_IOCTL_RKNPU_MEM_SYNC` for a byte range of the buffer.
+    pub fn sync_range(&self, flags: u32, offset: u64, size: u64) -> io::Result<()> {
         let mut s = RknpuMemSync {
             flags,
             reserved: 0,
             obj_addr: self.obj_addr,
-            offset: 0,
-            size: self.size as u64,
+            offset,
+            size,
         };
         let ret = unsafe { ioctl(self.dev.fd(), DRM_IOCTL_RKNPU_MEM_SYNC, &mut s) };
         if ret < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    pub fn sync_to_device_range(&self, offset: usize, size: usize) -> io::Result<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        self.sync_range(RKNPU_MEM_SYNC_TO_DEVICE, offset as u64, size as u64)
+    }
+
+    pub fn sync_from_device_range(&self, offset: usize, size: usize) -> io::Result<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        self.sync_range(RKNPU_MEM_SYNC_FROM_DEVICE, offset as u64, size as u64)
     }
 
     pub fn sync_to_device(&self) -> io::Result<()> {

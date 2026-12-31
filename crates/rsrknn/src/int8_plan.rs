@@ -1,0 +1,1363 @@
+//! W8A8 int8 fast plan for MobileNetV2-style sequential graphs.
+//!
+//! Calibrates per-layer activation ranges with one generic forward pass,
+//! quantizes conv weights/bias per tensor (symmetric weights), and runs every
+//! conv on the native int8 `ConvI8Model` path with direct int8 layer chaining,
+//! fused ReLU6 (quantization range [0, max] with zp = -128), CPU int8 Add,
+//! int8 GAP (dequantized to f32) and the existing fp16 Gemm classifier.
+//!
+//! Opt-in through `RSRCNN_INT8=1` in `Program::run`, or call
+//! [`Int8Plan::build`] / [`Int8Plan::run`] directly.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+
+use crate::buffer::Buffer;
+use crate::device::Device;
+use crate::half;
+use crate::ioctl::{RKNPU_MEM_CACHEABLE, RKNPU_MEM_IOMMU, RKNPU_MEM_NON_CONTIGUOUS};
+use crate::ops::conv::Conv2dShape;
+use crate::ops::conv_i8::{
+    prepare_chained_i8_job, ChainedI8Job, ConvI8Model, DirectInputI8, I8EwAdd, I8Quant,
+};
+use crate::ops::gemm::GemmModel;
+use crate::program::{LayerOp, Program, Tensor};
+
+#[derive(Debug, Clone, Copy)]
+struct Q {
+    scale: f32,
+    zp: i32,
+}
+
+fn minmax(vals: &[f32]) -> Option<(f32, f32)> {
+    let mut mn = f32::INFINITY;
+    let mut mx = f32::NEG_INFINITY;
+    for &v in vals {
+        if v.is_finite() {
+            mn = mn.min(v);
+            mx = mx.max(v);
+        }
+    }
+    if mn <= mx {
+        Some((mn, mx))
+    } else {
+        None
+    }
+}
+
+fn quant_range(mn: f32, mx: f32) -> Option<Q> {
+    if !mn.is_finite() || !mx.is_finite() || mx <= mn {
+        return None;
+    }
+    let scale = (mx - mn) / 255.0;
+    if !(scale > 0.0) || !scale.is_finite() {
+        return None;
+    }
+    let zp = (-128.0 - mn / scale).round().clamp(-128.0, 127.0) as i32;
+    Some(Q { scale, zp })
+}
+
+fn relu6_q(max: f32) -> Q {
+    Q {
+        scale: max / 255.0,
+        zp: -128,
+    }
+}
+
+fn quantize_weight_perc(w: &[u16], out_c: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
+    let wf: Vec<f32> = w.iter().map(|&x| half::to_f32(x)).collect();
+    let mut scales = vec![1f32; out_c];
+    let mut q = vec![0i8; wf.len()];
+    for oc in 0..out_c {
+        let slice = &wf[oc * k..(oc + 1) * k];
+        let mut max_abs = 0f32;
+        for &x in slice {
+            max_abs = max_abs.max(x.abs());
+        }
+        let scale = if max_abs > 1e-12 { max_abs / 127.0 } else { 1.0 };
+        scales[oc] = scale;
+        let inv = 1.0 / scale;
+        for i in 0..k {
+            q[oc * k + i] = (slice[i] * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+    (q, scales)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Base {
+    Conv(usize),
+    Add(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NativeVal {
+    base: Base,
+    c: usize,
+    h: usize,
+    w: usize,
+    out_ws: usize,
+    c1_alloc: usize,
+    q: Q,
+}
+
+#[derive(Debug, Clone)]
+enum PlanVal {
+    Native(NativeVal),
+    F32 { len: usize },
+}
+
+struct AddBuf {
+    buffer: Buffer,
+    c: usize,
+    out_ws: usize,
+    c1_alloc: usize,
+    q: Q,
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Conv { model: usize, fill: bool, name: String },
+    ConvChain { models: Vec<usize>, job: usize, fill: bool, name: String },
+    Add {
+        a: Base,
+        b: Base,
+        out: usize,
+        c: usize,
+        plane: usize,
+        qa: Q,
+        qb: Q,
+        qout: Q,
+        name: String,
+    },
+    Gap { src: Base, c: usize, h: usize, w: usize, q: Q, name: String },
+    F32Pass,
+    Gemm {
+        model: usize,
+        k: usize,
+        n: usize,
+        bias: Option<Vec<f32>>,
+        alpha: f32,
+        beta: f32,
+    },
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn add_atoms16_neon(
+    a: *const u8,
+    b: *const u8,
+    d: *mut u8,
+    base: usize,
+    plane: usize,
+    ma: f32,
+    mb: f32,
+    cc: f32,
+) {
+    use std::arch::aarch64::*;
+    let vma = vdupq_n_f32(ma);
+    let vmb = vdupq_n_f32(mb);
+    let vcc = vdupq_n_f32(cc);
+    for p in 0..plane {
+        let off = base + p * 16;
+        let va8 = vld1q_u8(a.add(off));
+        let vb8 = vld1q_u8(b.add(off));
+        let va_s8 = vreinterpretq_s8_u8(va8);
+        let vb_s8 = vreinterpretq_s8_u8(vb8);
+        let a_lo = vmovl_s8(vget_low_s8(va_s8));
+        let a_hi = vmovl_s8(vget_high_s8(va_s8));
+        let b_lo = vmovl_s8(vget_low_s8(vb_s8));
+        let b_hi = vmovl_s8(vget_high_s8(vb_s8));
+        let a0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(a_lo)));
+        let a1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(a_lo)));
+        let a2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(a_hi)));
+        let a3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(a_hi)));
+        let b0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(b_lo)));
+        let b1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(b_lo)));
+        let b2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(b_hi)));
+        let b3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(b_hi)));
+        let y0 = vaddq_f32(vaddq_f32(vmulq_f32(a0, vma), vmulq_f32(b0, vmb)), vcc);
+        let y1 = vaddq_f32(vaddq_f32(vmulq_f32(a1, vma), vmulq_f32(b1, vmb)), vcc);
+        let y2 = vaddq_f32(vaddq_f32(vmulq_f32(a2, vma), vmulq_f32(b2, vmb)), vcc);
+        let y3 = vaddq_f32(vaddq_f32(vmulq_f32(a3, vma), vmulq_f32(b3, vmb)), vcc);
+        let i0 = vcvtnq_s32_f32(y0);
+        let i1 = vcvtnq_s32_f32(y1);
+        let i2 = vcvtnq_s32_f32(y2);
+        let i3 = vcvtnq_s32_f32(y3);
+        let p0 = vqmovn_s32(i0);
+        let p1 = vqmovn_s32(i1);
+        let p2 = vqmovn_s32(i2);
+        let p3 = vqmovn_s32(i3);
+        let lo = vqmovn_s16(vcombine_s16(p0, p1));
+        let hi = vqmovn_s16(vcombine_s16(p2, p3));
+        let out = vcombine_s8(lo, hi);
+        vst1q_s8(d.add(off) as *mut i8, out);
+    }
+}
+
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn add_atoms16_i16_neon(
+    a: *const u8,
+    b: *const u8,
+    d: *mut u8,
+    base: usize,
+    plane: usize,
+    qa: i16,
+    qb: i16,
+    kc: i32,
+    shift: u32,
+) {
+    use std::arch::aarch64::*;
+    let vqa = vdup_n_s16(qa);
+    let vqb = vdup_n_s16(qb);
+    let vkc = vdupq_n_s32(kc);
+    let vhalf = vdupq_n_s32(1i32 << (shift - 1));
+    let vshift = vdupq_n_s32(-(shift as i32));
+    for p in 0..plane {
+        let off = base + p * 16;
+        let va = vld1q_s8(a.add(off) as *const i8);
+        let vb = vld1q_s8(b.add(off) as *const i8);
+        let al = vmovl_s8(vget_low_s8(va));
+        let ah = vmovl_s8(vget_high_s8(va));
+        let bl = vmovl_s8(vget_low_s8(vb));
+        let bh = vmovl_s8(vget_high_s8(vb));
+        let r0 = vaddq_s32(
+            vaddq_s32(
+                vmull_s16(vget_low_s16(al), vqa),
+                vmull_s16(vget_low_s16(bl), vqb),
+            ),
+            vkc,
+        );
+        let r1 = vaddq_s32(
+            vaddq_s32(
+                vmull_s16(vget_high_s16(al), vqa),
+                vmull_s16(vget_high_s16(bl), vqb),
+            ),
+            vkc,
+        );
+        let r2 = vaddq_s32(
+            vaddq_s32(
+                vmull_s16(vget_low_s16(ah), vqa),
+                vmull_s16(vget_low_s16(bh), vqb),
+            ),
+            vkc,
+        );
+        let r3 = vaddq_s32(
+            vaddq_s32(
+                vmull_s16(vget_high_s16(ah), vqa),
+                vmull_s16(vget_high_s16(bh), vqb),
+            ),
+            vkc,
+        );
+        let r0 = vshlq_s32(vaddq_s32(r0, vhalf), vshift);
+        let r1 = vshlq_s32(vaddq_s32(r1, vhalf), vshift);
+        let r2 = vshlq_s32(vaddq_s32(r2, vhalf), vshift);
+        let r3 = vshlq_s32(vaddq_s32(r3, vhalf), vshift);
+        let p0 = vqmovn_s32(r0);
+        let p1 = vqmovn_s32(r1);
+        let p2 = vqmovn_s32(r2);
+        let p3 = vqmovn_s32(r3);
+        let lo = vqmovn_s16(vcombine_s16(p0, p1));
+        let hi = vqmovn_s16(vcombine_s16(p2, p3));
+        vst1q_s8(d.add(off) as *mut i8, vcombine_s8(lo, hi));
+    }
+}
+
+fn debug_compare(name: &str, got: &[f32]) {
+    let path = format!("/tmp/mn_ref/{name}.bin");
+    let Ok(bytes) = std::fs::read(&path) else { return };
+    if bytes.len() != got.len() * 4 {
+        eprintln!("dbg {name}: len {} vs got {}", bytes.len() / 4, got.len());
+        return;
+    }
+    let want: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let (mut dot, mut na, mut nb, mut maxd) = (0f64, 0f64, 0f64, 0f32);
+    let (mut gmin, mut gmax, mut wmin, mut wmax) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+    for (a, b) in got.iter().zip(want.iter()) {
+        dot += (*a as f64) * (*b as f64);
+        na += (*a as f64) * (*a as f64);
+        nb += (*b as f64) * (*b as f64);
+        maxd = maxd.max((a - b).abs());
+        gmin = gmin.min(*a); gmax = gmax.max(*a);
+        wmin = wmin.min(*b); wmax = wmax.max(*b);
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+    eprintln!("dbg {name}: cos={cos:.5} maxd={maxd:.4} got=[{gmin:.3},{gmax:.3}] ref=[{wmin:.3},{wmax:.3}]");
+}
+
+pub struct Int8Plan {
+    models: Vec<ConvI8Model>,
+    chain_jobs: Vec<ChainedI8Job>,
+    add_bufs: Vec<AddBuf>,
+    gemms: Vec<GemmModel>,
+    steps: Vec<Step>,
+    input_dims: Vec<usize>,
+    output_dims: Vec<usize>,
+    input_q: Q,
+}
+
+impl Int8Plan {
+    pub fn model_count(&self) -> usize {
+        self.models.len()
+    }
+
+    /// Build an int8 plan for `prog`, calibrating activation ranges using the
+    /// provided input sample. Returns `None` if the graph does not fit the
+    /// supported template.
+    pub fn build(prog: &Program, dev: &Device, calib: &[f32]) -> Option<Int8Plan> {
+        if prog.inputs.len() != 1 || calib.len() != prog.input_dims.iter().product::<usize>() {
+            return None;
+        }
+        let ranges = prog.observe_ranges(dev, calib).ok()?;
+        if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+            eprintln!("int8 ranges: {} entries", ranges.len());
+        }
+        let (imn, imx) = minmax(calib)?;
+        let input_q = quant_range(imn, imx)?;
+
+        // Which Conv outputs are followed immediately by a single-consumer
+        // Clip(0, max)? Those fuse into the conv's int8 output range.
+        let mut clip_after: HashMap<usize, usize> = HashMap::new();
+        for i in 0..prog.layers.len().saturating_sub(1) {
+            let l = &prog.layers[i];
+            let n = &prog.layers[i + 1];
+            if !matches!(l.op, LayerOp::Conv { .. }) {
+                continue;
+            }
+            if let LayerOp::Clip { min, max } = &n.op {
+                if *min == 0.0 && max.is_finite() && *max > 0.0 {
+                    let uses = prog
+                        .layers
+                        .iter()
+                        .filter(|ll| ll.inputs.iter().any(|x| x == &l.output))
+                        .count();
+                    if uses == 1 && n.inputs.len() == 1 && n.inputs[0] == l.output {
+                        clip_after.insert(i, i + 1);
+                    }
+                }
+            }
+        }
+
+        // Pre-plan safe cross-layer chains: a later dense pointwise conv whose
+        // input is directly the previous conv's output only depends on the
+        // same spatial rows. Force all layers in such a chain to one common
+        // single-block row-tile partition so each core's tasks line up.
+        let mut forced_nt: HashMap<usize, usize> = HashMap::new();
+        let mut chains: Vec<Vec<usize>> = Vec::new();
+        let mut forced_single_chains: Vec<Vec<usize>> = Vec::new();
+        let mut forced_single_layers: HashSet<usize> = HashSet::new();
+        {
+            let mut owner: HashMap<String, usize> = HashMap::new();
+            let mut native_shapes: HashMap<String, (usize, usize, usize)> = HashMap::new();
+            let mut fused_add_conv: HashMap<usize, usize> = HashMap::new();
+            let mut conv_prev: HashMap<usize, Option<usize>> = HashMap::new();
+            let mut conv_order: Vec<usize> = Vec::new();
+            let mut open: Vec<usize> = Vec::new();
+            for (li, layer) in prog.layers.iter().enumerate() {
+                if clip_after.values().any(|&ci| ci == li) {
+                    continue;
+                }
+                match &layer.op {
+                    LayerOp::Conv { shape, .. } => {
+                        let out_shape = (shape.out_c, shape.out_h(), shape.out_w());
+                        if !clip_after.contains_key(&li)
+                            && !shape.is_depthwise()
+                            && shape.kh == 1
+                            && shape.kw == 1
+                        {
+                            if let Some(nl) = prog.layers.get(li + 1) {
+                                if let LayerOp::Eltwise { op } = &nl.op {
+                                    if matches!(op, crate::ops::eltwise::EltwiseOp::Add)
+                                        && nl.inputs.len() == 2
+                                        && nl.inputs.iter().any(|x| x == &layer.output)
+                                    {
+                                        let only_this_use = prog.layers.iter().all(|ll| {
+                                            ll.inputs
+                                                .iter()
+                                                .filter(|x| *x == &layer.output)
+                                                .count()
+                                                == 0
+                                                || std::ptr::eq(ll, nl)
+                                        });
+                                        let other = nl
+                                            .inputs
+                                            .iter()
+                                            .find(|x| *x != &layer.output)
+                                            .cloned();
+                                        if only_this_use {
+                                            if let Some(one) = other {
+                                                if native_shapes.get(&one)
+                                                    == Some(&out_shape)
+                                                {
+                                                    fused_add_conv.insert(li + 1, li);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let prev = owner.get(&layer.inputs[0]).copied();
+                        conv_prev.insert(li, prev);
+                        conv_order.push(li);
+                        let linkable = prev
+                            .and_then(|p| match &prog.layers[p].op {
+                                LayerOp::Conv { shape: ps, .. } => Some(ps),
+                                _ => None,
+                            })
+                            .map(|ps| {
+                                !shape.is_depthwise()
+                                    && shape.kh == 1
+                                    && shape.kw == 1
+                                    && shape.groups == 1
+                                    && shape.stride_h == 1
+                                    && shape.stride_w == 1
+                                    && shape.pad_top == 0
+                                    && shape.pad_left == 0
+                                    && shape.pad_bottom == 0
+                                    && shape.pad_right == 0
+                                    && ps.out_h() == shape.out_h()
+                                    && ps.out_w() == shape.out_w()
+                                    && shape.in_h == ps.out_h()
+                                    && shape.in_w == ps.out_w()
+                            })
+                            .unwrap_or(false);
+                        if linkable {
+                            if open.is_empty() {
+                                open.push(prev.unwrap());
+                            }
+                            open.push(li);
+                        } else {
+                            if open.len() >= 2 {
+                                chains.push(std::mem::take(&mut open));
+                            } else {
+                                open.clear();
+                            }
+                            open.push(li);
+                        }
+                        owner.insert(layer.output.clone(), li);
+                        native_shapes.insert(layer.output.clone(), out_shape);
+                        if let Some(&ci) = clip_after.get(&li) {
+                            owner.insert(prog.layers[ci].output.clone(), li);
+                            native_shapes
+                                .insert(prog.layers[ci].output.clone(), out_shape);
+                        }
+                    }
+                    LayerOp::Eltwise { op }
+                        if matches!(op, crate::ops::eltwise::EltwiseOp::Add)
+                            && fused_add_conv.contains_key(&li) =>
+                    {
+                        // Fused residual Add: output aliases its conv's buffer,
+                        // so a following pointwise conv can stay in the chain.
+                        let conv_li = fused_add_conv[&li];
+                        owner.insert(layer.output.clone(), conv_li);
+                        if let Some(sh) =
+                            native_shapes.get(&prog.layers[conv_li].output).copied()
+                        {
+                            native_shapes.insert(layer.output.clone(), sh);
+                        }
+                    }
+                    _ => {
+                        if matches!(layer.op, LayerOp::Eltwise { .. }) {
+                            if let Some(sh) = layer
+                                .inputs
+                                .iter()
+                                .find_map(|n| native_shapes.get(n).copied())
+                            {
+                                native_shapes.insert(layer.output.clone(), sh);
+                            }
+                        }
+                        if open.len() >= 2 {
+                            chains.push(std::mem::take(&mut open));
+                        } else {
+                            open.clear();
+                        }
+                    }
+                }
+            }
+            if open.len() >= 2 {
+                chains.push(open);
+            }
+            // Small-spatial direct chains (the 7x7 tail): chaining them on
+            // one core is safe and removes a dozen job launches; 3-way channel
+            // splitting at 7x7 costs more in launch overhead than compute.
+            let mut single_chains: Vec<Vec<usize>> = Vec::new();
+            let mut single_core_layers: HashSet<usize> = HashSet::new();
+            {
+                let mut run: Vec<usize> = Vec::new();
+                for &li in &conv_order {
+                    let out_h = match &prog.layers[li].op {
+                        LayerOp::Conv { shape, .. } => shape.out_h(),
+                        _ => 0,
+                    };
+                    let small = out_h <= 7;
+                    let linked = run
+                        .last()
+                        .map(|&p| conv_prev.get(&li).copied().flatten() == Some(p))
+                        .unwrap_or(false);
+                    if small && (run.is_empty() || linked) {
+                        run.push(li);
+                    } else {
+                        if run.len() >= 2 {
+                            single_chains.push(std::mem::take(&mut run));
+                        } else {
+                            run.clear();
+                        }
+                        if small {
+                            run.push(li);
+                        }
+                    }
+                }
+                if run.len() >= 2 {
+                    single_chains.push(run);
+                }
+                for g in &single_chains {
+                    for &li in g {
+                        single_core_layers.insert(li);
+                    }
+                }
+            }
+            forced_single_chains.extend(single_chains.iter().cloned());
+            forced_single_layers.extend(single_core_layers.iter().copied());
+            // Find one common row-tile count (multiple of 3) feasible for
+            // every layer of each chain.
+            let mut viable: Vec<Vec<usize>> = Vec::new();
+            for group in chains {
+                if group.iter().any(|li| single_core_layers.contains(li)) {
+                    continue;
+                }
+                let out_h = match &prog.layers[group[0]].op {
+                    LayerOp::Conv { shape, .. } => shape.out_h(),
+                    _ => continue,
+                };
+                let max_nt = (out_h / 4).min(60);
+                let mut chosen = None;
+                if max_nt >= 3 {
+                    'nt: for nt in (3..=max_nt).step_by(3) {
+                        for &li in &group {
+                            match &prog.layers[li].op {
+                                LayerOp::Conv { shape, .. } => {
+                                    if !ConvI8Model::forced_nt_feasible(shape, nt) {
+                                        continue 'nt;
+                                    }
+                                }
+                                _ => continue 'nt,
+                            }
+                        }
+                        chosen = Some(nt);
+                        break;
+                    }
+                }
+                if let Some(nt) = chosen {
+                    for &li in &group {
+                        forced_nt.insert(li, nt);
+                    }
+                    viable.push(group);
+                }
+            }
+            if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                for g in &viable {
+                    eprintln!(
+                        "chain nt={:?} layers={:?}",
+                        g.iter().map(|li| forced_nt.get(li)).collect::<Vec<_>>(),
+                        g
+                    );
+                }
+                for g in &forced_single_chains {
+                    eprintln!("chain single-core layers={:?}", g);
+                }
+            }
+            chains = viable;
+        }
+
+        let mut models: Vec<ConvI8Model> = Vec::new();
+        let mut add_bufs: Vec<AddBuf> = Vec::new();
+        let mut gemms: Vec<GemmModel> = Vec::new();
+        let mut steps: Vec<Step> = Vec::new();
+        let mut vals: HashMap<String, PlanVal> = HashMap::new();
+        let mut fused_clips: HashSet<usize> = HashSet::new();
+        let mut fused_adds: HashSet<usize> = HashSet::new();
+        let mut layer_to_model: HashMap<usize, usize> = HashMap::new();
+        let data_flags = RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU;
+
+        let input_name = prog.input_name.clone();
+        for (li, layer) in prog.layers.iter().enumerate() {
+            if fused_clips.contains(&li) || fused_adds.contains(&li) {
+                continue;
+            }
+            let out = layer.output.clone();
+            if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                eprintln!("int8 build layer {li} out={out} inputs={:?}", layer.inputs);
+            }
+            match &layer.op {
+                LayerOp::Conv { shape, weight, bias } => {
+                    let in_name = &layer.inputs[0];
+                    let (base_opt, fill, in_val_q, in_c, in_h, in_w) =
+                        if in_name == &input_name {
+                            (None, true, input_q, shape.in_c, shape.in_h, shape.in_w)
+                        } else {
+                            match vals.get(in_name)? {
+                                PlanVal::Native(v) => (
+                                    Some(v.base),
+                                    false,
+                                    v.q,
+                                    v.c,
+                                    v.h,
+                                    v.w,
+                                ),
+                                _ => return None,
+                            }
+                        };
+                    if (in_c, in_h, in_w) != (shape.in_c, shape.in_h, shape.in_w) {
+                        return None;
+                    }
+                    // Try to fuse a following residual Add into this dense 1x1
+                    // conv's DPU EW stage. Requires the conv output to be used
+                    // only by that Add, no fused clip, and the other Add input
+                    // already available as a native int8 tensor of the same
+                    // shape. The conv then writes the Add output directly.
+                    let mut ew_fuse: Option<(usize, NativeVal, I8EwAdd)> = None;
+                    if !clip_after.contains_key(&li) && !shape.is_depthwise()
+                        && shape.kh == 1 && shape.kw == 1
+                    {
+                        if let Some(next_layer) = prog.layers.get(li + 1) {
+                            if let LayerOp::Eltwise { op } = &next_layer.op {
+                                if matches!(op, crate::ops::eltwise::EltwiseOp::Add)
+                                    && next_layer.inputs.len() == 2
+                                    && next_layer.inputs.iter().any(|x| x == &out)
+                                {
+                                    let only_this_use = prog.layers.iter().all(|ll| {
+                                        ll.inputs.iter().filter(|x| *x == &out).count()
+                                            == 0
+                                            || (std::ptr::eq(ll, next_layer))
+                                    });
+                                    let other_name = next_layer
+                                        .inputs
+                                        .iter()
+                                        .find(|x| *x != &out)
+                                        .cloned();
+                                    if only_this_use {
+                                        if let Some(one) = other_name {
+                                            if let Some(PlanVal::Native(ov)) = vals.get(&one) {
+                                                if ov.c == shape.out_c
+                                                    && ov.h == shape.out_h()
+                                                    && ov.w == shape.out_w()
+                                                    && ov.out_ws == shape.out_h() * shape.out_w()
+                                                {
+                                                    let (mn, mx) = *ranges.get(&next_layer.output)?;
+                                                    let qadd = quant_range(mn, mx)?;
+                                                    let dma = match ov.base {
+                                                        Base::Conv(i) => models[i].out_dma(),
+                                                        Base::Add(i) => add_bufs[i].buffer.dma_addr(),
+                                                    };
+                                                    let ew = I8EwAdd {
+                                                        dma,
+                                                        plane_stride_atoms: ov.out_ws,
+                                                        skip_zp: ov.q.zp,
+                                                        skip_scale: ov.q.scale,
+                                                    };
+                                                    ew_fuse = Some((li + 1, *ov, ew));
+                                                    let _ = qadd;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let q_out = if let Some((_add_li, _ov, _ew)) = ew_fuse {
+                        let add_layer = &prog.layers[li + 1];
+                        let (mn, mx) = *ranges.get(&add_layer.output)?;
+                        quant_range(mn, mx)?
+                    } else if let Some(&ci) = clip_after.get(&li) {
+                        if let LayerOp::Clip { max, .. } = prog.layers[ci].op {
+                            fused_clips.insert(ci);
+                            // Use the observed post-clip range (scaled to the
+                            // actual calibration max, not the theoretical 6):
+                            // saturation still clamps the low rail at 0.
+                            if let Some(&(mn, mx)) = ranges.get(&prog.layers[ci].output) {
+                                let mx = mx.min(max);
+                                if mx > mn {
+                                    quant_range(mn, mx).unwrap_or_else(|| relu6_q(max))
+                                } else {
+                                    relu6_q(max)
+                                }
+                            } else {
+                                relu6_q(max)
+                            }
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        let (mn, mx) = *ranges.get(&layer.output)?;
+                        quant_range(mn, mx)?
+                    };
+                    let k_per_oc = shape.weight_len() / shape.out_c;
+                    let (wq, w_scales) =
+                        quantize_weight_perc(weight, shape.out_c, k_per_oc);
+                    let bias_q: Vec<i32> = match bias {
+                        Some(b) => (0..shape.out_c)
+                            .map(|oc| {
+                                let x = b.get(oc).copied().unwrap_or(0.0);
+                                let v = (x as f64
+                                    / (in_val_q.scale as f64 * w_scales[oc] as f64))
+                                    .round();
+                                v.clamp(i32::MIN as f64, i32::MAX as f64) as i32
+                            })
+                            .collect(),
+                        None => vec![0i32; shape.out_c],
+                    };
+                    let q = I8Quant {
+                        in_zp: in_val_q.zp,
+                        w_zp: 0,
+                        out_zp: q_out.zp,
+                        in_scale: in_val_q.scale,
+                        w_scale: w_scales[0],
+                        out_scale: q_out.scale,
+                    };
+                    let direct = if let Some(base) = base_opt {
+                        let (dma, ws, planes) = match base {
+                            Base::Conv(i) => {
+                                let m = &models[i];
+                                (m.out_dma(), m.out_ws(), m.out_c1_alloc())
+                            }
+                            Base::Add(i) => {
+                                let b = &add_bufs[i];
+                                (b.buffer.dma_addr(), b.out_ws, b.c1_alloc)
+                            }
+                        };
+                        Some(DirectInputI8 {
+                            dma,
+                            plane_stride_atoms: ws,
+                            planes_avail: planes,
+                        })
+                    } else {
+                        None
+                    };
+                    if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                        eprintln!(
+                            "q {} in=(s={:.5},zp={}) w_s={:.5} out=(s={:.5},zp={}) range={:?} out_shape={}x{}x{} kost={}",
+                            out, in_val_q.scale, in_val_q.zp, w_scales[0], q_out.scale, q_out.zp,
+                            ranges.get(&out), shape.out_c, shape.out_h(), shape.out_w(),
+                            shape.in_c * shape.kh * shape.kw
+                        );
+                    }
+                    let ew_add_opt = ew_fuse.as_ref().map(|x| x.2);
+                    let single_sc = forced_single_layers.contains(&li);
+                    let nt_opt = if single_sc {
+                        None
+                    } else {
+                        forced_nt.get(&li).copied()
+                    };
+                    let model = ConvI8Model::new_with_plan(
+                        dev, shape, &wq, &bias_q, q, Some(&w_scales),
+                        direct, nt_opt, single_sc, ew_add_opt,
+                    )
+                    .or_else(|_| {
+                        ConvI8Model::new_with_plan(
+                            dev, shape, &wq, &bias_q, q, Some(&w_scales),
+                            direct, None, false, ew_add_opt,
+                        )
+                    })
+                    .ok()?;
+                    if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                        let bands: Vec<_> = (0..model.n_tasks())
+                            .map(|j| model.job_band(j))
+                            .collect();
+                        eprintln!(
+                            "model {} {out} shape={}x{}x{}->{} k{} g{} s{} dw={} tasks={} segs={:?} bands={:?}",
+                            models.len(), shape.in_c, shape.in_h, shape.in_w, shape.out_c,
+                            shape.kh, shape.groups, shape.stride_h, shape.is_depthwise(),
+                            model.n_tasks(), [model.seg(0), model.seg(1), model.seg(2)], bands
+                        );
+                    }
+                    let idx = models.len();
+                    let nv = NativeVal {
+                        base: Base::Conv(idx),
+                        c: shape.out_c,
+                        h: model.out_h,
+                        w: model.out_w,
+                        out_ws: model.out_ws(),
+                        c1_alloc: model.out_c1_alloc(),
+                        q: q_out,
+                    };
+                    models.push(model);
+                    layer_to_model.insert(li, idx);
+                    let step_name = if let Some((add_li, _, _)) = ew_fuse {
+                        fused_adds.insert(add_li);
+                        prog.layers[add_li].output.clone()
+                    } else if let Some(&ci) = clip_after.get(&li) {
+                        prog.layers[ci].output.clone()
+                    } else {
+                        out.clone()
+                    };
+                    steps.push(Step::Conv { model: idx, fill, name: step_name });
+                    vals.insert(out.clone(), PlanVal::Native(nv));
+                    if let Some((add_li, _, _)) = ew_fuse {
+                        vals.insert(
+                            prog.layers[add_li].output.clone(),
+                            PlanVal::Native(nv),
+                        );
+                    }
+                    if let Some(&ci) = clip_after.get(&li) {
+                        if ci == li + 1 {
+                            vals.insert(
+                                prog.layers[ci].output.clone(),
+                                PlanVal::Native(nv),
+                            );
+                        }
+                    }
+                }
+                LayerOp::Clip { .. } => return None,
+                LayerOp::Eltwise { op } => {
+                    if !matches!(op, crate::ops::eltwise::EltwiseOp::Add) {
+                        return None;
+                    }
+                    if layer.inputs.len() != 2 {
+                        return None;
+                    }
+                    let a = match vals.get(&layer.inputs[0])? {
+                        PlanVal::Native(v) => *v,
+                        _ => return None,
+                    };
+                    let b = match vals.get(&layer.inputs[1])? {
+                        PlanVal::Native(v) => *v,
+                        _ => return None,
+                    };
+                    if (a.c, a.h, a.w) != (b.c, b.h, b.w) {
+                        return None;
+                    }
+                    let (mn, mx) = *ranges.get(&layer.output)?;
+                    let qout = quant_range(mn, mx)?;
+                    let c = a.c;
+                    let h = a.h;
+                    let w = a.w;
+                    let out_ws = h * w;
+                    let c1_alloc = ((c + 63) / 64 * 64 / 16).max(1);
+                    let mut buffer = dev
+                        .alloc(c1_alloc * out_ws * 16 + 65536, data_flags)
+                        .ok()?;
+                    for x in buffer.as_mut_slice().iter_mut() {
+                        *x = 0;
+                    }
+                    buffer.sync_to_device().ok()?;
+                    let out_idx = add_bufs.len();
+                    add_bufs.push(AddBuf {
+                        buffer,
+                        c,
+                        out_ws,
+                        c1_alloc,
+                        q: qout,
+                    });
+                    steps.push(Step::Add {
+                        a: a.base,
+                        b: b.base,
+                        out: out_idx,
+                        c,
+                        plane: out_ws,
+                        qa: a.q,
+                        qb: b.q,
+                        qout,
+                        name: out.clone(),
+                    });
+                    vals.insert(
+                        out,
+                        PlanVal::Native(NativeVal {
+                            base: Base::Add(out_idx),
+                            c,
+                            h,
+                            w,
+                            out_ws,
+                            c1_alloc,
+                            q: qout,
+                        }),
+                    );
+                }
+                LayerOp::GlobalAveragePool => {
+                    let v = match vals.get(&layer.inputs[0])? {
+                        PlanVal::Native(v) => *v,
+                        _ => return None,
+                    };
+                    steps.push(Step::Gap {
+                        src: v.base,
+                        c: v.c,
+                        h: v.h,
+                        w: v.w,
+                        q: v.q,
+                        name: out.clone(),
+                    });
+                    vals.insert(out, PlanVal::F32 { len: v.c });
+                }
+                LayerOp::Reshape { dims } => {
+                    match vals.get(&layer.inputs[0])? {
+                        PlanVal::F32 { .. } => {}
+                        _ => return None,
+                    }
+                    let len: usize = dims.iter().product();
+                    steps.push(Step::F32Pass);
+                    vals.insert(out, PlanVal::F32 { len });
+                }
+                LayerOp::Gemm {
+                    k,
+                    n,
+                    weight_t,
+                    bias,
+                    alpha,
+                    beta,
+                } => {
+                    match vals.get(&layer.inputs[0])? {
+                        PlanVal::F32 { len } => {
+                            if *len != *k {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                    let gm = GemmModel::new(dev, *n, *k, weight_t).ok()?;
+                    let idx = gemms.len();
+                    gemms.push(gm);
+                    steps.push(Step::Gemm {
+                        model: idx,
+                        k: *k,
+                        n: *n,
+                        bias: bias.clone(),
+                        alpha: *alpha,
+                        beta: *beta,
+                    });
+                    vals.insert(out, PlanVal::F32 { len: *n });
+                }
+                LayerOp::Cpu { kind } => match kind {
+                    crate::program::CpuOp::Identity => {
+                        let v = vals.get(&layer.inputs[0])?.clone();
+                        steps.push(Step::F32Pass);
+                        vals.insert(out, v);
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        // Build combined per-core chained jobs for viable chains where the
+        // forced plans actually produced matching segment/band layouts.
+        let mut chain_jobs: Vec<ChainedI8Job> = Vec::new();
+        let mut chain_first: HashMap<usize, (Vec<usize>, usize)> = HashMap::new();
+        let mut chain_drop: HashSet<usize> = HashSet::new();
+        for group in &chains {
+            let idxs: Vec<usize> = group
+                .iter()
+                .filter_map(|li| layer_to_model.get(li).copied())
+                .collect();
+            if idxs.len() != group.len() || idxs.len() < 2 {
+                continue;
+            }
+            match prepare_chained_i8_job(dev, &mut models, &idxs) {
+                Ok(job) => {
+                    let jidx = chain_jobs.len();
+                    chain_jobs.push(job);
+                    for &mi in &idxs[1..] {
+                        chain_drop.insert(mi);
+                    }
+                    chain_first.insert(idxs[0], (idxs, jidx));
+                }
+                Err(e) => {
+                    if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                        eprintln!("chain skipped: {e}");
+                    }
+                }
+            }
+        }
+        for group in &forced_single_chains {
+            let idxs: Vec<usize> = group
+                .iter()
+                .filter_map(|li| layer_to_model.get(li).copied())
+                .collect();
+            if idxs.len() != group.len() || idxs.len() < 2 {
+                continue;
+            }
+            match prepare_chained_i8_job(dev, &mut models, &idxs) {
+                Ok(job) => {
+                    let jidx = chain_jobs.len();
+                    chain_jobs.push(job);
+                    for &mi in &idxs[1..] {
+                        chain_drop.insert(mi);
+                    }
+                    chain_first.insert(idxs[0], (idxs, jidx));
+                }
+                Err(e) => {
+                    if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                        eprintln!("single chain skipped: {e}");
+                    }
+                }
+            }
+        }
+        if !chain_jobs.is_empty() {
+            let mut new_steps = Vec::with_capacity(steps.len());
+            for st in steps {
+                match st {
+                    Step::Conv { model, fill, name } => {
+                        if let Some((idxs, jidx)) = chain_first.get(&model) {
+                            new_steps.push(Step::ConvChain {
+                                models: idxs.clone(),
+                                job: *jidx,
+                                fill,
+                                name,
+                            });
+                        } else if !chain_drop.contains(&model) {
+                            new_steps.push(Step::Conv { model, fill, name });
+                        }
+                    }
+                    other => new_steps.push(other),
+                }
+            }
+            steps = new_steps;
+        }
+        match vals.get(&prog.output_name)? {
+            PlanVal::F32 { .. } => {}
+            _ => return None,
+        }
+        Some(Int8Plan {
+            models,
+            chain_jobs,
+            add_bufs,
+            gemms,
+            steps,
+            input_dims: prog.input_dims.clone(),
+            output_dims: prog.output_dims.clone(),
+            input_q,
+        })
+    }
+
+    fn sync_base(&self, dev: &Device, base: Base) -> io::Result<()> {
+        let _ = dev;
+        match base {
+            Base::Conv(i) => self.models[i].sync_out_cache(),
+            Base::Add(i) => self.add_bufs[i].buffer.sync_from_device(),
+        }
+    }
+
+    pub fn run(&mut self, dev: &Device, input: &[f32]) -> io::Result<Tensor> {
+        let _ = self.input_q;
+        let timing = std::env::var("RSRCNN_TIMING").as_deref() == Ok("1");
+        let verbose = std::env::var("RSRCNN_TIMING_VERBOSE").is_ok();
+        let t_all = std::time::Instant::now();
+        let (mut t_fill, mut t_submit, mut t_sync, mut t_add, mut t_gap, mut t_gemm) =
+            (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO,
+             std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let mut n_tasks_total = 0usize;
+        let mut f32_buf: Vec<f32> = Vec::new();
+        let debug_dump = std::env::var("RSRCNN_INT8_DUMP").is_ok();
+        let sync_each = std::env::var("RSRCNN_INT8_SYNC_EACH").is_ok();
+        for si in 0..self.steps.len() {
+            let step = self.steps[si].clone();
+            let next_is_compute = matches!(
+                self.steps.get(si + 1),
+                Some(Step::Conv { .. }) | Some(Step::ConvChain { .. })
+            );
+            let block_here = debug_dump || sync_each || !next_is_compute;
+            match step {
+                Step::Conv { model, fill, name } => {
+                    let t0 = std::time::Instant::now();
+                    if fill {
+                        let (h, w) = (self.models[model].in_h, self.models[model].in_w);
+                        self.models[model].fill_from_nchw_f32(input, h, w)?;
+                    }
+                    let t1 = std::time::Instant::now();
+                    if block_here {
+                        self.models[model].submit_with_sync(dev, false)?;
+                    } else {
+                        self.models[model].submit_async(dev)?;
+                    }
+                    let t2 = std::time::Instant::now();
+                    if timing {
+                        t_fill += t1 - t0;
+                        t_submit += t2 - t1;
+                        n_tasks_total += self.models[model].n_tasks();
+                        if verbose {
+                            eprintln!(
+                                "  i8 step {si} {name}: tasks={} fill={:?} submit={:?}",
+                                self.models[model].n_tasks(),
+                                t1 - t0,
+                                t2 - t1
+                            );
+                        }
+                    }
+                    if std::env::var("RSRCNN_INT8_DUMP").is_ok() {
+                        self.models[model].sync_out_cache()?;
+                        let m = &self.models[model];
+                        let qv = m.read_out_nchw_i8();
+                        let q = m.q;
+                        let vals_f: Vec<f32> = qv
+                            .iter()
+                            .map(|&v| (v as f32 - q.out_zp as f32) * q.out_scale)
+                            .collect();
+                        debug_compare(&name, &vals_f);
+                    }
+                }
+                Step::ConvChain { models, job, fill, name } => {
+                    let t0 = std::time::Instant::now();
+                    if fill {
+                        let (h, w) = (
+                            self.models[models[0]].in_h,
+                            self.models[models[0]].in_w,
+                        );
+                        self.models[models[0]]
+                            .fill_from_nchw_f32(input, h, w)?;
+                    }
+                    let t1 = std::time::Instant::now();
+                    if block_here {
+                        self.chain_jobs[job].submit(dev)?;
+                    } else {
+                        self.chain_jobs[job].submit_async(dev)?;
+                    }
+                    let t2 = std::time::Instant::now();
+                    if timing {
+                        t_fill += t1 - t0;
+                        t_submit += t2 - t1;
+                        let nt = self.chain_jobs[job].n_tasks();
+                        n_tasks_total += nt;
+                        if verbose {
+                            eprintln!(
+                                "  i8 chain {name}: models={} tasks={} fill={:?} submit={:?}",
+                                models.len(), nt, t1 - t0, t2 - t1
+                            );
+                        }
+                    }
+                    if std::env::var("RSRCNN_INT8_DUMP").is_ok() {
+                        for &mi in &models {
+                            self.models[mi].sync_out_cache()?;
+                            let m = &self.models[mi];
+                            let qv = m.read_out_nchw_i8();
+                            let q = m.q;
+                            let vals_f: Vec<f32> = qv
+                                .iter()
+                                .map(|&v| (v as f32 - q.out_zp as f32) * q.out_scale)
+                                .collect();
+                            let _ = (&vals_f, m);
+                        }
+                    }
+                }
+                Step::Add {
+                    a,
+                    b,
+                    out,
+                    c,
+                    plane,
+                    qa,
+                    qb,
+                    qout,
+                    name,
+                } => {
+                    let t0 = std::time::Instant::now();
+                    self.sync_base(dev, a)?;
+                    self.sync_base(dev, b)?;
+                    let t1 = std::time::Instant::now();
+                    if timing { t_sync += t1 - t0; }
+                    let a_owned: Option<Vec<u8>> = match a {
+                        Base::Add(i) => Some(self.add_bufs[i].buffer.as_slice().to_vec()),
+                        Base::Conv(_) => None,
+                    };
+                    let b_owned: Option<Vec<u8>> = match b {
+                        Base::Add(i) => Some(self.add_bufs[i].buffer.as_slice().to_vec()),
+                        Base::Conv(_) => None,
+                    };
+                    let raw_a: &[u8] = match a {
+                        Base::Conv(i) => self.models[i].out_raw(),
+                        Base::Add(_) => a_owned.as_deref().unwrap(),
+                    };
+                    let raw_b: &[u8] = match b {
+                        Base::Conv(i) => self.models[i].out_raw(),
+                        Base::Add(_) => b_owned.as_deref().unwrap(),
+                    };
+                    let inv_out = 1.0f32 / qout.scale;
+                    let a_off = qa.zp as f32;
+                    let b_off = qb.zp as f32;
+                    let out_zp = qout.zp as f32;
+                    let ma = qa.scale * inv_out;
+                    let mb = qb.scale * inv_out;
+                    let cc = out_zp - a_off * ma - b_off * mb;
+                    let as_ = qa.scale;
+                    let bs_ = qb.scale;
+                    let c1 = (c + 15) / 16;
+                    // Fixed-point NEON fast path: coefficients in Q14 i16 and a
+                    // matching i32 constant. Falls back to f32 when the scale
+                    // ratio does not fit i16.
+                    #[cfg(target_arch = "aarch64")]
+                    let int_coeffs: Option<(i16, i16, i32, u32)> = {
+                        const S: u32 = 14;
+                        let qa_i = (ma as f64 * (1u32 << S) as f64).round();
+                        let qb_i = (mb as f64 * (1u32 << S) as f64).round();
+                        let kc_i = (cc as f64 * (1u32 << S) as f64).round();
+                        if qa_i.abs() <= 32767.0
+                            && qb_i.abs() <= 32767.0
+                            && kc_i.abs() <= (i32::MAX as f64) / 2.0
+                        {
+                            Some((
+                                qa_i as i16,
+                                qb_i as i16,
+                                kc_i as i32,
+                                S,
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    let ab = &mut self.add_bufs[out];
+                    let dst = ab.buffer.as_mut_slice();
+                    for g in 0..c1 {
+                        let base = g * plane * 16;
+                        #[cfg(target_arch = "aarch64")]
+                        unsafe {
+                            if let Some((nia, nib, kc, sh)) = int_coeffs {
+                                add_atoms16_i16_neon(
+                                    raw_a.as_ptr(),
+                                    raw_b.as_ptr(),
+                                    dst.as_mut_ptr(),
+                                    base,
+                                    plane,
+                                    nia,
+                                    nib,
+                                    kc,
+                                    sh,
+                                );
+                            } else {
+                                add_atoms16_neon(
+                                    raw_a.as_ptr(),
+                                    raw_b.as_ptr(),
+                                    dst.as_mut_ptr(),
+                                    base,
+                                    plane,
+                                    ma,
+                                    mb,
+                                    cc,
+                                );
+                            }
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        for p in 0..plane {
+                            let off = base + p * 16;
+                            let mut o = [0u8; 16];
+                            for lane in 0..16 {
+                                let va = raw_a[off + lane] as i8 as f32;
+                                let vb = raw_b[off + lane] as i8 as f32;
+                                let real = (va - a_off) * as_ + (vb - b_off) * bs_;
+                                let qv = (real * inv_out + out_zp).round();
+                                o[lane] = qv.clamp(-128.0, 127.0) as i8 as u8;
+                            }
+                            dst[off..off + 16].copy_from_slice(&o);
+                        }
+                    }
+                    let loop_end = std::time::Instant::now();
+                    let c1r = (c + 15) / 16;
+                    ab.buffer.sync_to_device_range(0, c1r * plane * 16)?;
+                    if timing { t_add += loop_end - t1; t_sync += loop_end.elapsed(); }
+                    if timing && verbose {
+                        eprintln!("  i8 add {name}: ms={:.3}", (loop_end - t1).as_secs_f64() * 1e3);
+                    }
+                    if std::env::var("RSRCNN_INT8_DUMP").is_ok() {
+                        let mut vf = vec![0f32; c * plane];
+                        for ch in 0..c {
+                            let g = ch / 16;
+                            let lane = ch % 16;
+                            let base = (g * plane) * 16 + lane;
+                            for p in 0..plane {
+                                vf[ch * plane + p] =
+                                    (ab.buffer.as_slice()[base + p * 16] as i8 as f32
+                                        - qout.zp as f32)
+                                        * qout.scale;
+                            }
+                        }
+                        debug_compare(&name, &vf);
+                    }
+                }
+                Step::Gap { src, c, h, w, q, name } => {
+                    let tg0 = std::time::Instant::now();
+                    let ts = std::time::Instant::now();
+                    self.sync_base(dev, src)?;
+                    if timing { t_sync += ts.elapsed(); }
+                    let raw = match src {
+                        Base::Conv(i) => self.models[i].out_raw(),
+                        Base::Add(i) => self.add_bufs[i].buffer.as_slice(),
+                    };
+                    let plane = h * w;
+                    let c1 = (c + 15) / 16;
+                    let mut out = vec![0f32; c];
+                    for g in 0..c1 {
+                        let mut sums = [0i32; 16];
+                        let base = g * plane * 16;
+                        for p in 0..plane {
+                            let off = base + p * 16;
+                            let atom = &raw[off..off + 16];
+                            for lane in 0..16 {
+                                sums[lane] += atom[lane] as i8 as i32;
+                            }
+                        }
+                        let lanes = (c - g * 16).min(16);
+                        let inv = q.scale / plane as f32;
+                        for lane in 0..lanes {
+                            let s = sums[lane] as f32 - q.zp as f32 * plane as f32;
+                            out[g * 16 + lane] = s * inv;
+                        }
+                    }
+                    if std::env::var("RSRCNN_INT8_DUMP").is_ok() {
+                        debug_compare(&name, &out);
+                    }
+                    if timing { t_gap += tg0.elapsed(); }
+                    f32_buf = out;
+                }
+                Step::F32Pass => {}
+                Step::Gemm {
+                    model,
+                    k,
+                    n,
+                    bias,
+                    alpha,
+                    beta,
+                } => {
+                    let tg0 = std::time::Instant::now();
+                    if f32_buf.len() != k {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("int8 plan gemm input {} != k {}", f32_buf.len(), k),
+                        ));
+                    }
+                    let a16: Vec<u16> = f32_buf.iter().map(|&x| half::from_f32(x)).collect();
+                    let mut out = self.gemms[model].run(dev, &a16)?;
+                    for (o, v) in out.iter_mut().enumerate() {
+                        let mut y = *v * alpha;
+                        if let Some(b) = &bias {
+                            y += beta * b[o];
+                        }
+                        *v = y;
+                    }
+                    let _ = n;
+                    if timing { t_gemm += tg0.elapsed(); }
+                    f32_buf = out;
+                }
+            }
+        }
+        if timing {
+            eprintln!(
+                "int8: models={} tasks={} fill={:?} submit={:?} sync={:?} add={:?} gap={:?} gemm={:?} wall={:?}",
+                self.models.len(),
+                n_tasks_total,
+                t_fill,
+                t_submit,
+                t_sync,
+                t_add,
+                t_gap,
+                t_gemm,
+                t_all.elapsed()
+            );
+        }
+        Ok(Tensor {
+            dims: self.output_dims.clone(),
+            data: f32_buf,
+        })
+    }
+}

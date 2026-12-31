@@ -1,7 +1,8 @@
 //! Int8 direct Conv2D (W8A8, on-chip requant) correctness vs the host model.
 
 use rsrknn::ops::conv::Conv2dShape;
-use rsrknn::ops::conv_i8::{conv2d_dw_i8, conv2d_i8, conv2d_i8_with, out_cvt_pair, requant_i8, I8Quant};
+use rsrknn::ops::conv_i8::{conv2d_dw_i8, conv2d_i8, conv2d_i8_with, out_cvt_pair, prepare_chained_i8_job, requant_i8, ConvI8Model, I8EwAdd, I8Quant};
+use rsrknn::ioctl::{RKNPU_MEM_CACHEABLE, RKNPU_MEM_IOMMU, RKNPU_MEM_NON_CONTIGUOUS};
 use rsrknn::Device;
 
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -245,3 +246,219 @@ fn conv_i8_hw_pad_matches_host() {
     }
 }
 
+
+use rsrknn::ops::conv_i8::DirectInputI8;
+
+fn deq_input(_s: &Conv2dShape, x: &[i8], q: &I8Quant) -> Vec<f32> {
+    x.iter()
+        .map(|&v| (v as f32 - q.in_zp as f32) * q.in_scale)
+        .collect()
+}
+
+fn check_model(dev: &Device, s: Conv2dShape, q: I8Quant, name: &str) {
+    let k = s.in_c * s.kh * s.kw;
+    let xq = rand_i8(s.in_c * s.in_h * s.in_w, 0x1234 + k as u64, -70, 70);
+    let weight = rand_i8(s.weight_len(), 0x9e37 + s.out_c as u64, -60, 60);
+    let bias = rand_i32(s.out_c, 0xabcd + s.in_h as u64, -4000, 4000);
+    let want = host_model(&s, &xq, &weight, &bias, &q);
+    let xf = deq_input(&s, &xq, &q);
+    let mut m = ConvI8Model::new(dev, &s, &weight, &bias, q, None).expect("model new");
+    m.fill_from_nchw_f32(&xf, s.in_h, s.in_w).expect("fill");
+    m.submit(dev).expect("submit");
+    let got = m.read_out_nchw_i8();
+    let bad = got.iter().zip(want.iter()).filter(|(g, w)| g != w).count();
+    println!(
+        "{name}: tasks={} bad={bad} out_c1_alloc={} out_ws={}",
+        m.n_tasks(), m.out_c1_alloc, m.out_ws
+    );
+    assert_eq!(bad, 0, "{name}: {bad} mismatches");
+}
+
+#[test]
+fn conv_i8_model_matches_host() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().unwrap();
+    let scale = |k: f64| (60.0 / (k.sqrt() * 3364.0)) as f32;
+    // Tiny single task
+    check_model(&dev, mk(64, 10, 12, 64, 3, 1, 1), q(23, 0, 5, scale(64.0 * 9.0)), "m-k3p1");
+    // 56x56 row-tiled 3-core single block (24 channels padded to 32)
+    check_model(&dev, mk(144, 56, 56, 24, 1, 1, 0), q(7, 0, -128, scale(144.0)), "m-56x56-24");
+    // 7x7 channel blocks (960 -> 2 blocks of 480)
+    check_model(&dev, mk(160, 7, 7, 960, 1, 1, 0), q(3, 0, -20, scale(160.0)), "m-960");
+    // 7x7 1280 channels -> 4 blocks -> 3-core
+    check_model(&dev, mk(320, 7, 7, 1280, 1, 1, 0), q(3, 0, -20, scale(320.0)), "m-1280");
+    // Depthwise chunked 96 -> 64 + 32 (padded 64)
+    let dw96 = Conv2dShape { groups: 96, ..mk(96, 56, 56, 96, 3, 1, 1) };
+    check_model(&dev, dw96, q(7, 0, -20, scale(9.0)), "m-dw96");
+    // Depthwise 112x112 row-tiled (3-core)
+    let dw32 = Conv2dShape { groups: 32, ..mk(32, 112, 112, 32, 3, 1, 1) };
+    check_model(&dev, dw32, q(0, 0, -128, scale(9.0)), "m-dw32-112");
+    // Dense compact k3 with padded-to-16 input and real output channels
+    check_model(&dev, mk(3, 64, 64, 32, 3, 2, 1), q(0, 0, -128, scale(3.0 * 9.0)), "m-stem3");
+    // Dense compact k1/k3 with padded-to-16 input, real output rows and
+    // the 3-plane tail padding workaround.
+    check_model(&dev, mk(40, 12, 12, 32, 1, 1, 0), q(7, 0, -9, scale(40.0)), "m-k1-ic40");
+    check_model(&dev, mk(112, 12, 12, 32, 1, 1, 0), q(7, 0, -9, scale(112.0)), "m-k1-ic112");
+    check_model(&dev, mk(40, 12, 12, 48, 3, 1, 1), q(7, 0, -9, scale(40.0 * 9.0)), "m-k3-ic40-oc48");
+    let dw48 = Conv2dShape { groups: 48, ..mk(48, 12, 12, 48, 3, 1, 1) };
+    check_model(&dev, dw48, q(7, 0, -20, scale(9.0)), "m-dw48");
+    let dw112 = Conv2dShape { groups: 112, ..mk(112, 12, 12, 112, 3, 1, 1) };
+    check_model(&dev, dw112, q(7, 0, -20, scale(9.0)), "m-dw112");
+    // Depthwise 14x14x576 whole plane fits chunks of 576?
+    let dw576 = Conv2dShape { groups: 576, ..mk(576, 14, 14, 576, 3, 1, 1) };
+    check_model(&dev, dw576, q(0, 0, -128, scale(9.0)), "m-dw576");
+}
+
+#[test]
+fn conv_i8_model_direct_chain() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().unwrap();
+    let scale = |k: f64| (60.0 / (k.sqrt() * 3364.0)) as f32;
+    let s1 = mk(64, 14, 14, 32, 1, 1, 0);
+    let s2 = mk(32, 14, 14, 64, 3, 1, 1);
+    let q1 = q(7, 0, -128, scale(64.0));
+    let q2 = q(-2, 0, -10, scale(32.0 * 9.0));
+    let w1 = rand_i8(s1.weight_len(), 0x1111, -60, 60);
+    let b1 = rand_i32(s1.out_c, 0x2222, -3000, 3000);
+    let w2 = rand_i8(s2.weight_len(), 0x3333, -60, 60);
+    let b2 = rand_i32(s2.out_c, 0x4444, -3000, 3000);
+    let xq = rand_i8(s1.in_c * s1.in_h * s1.in_w, 0x5555, -70, 70);
+    let xf = deq_input(&s1, &xq, &q1);
+    let want1 = host_model(&s1, &xq, &w1, &b1, &q1);
+    let want2 = host_model(&s2, &want1, &w2, &b2, &q2);
+    let mut m1 = ConvI8Model::new(&dev, &s1, &w1, &b1, q1, None).unwrap();
+    m1.fill_from_nchw_f32(&xf, s1.in_h, s1.in_w).unwrap();
+    m1.submit_with_sync(&dev, false).unwrap();
+    let direct = DirectInputI8 {
+        dma: m1.out_dma(),
+        plane_stride_atoms: m1.out_ws(),
+        planes_avail: m1.out_c1_alloc(),
+    };
+    let m2 = ConvI8Model::new(&dev, &s2, &w2, &b2, q2, Some(direct)).unwrap();
+    m2.submit_with_sync(&dev, true).unwrap();
+    let got2 = m2.read_out_nchw_i8();
+    let bad = got2.iter().zip(want2.iter()).filter(|(g, w)| g != w).count();
+    println!("direct chain bad={bad}");
+    assert_eq!(bad, 0);
+}
+
+#[test]
+fn conv_i8_chained_models_one_submit() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().unwrap();
+    let scale = |k: f64| (60.0 / (k.sqrt() * 3364.0)) as f32;
+    // Both layers pointwise with identical 3-way row bands: layer 2 only
+    // reads rows produced on the same core by layer 1 (no cross-core halo).
+    let s1 = mk(64, 12, 12, 64, 1, 1, 0);
+    let s2 = mk(64, 12, 12, 64, 1, 1, 0);
+    let q1 = q(7, 0, -20, scale(64.0));
+    let q2 = q(-5, 0, 13, scale(64.0));
+    let w1 = rand_i8(s1.weight_len(), 0x1111, -60, 60);
+    let b1 = rand_i32(s1.out_c, 0x2222, -3000, 3000);
+    let w2 = rand_i8(s2.weight_len(), 0x3333, -60, 60);
+    let b2 = rand_i32(s2.out_c, 0x4444, -3000, 3000);
+    let xq = rand_i8(s1.in_c * s1.in_h * s1.in_w, 0x5555, -70, 70);
+    let xf = deq_input(&s1, &xq, &q1);
+    let want1 = host_model(&s1, &xq, &w1, &b1, &q1);
+    let want2 = host_model(&s2, &want1, &w2, &b2, &q2);
+    let mut m1 = ConvI8Model::new_with_plan(
+        &dev, &s1, &w1, &b1, q1, None, None, Some(3), false, None,
+    )
+    .unwrap();
+    let d = DirectInputI8 {
+        dma: m1.out_dma(),
+        plane_stride_atoms: m1.out_ws(),
+        planes_avail: m1.out_c1_alloc(),
+    };
+    let m2 = ConvI8Model::new_with_plan(
+        &dev, &s2, &w2, &b2, q2, None, Some(d), Some(3), false, None,
+    )
+    .unwrap();
+    m1.fill_from_nchw_f32(&xf, s1.in_h, s1.in_w).unwrap();
+    let mut ms = vec![m1, m2];
+    let job = prepare_chained_i8_job(&dev, &mut ms, &[0, 1]).unwrap();
+    job.submit(&dev).unwrap();
+    ms[1].sync_out_cache().unwrap();
+    let got2 = ms[1].read_out_nchw_i8();
+    let bad = got2.iter().zip(want2.iter()).filter(|(g, w)| g != w).count();
+    println!("safe chained bad={bad}");
+    assert_eq!(bad, 0);
+}
+
+#[test]
+fn conv_i8_ew_add_matches_host() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().unwrap();
+    let s = mk(32, 14, 14, 32, 1, 1, 0);
+    let q = I8Quant {
+        in_zp: 7,
+        w_zp: 0,
+        out_zp: -5,
+        in_scale: 0.01,
+        w_scale: 0.1,
+        out_scale: 1.0,
+    };
+    let skip_zp = -9i32;
+    let skip_scale = 0.5f32;
+    let weight = rand_i8(s.weight_len(), 0x1111, -60, 60);
+    let bias = rand_i32(s.out_c, 0x2222, -3000, 3000);
+    let xq = rand_i8(s.in_c * s.in_h * s.in_w, 0x3333, -70, 70);
+    let skipq = rand_i8(s.out_c * s.out_h() * s.out_w(), 0x4444, -70, 70);
+    let h = s.out_h();
+    let w = s.out_w();
+    let planes = (s.out_c + 15) / 16;
+    let mut sbuf = dev
+        .alloc(
+            planes * h * w * 16,
+            RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU,
+        )
+        .unwrap();
+    for x in sbuf.as_mut_slice().iter_mut() {
+        *x = 0;
+    }
+    for c in 0..s.out_c {
+        for p in 0..h * w {
+            let v = skipq[c * h * w + p] as u8;
+            let off = ((c / 16) * h * w + p) * 16 + (c % 16);
+            sbuf.as_mut_slice()[off] = v;
+        }
+    }
+    sbuf.sync_to_device().unwrap();
+    let ew = I8EwAdd {
+        dma: sbuf.dma_addr(),
+        plane_stride_atoms: h * w,
+        skip_zp,
+        skip_scale,
+    };
+    let mut model = ConvI8Model::new_with_scales_ew(
+        &dev, &s, &weight, &bias, q, None, None, Some(ew),
+    )
+    .unwrap();
+    let xf = deq_input(&s, &xq, &q);
+    model.fill_from_nchw_f32(&xf, s.in_h, s.in_w).unwrap();
+    model.submit_with_sync(&dev, true).unwrap();
+    let got = model.read_out_nchw_i8();
+    let mut bad = 0usize;
+    for oc in 0..s.out_c {
+        for oy in 0..h {
+            for ox in 0..w {
+                let mut acc = bias[oc] as i64;
+                for ic in 0..s.in_c {
+                    let xv = xq[(ic * s.in_h + oy) * s.in_w + ox] as i64 - q.in_zp as i64;
+                    acc += xv * weight[oc * s.in_c + ic] as i64;
+                }
+                let sv = skipq[(oc * h + oy) * w + ox] as i64 - skip_zp as i64;
+                let real = acc as f64 * (q.in_scale * q.w_scale) as f64
+                    + sv as f64 * skip_scale as f64;
+                let ideal = (real / q.out_scale as f64 + q.out_zp as f64)
+                    .round()
+                    .clamp(-128.0, 127.0) as i8;
+                if got[(oc * h + oy) * w + ox] != ideal {
+                    bad += 1;
+                }
+            }
+        }
+    }
+    println!("ew add bad={bad}");
+    assert_eq!(bad, 0);
+}

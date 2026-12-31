@@ -1038,13 +1038,30 @@ impl Program {
         if self.inputs.len() == 1 {
             let mut cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(*cache, crate::fast::FastCache::Unbuilt) {
-                match crate::fast::FastPlan::build(self, dev) {
-                    Some(p) => *cache = crate::fast::FastCache::Ready(p),
-                    None => *cache = crate::fast::FastCache::Unavailable,
+                let mut built_i8 = false;
+                if std::env::var("RSRCNN_INT8").as_deref() == Ok("1") {
+                    if let Some(p) =
+                        crate::int8_plan::Int8Plan::build(self, dev, &input.data)
+                    {
+                        *cache = crate::fast::FastCache::ReadyI8(Box::new(p));
+                        built_i8 = true;
+                    }
+                }
+                if !built_i8 {
+                    match crate::fast::FastPlan::build(self, dev) {
+                        Some(p) => *cache = crate::fast::FastCache::Ready(p),
+                        None => *cache = crate::fast::FastCache::Unavailable,
+                    }
                 }
             }
-            if let crate::fast::FastCache::Ready(plan) = &mut *cache {
-                return plan.run(dev, &input.data);
+            match &mut *cache {
+                crate::fast::FastCache::Ready(plan) => {
+                    return plan.run(dev, &input.data);
+                }
+                crate::fast::FastCache::ReadyI8(plan) => {
+                    return plan.run(dev, &input.data);
+                }
+                _ => {}
             }
         }
         // Fast plan unavailable: run generically. Note: go straight to
@@ -1082,6 +1099,42 @@ impl Program {
         let mut map = HashMap::new();
         map.insert(self.input_name.clone(), input.clone());
         self.run_observed_map(dev, &map, observe)
+    }
+
+    /// Run the generic (non-fast) executor and collect per-layer output min/max
+    /// ranges for int8 calibration.
+    pub(crate) fn observe_ranges(
+        &self,
+        dev: &Device,
+        input: &[f32],
+    ) -> io::Result<HashMap<String, (f32, f32)>> {
+        let mut map = HashMap::new();
+        map.insert(
+            self.input_name.clone(),
+            Tensor {
+                dims: self.input_dims.clone(),
+                data: input.to_vec(),
+            },
+        );
+        let mut ranges: HashMap<String, (f32, f32)> = HashMap::new();
+        self.run_observed_map(dev, &map, |_, layer, t| {
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            for &v in &t.data {
+                if v.is_finite() {
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+            }
+            if mn <= mx {
+                ranges.insert(layer.output.clone(), (mn, mx));
+            }
+        })?;
+        Ok(ranges)
     }
 
     /// Like [`run`](Self::run) but calls `observe` after every layer with the

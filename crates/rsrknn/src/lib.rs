@@ -7,6 +7,7 @@
 
 pub mod half;
 pub mod fast;
+pub mod int8_plan;
 pub mod ioctl;
 pub mod onnx;
 pub mod ops;
