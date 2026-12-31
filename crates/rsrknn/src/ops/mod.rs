@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use crate::device::Device;
 
 pub mod conv;
+pub mod conv_i8;
 pub mod eltwise;
 pub mod gemm;
 pub mod pool;
