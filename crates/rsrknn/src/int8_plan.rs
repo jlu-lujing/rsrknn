@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::Arc;
 
 use crate::buffer::Buffer;
 use crate::device::Device;
@@ -162,8 +163,8 @@ struct AddBuf {
 
 #[derive(Debug, Clone)]
 enum Step {
-    Conv { model: usize, fill: bool, name: String },
-    ConvChain { models: Vec<usize>, job: usize, fill: bool, name: String },
+    Conv { model: usize, fill: bool, name: Arc<str> },
+    ConvChain { models: Arc<[usize]>, job: usize, fill: bool, name: Arc<str> },
     Add {
         a: Base,
         b: Base,
@@ -173,9 +174,9 @@ enum Step {
         qa: Q,
         qb: Q,
         qout: Q,
-        name: String,
+        name: Arc<str>,
     },
-    Gap { src: Base, c: usize, h: usize, w: usize, q: Q, name: String },
+    Gap { src: Base, c: usize, h: usize, w: usize, q: Q, name: Arc<str> },
     F32Pass,
     Gemm {
         model: usize,
@@ -351,6 +352,7 @@ pub struct Int8Plan {
     input_dims: Vec<usize>,
     output_dims: Vec<usize>,
     input_q: Q,
+    gap_scratch: Vec<f32>,
 }
 
 impl Int8Plan {
@@ -1322,7 +1324,7 @@ impl Int8Plan {
                     } else {
                         out.clone()
                     };
-                    steps.push(Step::Conv { model: idx, fill, name: step_name });
+                    steps.push(Step::Conv { model: idx, fill, name: Arc::from(step_name) });
                     vals.insert(out.clone(), PlanVal::Native(nv));
                     if let Some((add_li, _, _)) = ew_fuse {
                         vals.insert(
@@ -1389,7 +1391,7 @@ impl Int8Plan {
                         qa: a.q,
                         qb: b.q,
                         qout,
-                        name: out.clone(),
+                        name: Arc::from(out.as_str()),
                     });
                     vals.insert(
                         out,
@@ -1415,7 +1417,7 @@ impl Int8Plan {
                         h: v.h,
                         w: v.w,
                         q: v.q,
-                        name: out.clone(),
+                        name: Arc::from(out.as_str()),
                     });
                     vals.insert(out, PlanVal::F32 { len: v.c });
                 }
@@ -1660,7 +1662,7 @@ impl Int8Plan {
                     Step::Conv { model, fill, name } => {
                         if let Some((idxs, jidx)) = chain_first.get(&model) {
                             new_steps.push(Step::ConvChain {
-                                models: idxs.clone(),
+                                models: Arc::from(idxs.as_slice()),
                                 job: *jidx,
                                 fill,
                                 name,
@@ -1688,6 +1690,7 @@ impl Int8Plan {
             input_dims: prog.input_dims.clone(),
             output_dims: prog.output_dims.clone(),
             input_q,
+            gap_scratch: Vec::new(),
         })
     }
 
@@ -1745,7 +1748,7 @@ impl Int8Plan {
                             );
                         }
                     }
-                    if std::env::var("RSRCNN_INT8_DUMP").is_ok() {
+                    if debug_dump {
                         self.models[model].sync_out_cache()?;
                         let m = &self.models[model];
                         let qv = m.read_out_nchw_i8();
@@ -1786,8 +1789,8 @@ impl Int8Plan {
                             );
                         }
                     }
-                    if std::env::var("RSRCNN_INT8_DUMP").is_ok() {
-                        for &mi in &models {
+                    if debug_dump {
+                        for &mi in models.iter() {
                             self.models[mi].sync_out_cache()?;
                             let m = &self.models[mi];
                             let qv = m.read_out_nchw_i8();
@@ -1917,7 +1920,7 @@ impl Int8Plan {
                     if timing && verbose {
                         eprintln!("  i8 add {name}: ms={:.3}", (loop_end - t1).as_secs_f64() * 1e3);
                     }
-                    if std::env::var("RSRCNN_INT8_DUMP").is_ok() {
+                    if debug_dump {
                         let mut vf = vec![0f32; c * plane];
                         for ch in 0..c {
                             let g = ch / 16;
@@ -1944,7 +1947,9 @@ impl Int8Plan {
                     };
                     let plane = h * w;
                     let c1 = (c + 15) / 16;
-                    let mut out = vec![0f32; c];
+                    let mut out = std::mem::take(&mut self.gap_scratch);
+                    out.clear();
+                    out.resize(c, 0.0);
                     let inv = q.scale / plane as f32;
                     let zp_f = q.zp as f32 * plane as f32;
                     for g in 0..c1 {
@@ -2045,11 +2050,12 @@ impl Int8Plan {
                             out[g * 16 + lane] = s * inv;
                         }
                     }
-                    if std::env::var("RSRCNN_INT8_DUMP").is_ok() {
+                    if debug_dump {
                         debug_compare(&name, &out);
                     }
                     if timing { t_gap += tg0.elapsed(); }
-                    f32_buf = out;
+                    let old = std::mem::replace(&mut f32_buf, out);
+                    self.gap_scratch = old;
                 }
                 Step::F32Pass => {}
                 Step::GemmI8 {
@@ -2081,7 +2087,7 @@ impl Int8Plan {
                     if timing {
                         t_gemm += tg0.elapsed();
                     }
-                    f32_buf = out;
+                    self.gap_scratch = std::mem::replace(&mut f32_buf, out);
                 }
                 Step::Gemm {
                     model,
@@ -2109,7 +2115,7 @@ impl Int8Plan {
                     }
                     let _ = n;
                     if timing { t_gemm += tg0.elapsed(); }
-                    f32_buf = out;
+                    self.gap_scratch = std::mem::replace(&mut f32_buf, out);
                 }
             }
         }
