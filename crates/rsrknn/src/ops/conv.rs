@@ -910,8 +910,9 @@ pub fn make_conv2d_regs_fused(
         }
         if ep.add.is_some() {
             // EW ALU = fp16 per-pixel add of the conv result with the ERDMA
-            // operand: EW_CFG = EW_DATA_MODE(1) | EDATA_SIZE(2) |
-            // EW_ALU_ALGO(ADD=2) | EW_RELU_BYPASS | EW_LUT_BYPASS | EW_OP_SRC.
+            // operand. EW_CFG = EW_DATA_MODE(1) | EDATA_SIZE(2) |
+            // EW_ALU_ALGO(ADD=2) | EW_RELU_BYPASS | EW_OP_CVT_BYPASS |
+            // EW_LUT_BYPASS | EW_OP_SRC.
             patch_reg(&mut regs, T_DPU, DPU_EW_CFG, 0x1082_02c0);
             patch_reg(&mut regs, T_DPU, 0x4074, 0); // EW_CVT_OFFSET
             patch_reg(&mut regs, T_DPU, 0x407c, 0); // EW_RELUX_CMP
