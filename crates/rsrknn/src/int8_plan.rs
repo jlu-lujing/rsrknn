@@ -1864,32 +1864,92 @@ impl Int8Plan {
                     let plane = h * w;
                     let c1 = (c + 15) / 16;
                     let mut out = vec![0f32; c];
+                    let inv = q.scale / plane as f32;
+                    let zp_f = q.zp as f32 * plane as f32;
                     for g in 0..c1 {
-                        let mut sums = [0i32; 16];
+                        let lanes = (c - g * 16).min(16);
                         let base = g * plane * 16;
+                        let mut sums = [0i32; 16];
                         #[cfg(target_arch = "aarch64")]
                         let used_neon = plane <= 250 && unsafe {
                             use std::arch::aarch64::*;
-                            let mut acc_lo = vdupq_n_s16(0);
-                            let mut acc_hi = vdupq_n_s16(0);
+                            let mut al0 = vdupq_n_s16(0);
+                            let mut ah0 = vdupq_n_s16(0);
+                            let mut al1 = vdupq_n_s16(0);
+                            let mut ah1 = vdupq_n_s16(0);
+                            let mut al2 = vdupq_n_s16(0);
+                            let mut ah2 = vdupq_n_s16(0);
+                            let mut al3 = vdupq_n_s16(0);
+                            let mut ah3 = vdupq_n_s16(0);
+                            let ptr = raw.as_ptr();
                             let mut p = 0usize;
+                            while p + 4 <= plane {
+                                let v0 = vld1q_s8(
+                                    ptr.add(base + p * 16) as *const i8);
+                                let v1 = vld1q_s8(
+                                    ptr.add(base + (p + 1) * 16) as *const i8);
+                                let v2 = vld1q_s8(
+                                    ptr.add(base + (p + 2) * 16) as *const i8);
+                                let v3 = vld1q_s8(
+                                    ptr.add(base + (p + 3) * 16) as *const i8);
+                                al0 = vaddw_s8(al0, vget_low_s8(v0));
+                                ah0 = vaddw_s8(ah0, vget_high_s8(v0));
+                                al1 = vaddw_s8(al1, vget_low_s8(v1));
+                                ah1 = vaddw_s8(ah1, vget_high_s8(v1));
+                                al2 = vaddw_s8(al2, vget_low_s8(v2));
+                                ah2 = vaddw_s8(ah2, vget_high_s8(v2));
+                                al3 = vaddw_s8(al3, vget_low_s8(v3));
+                                ah3 = vaddw_s8(ah3, vget_high_s8(v3));
+                                p += 4;
+                            }
                             while p < plane {
-                                let off = base + p * 16;
-                                let v = vld1q_s8(raw.as_ptr().add(off) as *const i8);
-                                acc_lo = vaddw_s8(acc_lo, vget_low_s8(v));
-                                acc_hi = vaddw_s8(acc_hi, vget_high_s8(v));
+                                let v = vld1q_s8(
+                                    ptr.add(base + p * 16) as *const i8);
+                                al0 = vaddw_s8(al0, vget_low_s8(v));
+                                ah0 = vaddw_s8(ah0, vget_high_s8(v));
                                 p += 1;
                             }
-                            let mut tmp = [0i16; 16];
-                            vst1q_s16(tmp.as_mut_ptr(), acc_lo);
-                            vst1q_s16(tmp.as_mut_ptr().add(8), acc_hi);
-                            for i in 0..16 {
-                                sums[i] = tmp[i] as i32;
+                            let slo = vaddq_s16(
+                                vaddq_s16(al0, al1),
+                                vaddq_s16(al2, al3),
+                            );
+                            let shi = vaddq_s16(
+                                vaddq_s16(ah0, ah1),
+                                vaddq_s16(ah2, ah3),
+                            );
+                            if lanes == 16 {
+                                let vz = vdupq_n_f32(zp_f);
+                                let vs = vdupq_n_f32(inv);
+                                let op = out.as_mut_ptr().add(g * 16);
+                                let cvt = |v16: std::arch::aarch64::int16x8_t,
+                                           hi: bool|
+                                 -> std::arch::aarch64::float32x4_t {
+                                    let v32 = if hi {
+                                        vmovl_s16(vget_high_s16(v16))
+                                    } else {
+                                        vmovl_s16(vget_low_s16(v16))
+                                    };
+                                    vmulq_f32(vsubq_f32(vcvtq_f32_s32(v32), vz), vs)
+                                };
+                                vst1q_f32(op, cvt(slo, false));
+                                vst1q_f32(op.add(4), cvt(slo, true));
+                                vst1q_f32(op.add(8), cvt(shi, false));
+                                vst1q_f32(op.add(12), cvt(shi, true));
+                            } else {
+                                let mut tmp = [0i16; 16];
+                                vst1q_s16(tmp.as_mut_ptr(), slo);
+                                vst1q_s16(tmp.as_mut_ptr().add(8), shi);
+                                for i in 0..lanes {
+                                    sums[i] = tmp[i] as i32;
+                                }
                             }
                             true
                         };
                         #[cfg(not(target_arch = "aarch64"))]
                         let used_neon = false;
+                        if used_neon && lanes == 16 {
+                            continue;
+                        }
                         if !used_neon {
                             for p in 0..plane {
                                 let off = base + p * 16;
@@ -1899,10 +1959,8 @@ impl Int8Plan {
                                 }
                             }
                         }
-                        let lanes = (c - g * 16).min(16);
-                        let inv = q.scale / plane as f32;
                         for lane in 0..lanes {
-                            let s = sums[lane] as f32 - q.zp as f32 * plane as f32;
+                            let s = sums[lane] as f32 - zp_f;
                             out[g * 16 + lane] = s * inv;
                         }
                     }

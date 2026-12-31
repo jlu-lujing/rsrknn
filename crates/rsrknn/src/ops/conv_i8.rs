@@ -2821,12 +2821,25 @@ impl ConvI8Model {
                                     vzp, vld1q_f32(sp.add(8)), vinv));
                                 let y3 = vcvtnq_s32_f32(vfmaq_f32(
                                     vzp, vld1q_f32(sp.add(12)), vinv));
-                                let lo = vqmovn_s16(vcombine_s16(
-                                    vqmovn_s32(y0), vqmovn_s32(y1)));
-                                let hi = vqmovn_s16(vcombine_s16(
-                                    vqmovn_s32(y2), vqmovn_s32(y3)));
-                                vreinterpretq_u8_s8(vcombine_s8(lo, hi))
+                                let t01 = vqmovn_high_s32(vqmovn_s32(y0), y1);
+                                let t23 = vqmovn_high_s32(vqmovn_s32(y2), y3);
+                                let lo = vqmovn_s16(t01);
+                                vreinterpretq_u8_s8(vqmovn_high_s16(lo, t23))
                             }};
+                        }
+                        while p + 32 <= plane {
+                            let rv0 = pack16!(s0, p);
+                            let gv0 = pack16!(s1, p);
+                            let bv0 = pack16!(s2, p);
+                            vst3q_u8(base_ptr.add(p * 3), uint8x16x3_t(rv0, gv0, bv0));
+                            let rv1 = pack16!(s0, p + 16);
+                            let gv1 = pack16!(s1, p + 16);
+                            let bv1 = pack16!(s2, p + 16);
+                            vst3q_u8(
+                                base_ptr.add((p + 16) * 3),
+                                uint8x16x3_t(rv1, gv1, bv1),
+                            );
+                            p += 32;
                         }
                         while p + 16 <= plane {
                             let rv = pack16!(s0, p);
