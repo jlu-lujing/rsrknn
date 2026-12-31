@@ -2374,7 +2374,18 @@ impl ConvI8Model {
             } else {
                 (in_icp / 16) * in_h * in_w * 16
             };
-            let mut b = dev.alloc(ibytes + 65536, data_flags)?;
+            // The input BO is written by the CPU and synced once per run; a
+            // contiguous allocation makes the sync range cheaper (the NPU
+            // reads it back with the stem). Fall back to the page-backed
+            // allocation if a contiguous chunk is unavailable.
+            let in_flags = if std::env::var("RSRCNN_I8_INPUT_CONTIG").as_deref() == Ok("0") {
+                data_flags
+            } else {
+                RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU
+            };
+            let mut b = dev
+                .alloc(ibytes + 65536, in_flags)
+                .or_else(|_| dev.alloc(ibytes + 65536, data_flags))?;
             for x in b.as_mut_slice().iter_mut() {
                 *x = 0;
             }
