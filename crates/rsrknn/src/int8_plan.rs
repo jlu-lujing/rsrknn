@@ -176,6 +176,29 @@ enum Step {
         qout: Q,
         name: Arc<str>,
     },
+    MaxPool {
+        src: Base,
+        out: usize,
+        c: usize,
+        h: usize,
+        w: usize,
+        out_h: usize,
+        out_w: usize,
+        kh: usize,
+        kw: usize,
+        sh: usize,
+        sw: usize,
+        pt: usize,
+        pl: usize,
+    },
+    Concat {
+        inputs: Vec<(Base, usize)>,
+        out: usize,
+        c: usize,
+        h: usize,
+        w: usize,
+        q: Q,
+    },
     Gap { src: Base, c: usize, h: usize, w: usize, q: Q, name: Arc<str> },
     F32Pass,
     Gemm {
@@ -368,7 +391,15 @@ impl Int8Plan {
         if prog.inputs.len() != 1 || calib.len() != prog.input_dims.iter().product::<usize>() {
             return None;
         }
-        let ranges = prog.observe_ranges(dev, calib).ok()?;
+        let ranges = match prog.observe_ranges(dev, calib) {
+            Ok(r) => r,
+            Err(e) => {
+                if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                    eprintln!("int8 observe_ranges failed: {e}");
+                }
+                return None;
+            }
+        };
         if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
             eprintln!("int8 ranges: {} entries", ranges.len());
         }
@@ -391,7 +422,7 @@ impl Int8Plan {
                 continue;
             }
             if let LayerOp::Clip { min, max } = &n.op {
-                if *min == 0.0 && max.is_finite() && *max > 0.0 {
+                if *min == 0.0 && *max > 0.0 {
                     let uses = prog
                         .layers
                         .iter()
@@ -400,6 +431,63 @@ impl Int8Plan {
                     if uses == 1 && n.inputs.len() == 1 && n.inputs[0] == l.output {
                         clip_after.insert(i, i + 1);
                     }
+                }
+            }
+        }
+
+        // For NCHW channel Concat whose inputs are produced by convs (possibly
+        // with fused ReLU clips), force all branch convs to share the concat
+        // output quantization so the concat itself is a pure byte copy.
+        let mut forced_conv_q: HashMap<usize, Q> = HashMap::new();
+        let mut concat_layer_q: HashMap<usize, Q> = HashMap::new();
+        {
+            let mut out_to_conv: HashMap<String, usize> = HashMap::new();
+            for (li, l) in prog.layers.iter().enumerate() {
+                if matches!(l.op, LayerOp::Conv { .. }) {
+                    out_to_conv.insert(l.output.clone(), li);
+                    if let Some(&ci) = clip_after.get(&li) {
+                        out_to_conv.insert(prog.layers[ci].output.clone(), li);
+                    }
+                }
+            }
+            for (li, l) in prog.layers.iter().enumerate() {
+                if let LayerOp::Concat { axis } = &l.op {
+                    if *axis != 1 || l.inputs.is_empty() {
+                        continue;
+                    }
+                    let mut convs = Vec::new();
+                    let mut ok = true;
+                    for inp in &l.inputs {
+                        if let Some(&ci) = out_to_conv.get(inp) {
+                            convs.push(ci);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok || convs.is_empty() {
+                        continue;
+                    }
+                    let (&(mn, mx)) = match ranges.get(&l.output) {
+                        Some(r) => r,
+                        None => continue,
+                    };
+                    let lo = mn.min(0.0);
+                    let q = match quant_range(lo, mx) {
+                        Some(q) => q,
+                        None => continue,
+                    };
+                    if convs.iter().any(|c| {
+                        forced_conv_q.get(c).map(|x| (x.scale.to_bits(), x.zp))
+                            .iter()
+                            .any(|&(sb, zp)| sb != q.scale.to_bits() || zp != q.zp)
+                    }) {
+                        continue;
+                    }
+                    for &c in &convs {
+                        forced_conv_q.insert(c, q);
+                    }
+                    concat_layer_q.insert(li, q);
                 }
             }
         }
@@ -473,7 +561,9 @@ impl Int8Plan {
                         let prev = owner.get(&layer.inputs[0]).copied();
                         conv_prev.insert(li, prev);
                         conv_order.push(li);
-                        let linkable = prev
+                        let prev_in_open = prev.map(|p| open.last() == Some(&p)).unwrap_or(false);
+                        let linkable = prev_in_open
+                            && prev
                             .and_then(|p| match &prog.layers[p].op {
                                 LayerOp::Conv { shape: ps, .. } => Some(ps),
                                 _ => None,
@@ -1208,7 +1298,12 @@ impl Int8Plan {
                             }
                         }
                     }
-                    let q_out = if let Some((_add_li, _ov, _ew)) = ew_fuse {
+                    let q_out = if let Some(&q) = forced_conv_q.get(&li) {
+                        if let Some(&ci) = clip_after.get(&li) {
+                            fused_clips.insert(ci);
+                        }
+                        q
+                    } else if let Some((_add_li, _ov, _ew)) = ew_fuse {
                         let add_layer = &prog.layers[li + 1];
                         let (mn, mx) = *ranges.get(&add_layer.output)?;
                         quant_range(mn, mx)?
@@ -1304,7 +1399,10 @@ impl Int8Plan {
                         direct, nt_opt, single_sc, ew_add_opt, argb_ok, None, single_sc,
                         row_bands.clone(), preserve_order,
                     )
-                    .or_else(|_| {
+                    .or_else(|e| {
+                        if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                            eprintln!("model {out} fallback from argb/opt: {e}");
+                        }
                         ConvI8Model::new_with_plan(
                             dev, shape, &wq, &bias_q, q, Some(&w_scales),
                             direct, nt_opt, single_sc, ew_add_opt, false, None, false,
@@ -1359,6 +1457,141 @@ impl Int8Plan {
                             );
                         }
                     }
+                }
+                LayerOp::MaxPool { shape } => {
+                    let v = match vals.get(&layer.inputs[0])? {
+                        PlanVal::Native(v) => *v,
+                        _ => return None,
+                    };
+                    let sh = shape;
+                    let out_h = sh.out_h;
+                    let out_w = sh.out_w;
+                    let out_ws = out_h * out_w;
+                    let c1_alloc = ((v.c + 63) / 64 * 64 / 16).max(1);
+                    let mut buffer = dev
+                        .alloc(c1_alloc * out_ws * 16 + 65536, data_flags)
+                        .ok()?;
+                    for x in buffer.as_mut_slice().iter_mut() {
+                        *x = 0;
+                    }
+                    buffer.sync_to_device().ok()?;
+                    let out_idx = add_bufs.len();
+                    add_bufs.push(AddBuf {
+                        buffer,
+                        c: v.c,
+                        out_ws,
+                        c1_alloc,
+                        q: v.q,
+                    });
+                    let pt = sh.padding.0;
+                    let pl = sh.padding.3;
+                    steps.push(Step::MaxPool {
+                        src: v.base,
+                        out: out_idx,
+                        c: v.c,
+                        h: v.h,
+                        w: v.w,
+                        out_h,
+                        out_w,
+                        kh: sh.kernel_h,
+                        kw: sh.kernel_w,
+                        sh: sh.stride_h,
+                        sw: sh.stride_w,
+                        pt,
+                        pl,
+                    });
+                    vals.insert(
+                        out,
+                        PlanVal::Native(NativeVal {
+                            base: Base::Add(out_idx),
+                            c: v.c,
+                            h: out_h,
+                            w: out_w,
+                            out_ws,
+                            c1_alloc,
+                            q: v.q,
+                        }),
+                    );
+                }
+                LayerOp::Concat { axis } => {
+                    if *axis != 1 || layer.inputs.len() < 2 {
+                        return None;
+                    }
+                    let mut ins = Vec::with_capacity(layer.inputs.len());
+                    let mut total_c = 0usize;
+                    let mut hh = 0usize;
+                    let mut ww = 0usize;
+                    let mut q0: Option<Q> = None;
+                    for inp in &layer.inputs {
+                        let v = match vals.get(inp)? {
+                            PlanVal::Native(v) => *v,
+                            _ => return None,
+                        };
+                        if v.c % 16 != 0 {
+                            return None;
+                        }
+                        if hh == 0 {
+                            hh = v.h;
+                            ww = v.w;
+                        } else if hh != v.h || ww != v.w {
+                            return None;
+                        }
+                        match q0 {
+                            None => q0 = Some(v.q),
+                            Some(q) => {
+                                if q.scale.to_bits() != v.q.scale.to_bits()
+                                    || q.zp != v.q.zp
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                        ins.push((v.base, v.c));
+                        total_c += v.c;
+                    }
+                    let q = q0?;
+                    if let Some(&want) = concat_layer_q.get(&li) {
+                        if want.scale.to_bits() != q.scale.to_bits() || want.zp != q.zp {
+                            return None;
+                        }
+                    }
+                    let out_ws = hh * ww;
+                    let c1_alloc = ((total_c + 63) / 64 * 64 / 16).max(1);
+                    let mut buffer = dev
+                        .alloc(c1_alloc * out_ws * 16 + 65536, data_flags)
+                        .ok()?;
+                    for x in buffer.as_mut_slice().iter_mut() {
+                        *x = 0;
+                    }
+                    buffer.sync_to_device().ok()?;
+                    let out_idx = add_bufs.len();
+                    add_bufs.push(AddBuf {
+                        buffer,
+                        c: total_c,
+                        out_ws,
+                        c1_alloc,
+                        q,
+                    });
+                    steps.push(Step::Concat {
+                        inputs: ins,
+                        out: out_idx,
+                        c: total_c,
+                        h: hh,
+                        w: ww,
+                        q,
+                    });
+                    vals.insert(
+                        out,
+                        PlanVal::Native(NativeVal {
+                            base: Base::Add(out_idx),
+                            c: total_c,
+                            h: hh,
+                            w: ww,
+                            out_ws,
+                            c1_alloc,
+                            q,
+                        }),
+                    );
                 }
                 LayerOp::Clip { .. } => return None,
                 LayerOp::Eltwise { op } => {
@@ -1565,7 +1798,9 @@ impl Int8Plan {
                 LayerOp::Cpu { kind } => match kind {
                     crate::program::CpuOp::Identity => {
                         let v = vals.get(&layer.inputs[0])?.clone();
-                        steps.push(Step::F32Pass);
+                        if matches!(v, PlanVal::F32 { .. }) {
+                            steps.push(Step::F32Pass);
+                        }
                         vals.insert(out, v);
                     }
                     _ => return None,
@@ -1718,7 +1953,11 @@ impl Int8Plan {
         let _ = dev;
         match base {
             Base::Conv(i) => self.models[i].sync_out_cache(),
-            Base::Add(i) => self.add_bufs[i].buffer.sync_from_device(),
+            Base::Add(i) => {
+                let ab = &self.add_bufs[i];
+                let bytes = ((ab.c + 15) / 16) * ab.out_ws * 16;
+                ab.buffer.sync_from_device_range(0, bytes)
+            }
         }
     }
 
@@ -1775,30 +2014,38 @@ impl Int8Plan {
         let timing = std::env::var("RSRCNN_TIMING").as_deref() == Ok("1");
         let verbose = std::env::var("RSRCNN_TIMING_VERBOSE").is_ok();
         let t_all = std::time::Instant::now();
-        let (mut t_fill, mut t_submit, mut t_sync, mut t_add, mut t_gap, mut t_gemm) =
+        let (mut t_fill, mut t_submit, mut t_sync, mut t_add, mut t_misc, mut t_gap, mut t_gemm) =
             (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO,
-             std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO);
+             std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO,
+             std::time::Duration::ZERO);
         let mut n_tasks_total = 0usize;
         let mut f32_buf: Vec<f32> = Vec::new();
         let debug_dump = std::env::var("RSRCNN_INT8_DUMP").is_ok();
         let sync_each = std::env::var("RSRCNN_INT8_SYNC_EACH").is_ok();
-        let mut si_begin = 0usize;
-        if !debug_dump && !sync_each && self.batch {
-            let mut nprefix = 0usize;
-            while let Some(step) = self.steps.get(nprefix) {
-                match step {
-                    Step::Conv { fill, .. } | Step::ConvChain { fill, .. } => {
-                        if *fill && nprefix > 0 {
-                            break;
+        let mut si = 0usize;
+        while si < self.steps.len() {
+            if self.batch
+                && !debug_dump
+                && !sync_each
+                && matches!(
+                    &self.steps[si],
+                    Step::Conv { .. } | Step::ConvChain { .. }
+                )
+            {
+                let mut n = 0usize;
+                while let Some(step) = self.steps.get(si + n) {
+                    match step {
+                        Step::Conv { fill, .. } | Step::ConvChain { fill, .. } => {
+                            if *fill && n > 0 {
+                                break;
+                            }
+                            n += 1;
                         }
-                        nprefix += 1;
+                        _ => break,
                     }
-                    _ => break,
                 }
-            }
-            if nprefix >= 2 {
                 let t0 = std::time::Instant::now();
-                let (fill_kind, fill_model) = match &self.steps[0] {
+                let (fill_kind, fill_model) = match &self.steps[si] {
                     Step::Conv { model, fill, .. } if *fill => (0usize, *model),
                     Step::ConvChain { models, fill, .. } if *fill => (1usize, models[0]),
                     _ => (2usize, 0usize),
@@ -1812,14 +2059,18 @@ impl Int8Plan {
                         self.models[fill_model].fill_from_nchw_f32(input, h, w)?;
                     } else if let Some(packed) = packed {
                         self.models[fill_model].fill_packed_argb(packed)?;
+                    } else if si != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "run_prefilled: later graph input needs explicit fill",
+                        ));
                     }
                 }
                 let t1 = std::time::Instant::now();
-                let mut phases: Vec<crate::ioctl::RknpuSubmit> =
-                    Vec::with_capacity(nprefix);
+                let mut phases: Vec<crate::ioctl::RknpuSubmit> = Vec::with_capacity(n);
                 let mut batch_tasks = 0usize;
-                for si in 0..nprefix {
-                    match &self.steps[si] {
+                for k in 0..n {
+                    match &self.steps[si + k] {
                         Step::Conv { model, .. } => {
                             batch_tasks += self.models[*model].n_tasks();
                             phases.push(self.models[*model].make_submit(true));
@@ -1843,7 +2094,7 @@ impl Int8Plan {
                             if verbose {
                                 eprintln!(
                                     "  i8 batch {} phases tasks={} fill={:?} submit={:?} hw={}ns",
-                                    nprefix,
+                                    n,
                                     batch_tasks,
                                     t1 - t0,
                                     t3 - t2,
@@ -1851,7 +2102,8 @@ impl Int8Plan {
                                 );
                             }
                         }
-                        si_begin = nprefix;
+                        si += n;
+                        continue;
                     }
                     Err(e)
                         if matches!(
@@ -1865,8 +2117,6 @@ impl Int8Plan {
                     Err(e) => return Err(e),
                 }
             }
-        }
-        for si in si_begin..self.steps.len() {
             let step = self.steps[si].clone();
             let next_is_compute = matches!(
                 self.steps.get(si + 1),
@@ -2106,6 +2356,193 @@ impl Int8Plan {
                         debug_compare(&name, &vf);
                     }
                 }
+                Step::MaxPool {
+                    src,
+                    out,
+                    c,
+                    h,
+                    w,
+                    out_h,
+                    out_w,
+                    kh,
+                    kw,
+                    sh,
+                    sw,
+                    pt,
+                    pl,
+                } => {
+                    let tm0 = std::time::Instant::now();
+                    self.sync_base(dev, src)?;
+                    let src_ptr: *const u8 = match src {
+                        Base::Conv(i) => self.models[i].out_raw().as_ptr(),
+                        Base::Add(i) => self.add_bufs[i].buffer.as_slice().as_ptr(),
+                    };
+                    let groups = (c + 15) / 16;
+                    let out_ws = out_h * out_w;
+                    let in_ws = h * w;
+                    let dst_slice = self.add_bufs[out].buffer.as_mut_slice();
+                    let dst_ptr = dst_slice.as_mut_ptr();
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        if kh == 3 && kw == 3 && sh == 2 && sw == 2 && pt == 0 && pl == 0 {
+                            // Common 3x3/stride2 MaxPool: branchless unrolled.
+                            for g in 0..groups {
+                                let in_g = g * in_ws * 16;
+                                let out_g = g * out_ws * 16;
+                                for oy in 0..out_h {
+                                    let y0 = oy * 2;
+                                    let r0 = in_g + y0 * w * 16;
+                                    let r1 = r0 + w * 16;
+                                    let r2 = r1 + w * 16;
+                                    let orow = out_g + oy * out_w * 16;
+                                    for ox in 0..out_w {
+                                        let x = ox * 2 * 16;
+                                        let a = vld1q_s8(src_ptr.add(r0 + x) as *const i8);
+                                        let b = vld1q_s8(src_ptr.add(r0 + x + 16) as *const i8);
+                                        let c = vld1q_s8(src_ptr.add(r0 + x + 32) as *const i8);
+                                        let d = vld1q_s8(src_ptr.add(r1 + x) as *const i8);
+                                        let e = vld1q_s8(src_ptr.add(r1 + x + 16) as *const i8);
+                                        let f = vld1q_s8(src_ptr.add(r1 + x + 32) as *const i8);
+                                        let g0 = vld1q_s8(src_ptr.add(r2 + x) as *const i8);
+                                        let h0 = vld1q_s8(src_ptr.add(r2 + x + 16) as *const i8);
+                                        let i0 = vld1q_s8(src_ptr.add(r2 + x + 32) as *const i8);
+                                        let m0 = vmaxq_s8(vmaxq_s8(a, b), c);
+                                        let m1 = vmaxq_s8(vmaxq_s8(d, e), f);
+                                        let m2 = vmaxq_s8(vmaxq_s8(g0, h0), i0);
+                                        let m = vmaxq_s8(vmaxq_s8(m0, m1), m2);
+                                        vst1q_s8(
+                                            dst_ptr.add(orow + ox * 16) as *mut i8,
+                                            m,
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            for g in 0..groups {
+                                let in_g = g * in_ws * 16;
+                                let out_g = g * out_ws * 16;
+                                for oy in 0..out_h {
+                                    for ox in 0..out_w {
+                                        let mut acc = vdupq_n_s8(-128);
+                                        for ky in 0..kh {
+                                            let iy = (oy * sh + ky) as isize - pt as isize;
+                                            if iy < 0 || iy >= h as isize {
+                                                continue;
+                                            }
+                                            let iy = iy as usize;
+                                            for kx in 0..kw {
+                                                let ix = (ox * sw + kx) as isize - pl as isize;
+                                                if ix < 0 || ix >= w as isize {
+                                                    continue;
+                                                }
+                                                let off = in_g
+                                                    + (iy * w + ix as usize) * 16;
+                                                let v = vld1q_s8(src_ptr.add(off) as *const i8);
+                                                acc = vmaxq_s8(acc, v);
+                                            }
+                                        }
+                                        let off = out_g + (oy * out_w + ox) * 16;
+                                        vst1q_s8(dst_ptr.add(off) as *mut i8, acc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    unsafe {
+                        for g in 0..groups {
+                            let in_g = g * in_ws * 16;
+                            let out_g = g * out_ws * 16;
+                            for oy in 0..out_h {
+                                for ox in 0..out_w {
+                                    for lane in 0..16 {
+                                        let mut best = i8::MIN;
+                                        for ky in 0..kh {
+                                            let iy = (oy * sh + ky) as isize - pt as isize;
+                                            if iy < 0 || iy >= h as isize {
+                                                continue;
+                                            }
+                                            let iy = iy as usize;
+                                            for kx in 0..kw {
+                                                let ix = (ox * sw + kx) as isize - pl as isize;
+                                                if ix < 0 || ix >= w as isize {
+                                                    continue;
+                                                }
+                                                let off = in_g
+                                                    + (iy * w + ix as usize) * 16
+                                                    + lane;
+                                                best = best.max(*src_ptr.add(off) as i8);
+                                            }
+                                        }
+                                        let off = out_g + (oy * out_w + ox) * 16 + lane;
+                                        *dst_ptr.add(off) = best as u8;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.add_bufs[out]
+                        .buffer
+                        .sync_to_device_range(0, groups * out_ws * 16)?;
+                    if timing {
+                        let e = tm0.elapsed();
+                        t_misc += e;
+                        if verbose {
+                            eprintln!("  i8 maxpool c={} {}x{}->{}x{} took {:?}", c, h, w, out_h, out_w, e);
+                        }
+                    }
+                }
+                Step::Concat {
+                    inputs,
+                    out,
+                    c,
+                    h,
+                    w,
+                    q: _,
+                } => {
+                    let tm0 = std::time::Instant::now();
+                    let out_ws = h * w;
+                    let mut raw_ins: Vec<(*const u8, usize)> = Vec::with_capacity(inputs.len());
+                    for &(base, ic) in &inputs {
+                        self.sync_base(dev, base)?;
+                        let ptr: *const u8 = match base {
+                            Base::Conv(i) => self.models[i].out_raw().as_ptr(),
+                            Base::Add(i) => self.add_bufs[i].buffer.as_slice().as_ptr(),
+                        };
+                        raw_ins.push((ptr, ic / 16));
+                    }
+                    let t_sync_in = tm0.elapsed();
+                    let t_cp = std::time::Instant::now();
+                    {
+                        let dst = self.add_bufs[out].buffer.as_mut_slice();
+                        let mut goff = 0usize;
+                        for (ptr, ng) in raw_ins {
+                            let bytes = ng * out_ws * 16;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    ptr,
+                                    dst.as_mut_ptr().add(goff * out_ws * 16),
+                                    bytes,
+                                );
+                            }
+                            goff += ng;
+                        }
+                    }
+                    let t_copy = t_cp.elapsed();
+                    let t_sout = std::time::Instant::now();
+                    self.add_bufs[out]
+                        .buffer
+                        .sync_to_device_range(0, (c / 16) * out_ws * 16)?;
+                    let t_sync_out = t_sout.elapsed();
+                    if timing {
+                        let e = tm0.elapsed();
+                        t_misc += e;
+                        if verbose {
+                            eprintln!("  i8 concat c={} {}x{} took {:?} (sync_in {:?} copy {:?} sync_out {:?})", c, h, w, e, t_sync_in, t_copy, t_sync_out);
+                        }
+                    }
+                }
                 Step::Gap { src, c, h, w, q, name } => {
                     let tg0 = std::time::Instant::now();
                     let ts = std::time::Instant::now();
@@ -2295,16 +2732,18 @@ impl Int8Plan {
                     self.gap_scratch = std::mem::replace(&mut f32_buf, out);
                 }
             }
+            si += 1;
         }
         if timing {
             eprintln!(
-                "int8: models={} tasks={} fill={:?} submit={:?} sync={:?} add={:?} gap={:?} gemm={:?} wall={:?}",
+                "int8: models={} tasks={} fill={:?} submit={:?} sync={:?} add={:?} misc={:?} gap={:?} gemm={:?} wall={:?}",
                 self.models.len(),
                 n_tasks_total,
                 t_fill,
                 t_submit,
                 t_sync,
                 t_add,
+                t_misc,
                 t_gap,
                 t_gemm,
                 t_all.elapsed()

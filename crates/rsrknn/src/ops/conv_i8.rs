@@ -2799,7 +2799,7 @@ impl ConvI8Model {
         let mut submit = self.make_submit(block);
         dev.submit(&mut submit)?;
         if sync_out && self.cacheable {
-            let bytes = self.out_c1_alloc * self.out_ws * 16;
+            let bytes = ((self.out_c + 15) / 16) * self.out_ws * 16;
             self.out_buf.sync_from_device_range(0, bytes)?;
         }
         Ok(())
@@ -3193,7 +3193,7 @@ impl ConvI8Model {
 
     pub fn sync_out_cache(&self) -> io::Result<()> {
         if self.cacheable {
-            let bytes = self.out_c1_alloc * self.out_ws * 16;
+            let bytes = ((self.out_c + 15) / 16) * self.out_ws * 16;
             self.out_buf.sync_from_device_range(0, bytes)?;
         }
         Ok(())

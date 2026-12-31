@@ -860,7 +860,20 @@ impl<'a> Compiler<'a> {
                     out_dims,
                 );
             }
-            "Flatten" | "Identity" | "Dropout" | "Squeeze" => {
+            "Flatten" => {
+                let d = self.dims(&node.inputs[0])?;
+                let axis = node.attr_int("axis").unwrap_or(1).clamp(0, d.len() as i64) as usize;
+                let outer: usize = d[..axis].iter().product();
+                let inner: usize = d[axis..].iter().product();
+                let out_dims = vec![outer, inner];
+                self.emit(
+                    LayerOp::Cpu { kind: CpuOp::Identity },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    out_dims,
+                );
+            }
+            "Identity" | "Dropout" | "Squeeze" => {
                 let d = self.dims(&node.inputs[0])?;
                 let mut out_dims = d.clone();
                 if node.op_type == "Squeeze" {
@@ -885,6 +898,32 @@ impl<'a> Compiler<'a> {
                 let d = self.dims(&node.inputs[0])?;
                 if d.len() != 4 {
                     return Err(err(format!("GAP {}: bad dims {:?}", node.name, d)));
+                }
+                self.emit(
+                    LayerOp::GlobalAveragePool,
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    vec![1, d[1], 1, 1],
+                );
+            }
+            "AveragePool" => {
+                let d = self.dims(&node.inputs[0])?;
+                if d.len() != 4 {
+                    return Err(err(format!("AveragePool {}: bad dims {:?}", node.name, d)));
+                }
+                let ks = node
+                    .attr_ints("kernel_shape")
+                    .ok_or_else(|| err(format!("AveragePool {}: missing kernel_shape", node.name)))?;
+                let pads = node.attr_ints("pads").unwrap_or_default();
+                let global = ks.len() == 2
+                    && ks[0] as usize == d[2]
+                    && ks[1] as usize == d[3]
+                    && pads.iter().all(|&p| p == 0);
+                if !global {
+                    return Err(err(format!(
+                        "AveragePool {}: only global pooling supported (kernel {:?}, input {:?})",
+                        node.name, ks, d
+                    )));
                 }
                 self.emit(
                     LayerOp::GlobalAveragePool,
@@ -985,10 +1024,17 @@ pub fn compile(model: &Model) -> io::Result<Program> {
         .iter()
         .find(|i| !g.initializers.contains_key(&i.name))
         .ok_or_else(|| err("graph has no runtime input"))?;
-    if input.dims.iter().any(|d| d.is_none()) {
+    // Allow a dynamic batch dimension (treated as batch 1); other dynamic
+    // spatial/channel dims are not supported yet.
+    if input.dims.iter().enumerate().any(|(i, d)| d.is_none() && i != 0) {
         return Err(err(format!("input {} has dynamic dims {:?}", input.name, input.dims)));
     }
-    let input_dims: Vec<usize> = input.dims.iter().map(|d| d.unwrap() as usize).collect();
+    let input_dims: Vec<usize> = input
+        .dims
+        .iter()
+        .enumerate()
+        .map(|(i, d)| d.unwrap_or(if i == 0 { 1 } else { 0 }) as usize)
+        .collect();
     let mut c = Compiler {
         graph: g,
         shapes: HashMap::new(),
@@ -999,7 +1045,11 @@ pub fn compile(model: &Model) -> io::Result<Program> {
     for vi in &g.inputs {
         let dims: Vec<usize> = vi.dims.iter().map(|d| d.unwrap_or(1) as usize).collect();
         c.shapes.insert(vi.name.clone(), dims.clone());
-        inputs.push((vi.name.clone(), dims));
+        // Some ONNX exports also list initializers in graph.input; only
+        // genuine runtime inputs belong to Program.inputs.
+        if !g.initializers.contains_key(&vi.name) {
+            inputs.push((vi.name.clone(), dims));
+        }
     }
     for node in &g.nodes {
         c.compile_node(node)?;
