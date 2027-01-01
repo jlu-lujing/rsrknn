@@ -1379,6 +1379,48 @@ fn max_width_tile_out(s: &Conv2dShape) -> usize {
     }
 }
 
+/// CPU reference/fp16 convolution fallback for shapes the CNA cannot encode.
+/// The hardware stride fields in CNA_CONV_CON3 are 3 bits wide (1..=7), so
+/// larger strides wrap and produce wrong outputs or hang the job.
+fn conv2d_cpu_fallback(s: &Conv2dShape, input: &[u16], weight: &[u16]) -> Vec<f32> {
+    let out_h = s.out_h();
+    let out_w = s.out_w();
+    let in_per = s.in_c / s.groups;
+    let out_per = s.out_c / s.groups;
+    let in_f: Vec<f32> = input.iter().map(|&v| half::to_f32(v)).collect();
+    let w_f: Vec<f32> = weight.iter().map(|&v| half::to_f32(v)).collect();
+    let mut out = vec![0f32; s.out_c * out_h * out_w];
+    for oc in 0..s.out_c {
+        let g = oc / out_per;
+        for oy in 0..out_h {
+            for ox in 0..out_w {
+                let mut acc = 0f32;
+                for ic in 0..in_per {
+                    let ic_full = g * in_per + ic;
+                    let in_plane = (ic_full * s.in_h) * s.in_w;
+                    let w_base = ((oc * in_per + ic) * s.kh) * s.kw;
+                    for ky in 0..s.kh {
+                        let iy = oy * s.stride_h + ky;
+                        if iy < s.pad_top || iy >= s.pad_top + s.in_h {
+                            continue;
+                        }
+                        let row = in_plane + (iy - s.pad_top) * s.in_w;
+                        for kx in 0..s.kw {
+                            let ix = ox * s.stride_w + kx;
+                            if ix < s.pad_left || ix >= s.pad_left + s.in_w {
+                                continue;
+                            }
+                            acc += in_f[row + (ix - s.pad_left)] * w_f[w_base + ky * s.kw + kx];
+                        }
+                    }
+                }
+                out[(oc * out_h + oy) * out_w + ox] = acc;
+            }
+        }
+    }
+    out
+}
+
 pub fn conv2d_f16(
     dev: &Device,
     s: Conv2dShape,
@@ -1412,6 +1454,11 @@ pub fn conv2d_f16(
             io::ErrorKind::InvalidInput,
             format!("conv2d_f16: invalid groups {} for {:?}", s.groups, s),
         ));
+    }
+    // CNA stride_x/stride_y registers are 3-bit fields (1..=7); larger
+    // strides wrap and yield wrong outputs or a hung job.
+    if s.stride_h > 7 || s.stride_w > 7 {
+        return Ok(conv2d_cpu_fallback(&s, input, weight));
     }
     // Grouped (non-depthwise) convs are executed as independent per-group
     // dense convs; the NPU weight/feature layout only models groups == 1 or
