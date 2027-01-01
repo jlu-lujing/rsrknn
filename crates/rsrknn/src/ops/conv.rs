@@ -1823,8 +1823,15 @@ fn tile_out_rows(s: &Conv2dShape) -> usize {
         align_up(s.in_c, p.align_c)
     };
     let row_bytes = p.width_stride * aligned * FP16_BYTES;
-    // CBUF: at most 11 data banks; padded input tile height = (rows-1)*stride + kh
-    let mut max_in_h = (11 * CBUF_BANK_SIZE / row_bytes.max(1)).max(s.kh);
+    // Account for the weight stream banks for one oc-tile (16 channels dense,
+    // all channels depthwise) before sizing the feature row budget.
+    let oc_tile = if s.is_depthwise() { s.out_c } else { 16.min(s.out_c.max(1)) };
+    let in_per_oc = if s.is_depthwise() { s.kh * s.kw } else { s.in_c * s.kh * s.kw };
+    let weight_banks = div_ceil(oc_tile * in_per_oc * FP16_BYTES, CBUF_BANK_SIZE);
+    let avail_banks = 11usize.saturating_sub(weight_banks).max(1);
+    // CBUF: at most 11 banks total for features + weights; padded input tile
+    // height = (rows-1)*stride + kh.
+    let mut max_in_h = (avail_banks * CBUF_BANK_SIZE / row_bytes.max(1)).max(s.kh);
     // CNA_CBUF_CON1 DATA_ENTRIES is a 14-bit field: for the small-channel
     // (align < 16) feature layout the entry count scales with the tile height.
     if aligned < 16 {

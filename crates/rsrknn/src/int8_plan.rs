@@ -435,6 +435,29 @@ impl Int8Plan {
             }
         }
 
+        // ReLU immediately after an int8 CPU Add can be fused into the Add's
+        // output quantization (range [0, max], saturation clamps at 0).
+        let mut add_clip_after: HashMap<usize, usize> = HashMap::new();
+        for i in 0..prog.layers.len().saturating_sub(1) {
+            let l = &prog.layers[i];
+            let n = &prog.layers[i + 1];
+            if !matches!(l.op, LayerOp::Eltwise { op } if matches!(op, crate::ops::eltwise::EltwiseOp::Add)) {
+                continue;
+            }
+            if let LayerOp::Clip { min, max } = &n.op {
+                if *min == 0.0 && *max > 0.0 && n.inputs.len() == 1 && n.inputs[0] == l.output {
+                    let uses = prog
+                        .layers
+                        .iter()
+                        .filter(|ll| ll.inputs.iter().any(|x| x == &l.output))
+                        .count();
+                    if uses == 1 {
+                        add_clip_after.insert(i, i + 1);
+                    }
+                }
+            }
+        }
+
         // For NCHW channel Concat whose inputs are produced by convs (possibly
         // with fused ReLU clips), force all branch convs to share the concat
         // output quantization so the concat itself is a pure byte copy.
@@ -1362,10 +1385,8 @@ impl Int8Plan {
                     // only by that Add, no fused clip, and the other Add input
                     // already available as a native int8 tensor of the same
                     // shape. The conv then writes the Add output directly.
-                    let mut ew_fuse: Option<(usize, NativeVal, I8EwAdd)> = None;
-                    if !clip_after.contains_key(&li) && !shape.is_depthwise()
-                        && shape.kh == 1 && shape.kw == 1
-                    {
+                    let mut ew_fuse: Option<(usize, Option<usize>, NativeVal, I8EwAdd)> = None;
+                    if !clip_after.contains_key(&li) && !shape.is_depthwise() {
                         if let Some(next_layer) = prog.layers.get(li + 1) {
                             if let LayerOp::Eltwise { op } = &next_layer.op {
                                 if matches!(op, crate::ops::eltwise::EltwiseOp::Add)
@@ -1390,8 +1411,36 @@ impl Int8Plan {
                                                     && ov.w == shape.out_w()
                                                     && ov.out_ws == shape.out_h() * shape.out_w()
                                                 {
-                                                    let (mn, mx) = *ranges.get(&next_layer.output)?;
-                                                    let qadd = quant_range(mn, mx)?;
+                                                    let add_li = li + 1;
+                                                    let clip_li = if let Some(cl) =
+                                                        prog.layers.get(add_li + 1)
+                                                    {
+                                                        if let LayerOp::Clip { min, max } = &cl.op {
+                                                            let uses = prog
+                                                                .layers
+                                                                .iter()
+                                                                .filter(|ll| {
+                                                                    ll.inputs
+                                                                        .iter()
+                                                                        .any(|x| x == &next_layer.output)
+                                                                })
+                                                                .count();
+                                                            if *min == 0.0
+                                                                && *max > 0.0
+                                                                && cl.inputs.len() == 1
+                                                                && cl.inputs[0] == next_layer.output
+                                                                && uses == 1
+                                                            {
+                                                                Some(add_li + 1)
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    };
                                                     let dma = match ov.base {
                                                         Base::Conv(i) => models[i].out_dma(),
                                                         Base::Add(i) => add_bufs[i].buffer.dma_addr(),
@@ -1402,8 +1451,7 @@ impl Int8Plan {
                                                         skip_zp: ov.q.zp,
                                                         skip_scale: ov.q.scale,
                                                     };
-                                                    ew_fuse = Some((li + 1, *ov, ew));
-                                                    let _ = qadd;
+                                                    ew_fuse = Some((add_li, clip_li, *ov, ew));
                                                 }
                                             }
                                         }
@@ -1417,10 +1465,31 @@ impl Int8Plan {
                             fused_clips.insert(ci);
                         }
                         q
-                    } else if let Some((_add_li, _ov, _ew)) = ew_fuse {
-                        let add_layer = &prog.layers[li + 1];
-                        let (mn, mx) = *ranges.get(&add_layer.output)?;
-                        quant_range(mn, mx)?
+                    } else if let Some((_add_li, clip_li, _ov, _ew)) = ew_fuse {
+                        if let Some(ci) = clip_li {
+                            fused_clips.insert(ci);
+                            if let LayerOp::Clip { max, .. } = prog.layers[ci].op {
+                                if let Some(&(_, mx)) = ranges.get(&prog.layers[ci].output) {
+                                    let hi = mx.min(max);
+                                    if hi > 0.0 {
+                                        quant_range(0.0, hi).unwrap_or(Q {
+                                            scale: 6.0 / 255.0,
+                                            zp: -128,
+                                        })
+                                    } else {
+                                        Q { scale: 6.0 / 255.0, zp: -128 }
+                                    }
+                                } else {
+                                    Q { scale: 6.0 / 255.0, zp: -128 }
+                                }
+                            } else {
+                                return None;
+                            }
+                        } else {
+                            let add_layer = &prog.layers[li + 1];
+                            let (mn, mx) = *ranges.get(&add_layer.output)?;
+                            quant_range(mn, mx)?
+                        }
                     } else if let Some(&ci) = clip_after.get(&li) {
                         if let LayerOp::Clip { max, .. } = prog.layers[ci].op {
                             fused_clips.insert(ci);
@@ -1494,7 +1563,7 @@ impl Int8Plan {
                             shape.in_c * shape.kh * shape.kw
                         );
                     }
-                    let ew_add_opt = ew_fuse.as_ref().map(|x| x.2);
+                    let ew_add_opt = ew_fuse.as_ref().map(|x| x.3);
                     let single_sc = forced_single_layers.contains(&li);
                     let nt_opt = if single_sc {
                         None
@@ -1548,9 +1617,14 @@ impl Int8Plan {
                     };
                     models.push(model);
                     layer_to_model.insert(li, idx);
-                    let step_name = if let Some((add_li, _, _)) = ew_fuse {
+                    let step_name = if let Some((add_li, clip_li, _, _)) = ew_fuse {
                         fused_adds.insert(add_li);
-                        prog.layers[add_li].output.clone()
+                        if let Some(ci) = clip_li {
+                            fused_clips.insert(ci);
+                            prog.layers[ci].output.clone()
+                        } else {
+                            prog.layers[add_li].output.clone()
+                        }
                     } else if let Some(&ci) = clip_after.get(&li) {
                         prog.layers[ci].output.clone()
                     } else {
@@ -1558,11 +1632,17 @@ impl Int8Plan {
                     };
                     steps.push(Step::Conv { model: idx, fill, name: Arc::from(step_name) });
                     vals.insert(out.clone(), PlanVal::Native(nv));
-                    if let Some((add_li, _, _)) = ew_fuse {
+                    if let Some((add_li, clip_li, _, _)) = ew_fuse {
                         vals.insert(
                             prog.layers[add_li].output.clone(),
                             PlanVal::Native(nv),
                         );
+                        if let Some(ci) = clip_li {
+                            vals.insert(
+                                prog.layers[ci].output.clone(),
+                                PlanVal::Native(nv),
+                            );
+                        }
                     }
                     if let Some(&ci) = clip_after.get(&li) {
                         if ci == li + 1 {
@@ -1750,8 +1830,23 @@ impl Int8Plan {
                     if (a.c, a.h, a.w) != (b.c, b.h, b.w) {
                         return None;
                     }
-                    let (mn, mx) = *ranges.get(&layer.output)?;
-                    let qout = quant_range(mn, mx)?;
+                    let qout = if let Some(&ci) = add_clip_after.get(&li) {
+                        fused_clips.insert(ci);
+                        let (_, mx) = *ranges.get(&prog.layers[ci].output)?;
+                        let max_cap = match &prog.layers[ci].op {
+                            LayerOp::Clip { max, .. } if max.is_finite() => *max,
+                            _ => f32::INFINITY,
+                        };
+                        let hi = mx.min(max_cap);
+                        if hi > 0.0 {
+                            quant_range(0.0, hi)?
+                        } else {
+                            Q { scale: 6.0 / 255.0, zp: -128 }
+                        }
+                    } else {
+                        let (mn, mx) = *ranges.get(&layer.output)?;
+                        quant_range(mn, mx)?
+                    };
                     let c = a.c;
                     let h = a.h;
                     let w = a.w;
@@ -1784,7 +1879,7 @@ impl Int8Plan {
                         name: Arc::from(out.as_str()),
                     });
                     vals.insert(
-                        out,
+                        out.clone(),
                         PlanVal::Native(NativeVal {
                             base: Base::Add(out_idx),
                             c,
@@ -1795,6 +1890,20 @@ impl Int8Plan {
                             q: qout,
                         }),
                     );
+                    if let Some(&ci) = add_clip_after.get(&li) {
+                        vals.insert(
+                            prog.layers[ci].output.clone(),
+                            PlanVal::Native(NativeVal {
+                                base: Base::Add(out_idx),
+                                c,
+                                h,
+                                w,
+                                out_ws,
+                                c1_alloc,
+                                q: qout,
+                            }),
+                        );
+                    }
                 }
                 LayerOp::GlobalAveragePool => {
                     let v = match vals.get(&layer.inputs[0])? {
@@ -2524,7 +2633,7 @@ impl Int8Plan {
                     unsafe {
                         use std::arch::aarch64::*;
                         if kh == 3 && kw == 3 && sh == 2 && sw == 2 && pt == 0 && pl == 0 {
-                            // Common 3x3/stride2 MaxPool: branchless unrolled.
+                            // Common unpadded 3x3/stride2 MaxPool: branchless unrolled.
                             for g in 0..groups {
                                 let in_g = g * in_ws * 16;
                                 let out_g = g * out_ws * 16;
@@ -2549,10 +2658,55 @@ impl Int8Plan {
                                         let m1 = vmaxq_s8(vmaxq_s8(d, e), f);
                                         let m2 = vmaxq_s8(vmaxq_s8(g0, h0), i0);
                                         let m = vmaxq_s8(vmaxq_s8(m0, m1), m2);
-                                        vst1q_s8(
-                                            dst_ptr.add(orow + ox * 16) as *mut i8,
-                                            m,
-                                        );
+                                        vst1q_s8(dst_ptr.add(orow + ox * 16) as *mut i8, m);
+                                    }
+                                }
+                            }
+                        } else if kh == 3 && kw == 3 && sh == 2 && sw == 2 {
+                            // Padded 3x3/stride2 MaxPool: branchless interior,
+                            // guarded boundary pixels.
+                            for g in 0..groups {
+                                let in_g = g * in_ws * 16;
+                                let out_g = g * out_ws * 16;
+                                for oy in 0..out_h {
+                                    let y0 = (oy * 2) as isize - pt as isize;
+                                    let orow = out_g + oy * out_w * 16;
+                                    for ox in 0..out_w {
+                                        let x0 = (ox * 2) as isize - pl as isize;
+                                        let dst = dst_ptr.add(orow + ox * 16);
+                                        if y0 >= 0 && y0 + 2 < h as isize && x0 >= 0 && x0 + 2 < w as isize {
+                                            let r0 = in_g + (y0 as usize * w + x0 as usize) * 16;
+                                            let r1 = r0 + w * 16;
+                                            let r2 = r1 + w * 16;
+                                            let a = vld1q_s8(src_ptr.add(r0) as *const i8);
+                                            let b = vld1q_s8(src_ptr.add(r0 + 16) as *const i8);
+                                            let c = vld1q_s8(src_ptr.add(r0 + 32) as *const i8);
+                                            let d = vld1q_s8(src_ptr.add(r1) as *const i8);
+                                            let e = vld1q_s8(src_ptr.add(r1 + 16) as *const i8);
+                                            let f = vld1q_s8(src_ptr.add(r1 + 32) as *const i8);
+                                            let g0 = vld1q_s8(src_ptr.add(r2) as *const i8);
+                                            let h0 = vld1q_s8(src_ptr.add(r2 + 16) as *const i8);
+                                            let i0 = vld1q_s8(src_ptr.add(r2 + 32) as *const i8);
+                                            let m0 = vmaxq_s8(vmaxq_s8(a, b), c);
+                                            let m1 = vmaxq_s8(vmaxq_s8(d, e), f);
+                                            let m2 = vmaxq_s8(vmaxq_s8(g0, h0), i0);
+                                            let m = vmaxq_s8(vmaxq_s8(m0, m1), m2);
+                                            vst1q_s8(dst as *mut i8, m);
+                                        } else {
+                                            let mut acc = vdupq_n_s8(-128);
+                                            for ky in 0..3usize {
+                                                let iy = y0 + ky as isize;
+                                                if iy < 0 || iy >= h as isize { continue; }
+                                                for kx in 0..3usize {
+                                                    let ix = x0 + kx as isize;
+                                                    if ix < 0 || ix >= w as isize { continue; }
+                                                    let off = in_g + (iy as usize * w + ix as usize) * 16;
+                                                    let vv = vld1q_s8(src_ptr.add(off) as *const i8);
+                                                    acc = vmaxq_s8(acc, vv);
+                                                }
+                                            }
+                                            vst1q_s8(dst as *mut i8, acc);
+                                        }
                                     }
                                 }
                             }
@@ -2565,17 +2719,12 @@ impl Int8Plan {
                                         let mut acc = vdupq_n_s8(-128);
                                         for ky in 0..kh {
                                             let iy = (oy * sh + ky) as isize - pt as isize;
-                                            if iy < 0 || iy >= h as isize {
-                                                continue;
-                                            }
+                                            if iy < 0 || iy >= h as isize { continue; }
                                             let iy = iy as usize;
                                             for kx in 0..kw {
                                                 let ix = (ox * sw + kx) as isize - pl as isize;
-                                                if ix < 0 || ix >= w as isize {
-                                                    continue;
-                                                }
-                                                let off = in_g
-                                                    + (iy * w + ix as usize) * 16;
+                                                if ix < 0 || ix >= w as isize { continue; }
+                                                let off = in_g + (iy * w + ix as usize) * 16;
                                                 let v = vld1q_s8(src_ptr.add(off) as *const i8);
                                                 acc = vmaxq_s8(acc, v);
                                             }

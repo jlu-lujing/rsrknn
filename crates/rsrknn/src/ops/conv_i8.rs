@@ -2091,10 +2091,10 @@ impl ConvI8Model {
         };
         let bs_shift = perc.as_ref().map(|p| p.2);
         let ew_params: Option<(I8EwAdd, i16, u32, i32)> = if let Some(ew) = ew_add {
-            if is_dw || kh != 1 || kw != 1 {
+            if is_dw {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "ConvI8Model: EW add requires dense 1x1 conv",
+                    "ConvI8Model: EW add requires dense conv",
                 ));
             }
             let (mul, shift) = cvt_mul_shift;
