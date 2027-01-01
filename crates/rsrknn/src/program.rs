@@ -1571,20 +1571,10 @@ impl<'a> Compiler<'a> {
                     .iter()
                     .map(|&x| x.max(0) as usize)
                     .collect();
-                let mut od = vec![1usize; target.len().max(d.len())];
-                let off = od.len() - target.len();
-                od[off..].copy_from_slice(&target);
-                if d.len() > od.len() {
-                    return Err(err(format!("Expand {}: bad target {:?}", node.name, target)));
-                }
-                let doff = od.len() - d.len();
-                for i in 0..d.len() {
-                    let td = od[doff + i];
-                    if d[i] != td && d[i] != 1 {
-                        return Err(err(format!("Expand {}: cannot expand {:?} to {:?}", node.name, d, target)));
-                    }
-                }
-                let od: Vec<usize> = od;
+                // ONNX Expand broadcasts the input against the shape vector
+                // (result dims = max(input_dim, target_dim) right-aligned),
+                // so target entries smaller than input dims do not shrink it.
+                let (od, _, _) = broadcast_dims(&d, &target)?;
                 if d == od {
                     self.emit(
                         LayerOp::Cpu { kind: CpuOp::Identity },
@@ -2656,23 +2646,47 @@ fn scalar_f32_vec(graph: &crate::onnx::Graph, name: &str) -> io::Result<Vec<f32>
 
 /// Compile an ONNX model into an executable program.
 pub fn compile(model: &Model) -> io::Result<Program> {
+    compile_with_input_dims(model, &HashMap::new())
+}
+
+/// Compile an ONNX model, supplying concrete shapes for dynamic graph inputs.
+pub fn compile_with_input_dims(
+    model: &Model,
+    input_overrides: &HashMap<String, Vec<usize>>,
+) -> io::Result<Program> {
     let g = &model.graph;
     let input: &ValueInfo = g
         .inputs
         .iter()
         .find(|i| !g.initializers.contains_key(&i.name))
         .ok_or_else(|| err("graph has no runtime input"))?;
-    // Allow a dynamic batch dimension (treated as batch 1); other dynamic
-    // spatial/channel dims are not supported yet.
-    if input.dims.iter().enumerate().any(|(i, d)| d.is_none() && i != 0) {
+    // Allow a dynamic batch dimension (treated as batch 1) unless overridden;
+    // other dynamic dims require an explicit override (e.g. CLIP 224x224).
+    if !input_overrides.contains_key(&input.name)
+        && input.dims.iter().enumerate().any(|(i, d)| d.is_none() && i != 0)
+    {
         return Err(err(format!("input {} has dynamic dims {:?}", input.name, input.dims)));
     }
-    let input_dims: Vec<usize> = input
-        .dims
-        .iter()
-        .enumerate()
-        .map(|(i, d)| d.unwrap_or(if i == 0 { 1 } else { 0 }) as usize)
-        .collect();
+    let resolve_dims = |vi: &ValueInfo| -> io::Result<Vec<usize>> {
+        if let Some(ov) = input_overrides.get(&vi.name) {
+            if vi.dims.len() != ov.len() {
+                return Err(err(format!(
+                    "input {} override rank {} != graph rank {}",
+                    vi.name,
+                    ov.len(),
+                    vi.dims.len()
+                )));
+            }
+            return Ok(ov.clone());
+        }
+        Ok(vi
+            .dims
+            .iter()
+            .enumerate()
+            .map(|(i, d)| d.unwrap_or(if i == 0 { 1 } else { 1 }) as usize)
+            .collect())
+    };
+    let input_dims: Vec<usize> = resolve_dims(input)?;
     let mut int_tensors: HashSet<String> = HashSet::new();
     for (name, t) in &g.initializers {
         if dtype_is_int(t.dtype) {
@@ -2694,7 +2708,7 @@ pub fn compile(model: &Model) -> io::Result<Program> {
     };
     let mut inputs: Vec<(String, Vec<usize>)> = Vec::new();
     for vi in &g.inputs {
-        let dims: Vec<usize> = vi.dims.iter().map(|d| d.unwrap_or(1) as usize).collect();
+        let dims = resolve_dims(vi)?;
         c.shapes.insert(vi.name.clone(), dims.clone());
         // Some ONNX exports also list initializers in graph.input; only
         // genuine runtime inputs belong to Program.inputs.
@@ -4408,7 +4422,10 @@ impl Program {
                         let mut axes = axes.clone();
                         axes.sort();
                         for (step, &a) in axes.iter().enumerate() {
-                            let a = a - step;
+                            // keepdims reinserts a unit axis, so later axes keep
+                            // their original indices; without keepdims the
+                            // already-reduced axes shift later ones down.
+                            let a = if *keepdims { a } else { a - step };
                             let outer: usize = cur_dims[..a].iter().product();
                             let n: usize = cur_dims[a];
                             let inner: usize = cur_dims[a + 1..].iter().product();
@@ -4458,12 +4475,14 @@ impl Program {
                             let ab = bi * m * kk;
                             let ob = bi * m * nn;
                             for i in 0..m {
-                                for j in 0..nn {
-                                    let mut acc = 0f32;
-                                    for t in 0..kk {
-                                        acc += a.data[ab + i * kk + t] * b[t * nn + j];
+                                let arow = &a.data[ab + i * kk..ab + (i + 1) * kk];
+                                let orow = &mut out[ob + i * nn..ob + (i + 1) * nn];
+                                for t in 0..kk {
+                                    let av = arow[t];
+                                    let brow = &b[t * nn..(t + 1) * nn];
+                                    for (o, &bv) in orow.iter_mut().zip(brow.iter()) {
+                                        *o += av * bv;
                                     }
-                                    out[ob + i * nn + j] = acc;
                                 }
                             }
                         }
@@ -4540,13 +4559,17 @@ impl Program {
                         let m = a.data.len() / *k;
                         let mut out = vec![0f32; m * *n];
                         for i in 0..m {
-                            for j in 0..*n {
-                                let mut acc = 0f32;
-                                let row = &a.data[i * *k..(i + 1) * *k];
-                                for t in 0..*k {
-                                    acc += row[t] * b[t * *n + j];
+                            let row = &a.data[i * *k..(i + 1) * *k];
+                            let orow = &mut out[i * *n..(i + 1) * *n];
+                            for t in 0..*k {
+                                let av = row[t];
+                                let brow = &b[t * *n..(t + 1) * *n];
+                                for (o, &bv) in orow.iter_mut().zip(brow.iter()) {
+                                    *o += av * bv;
                                 }
-                                let mut v = acc * *alpha;
+                            }
+                            for j in 0..*n {
+                                let mut v = orow[j] * *alpha;
                                 if let Some(bs) = bias {
                                     let bv = if bs.len() == 1 {
                                         bs[0]
@@ -4555,7 +4578,7 @@ impl Program {
                                     };
                                     v += *beta * bv;
                                 }
-                                out[i * *n + j] = v;
+                                orow[j] = v;
                             }
                         }
                         out

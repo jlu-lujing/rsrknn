@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use rsrknn::onnx;
-use rsrknn::program::{compile, Tensor};
+use rsrknn::program::{compile_with_input_dims, Tensor};
 use rsrknn::Device;
 
 fn main() -> std::process::ExitCode {
@@ -32,6 +32,8 @@ fn run() -> Result<(), String> {
     let mut repeats: usize = 1;
     let mut bench = false;
     let mut packed = false;
+    let mut input_dims: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -52,6 +54,20 @@ fn run() -> Result<(), String> {
                 i += 1;
                 repeats = args[i].parse().map_err(|_| "bad -n")?;
             }
+            "--input-dims" | "--shape" => {
+                i += 1;
+                let a = args.get(i).ok_or("missing --input-dims value")?;
+                let (name, dims_s) = a
+                    .split_once('=')
+                    .ok_or("--input-dims expects name=d0,d1,...")?;
+                let dims: Result<Vec<usize>, _> = dims_s
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.parse::<usize>())
+                    .collect();
+                let dims = dims.map_err(|_| "bad --input-dims shape")?;
+                input_dims.insert(name.to_string(), dims);
+            }
             "--bench" => bench = true,
             "--packed" => packed = true,
             other => {
@@ -68,7 +84,7 @@ fn run() -> Result<(), String> {
 
     let data = std::fs::read(&model_path).map_err(|e| format!("read {}: {e}", model_path.display()))?;
     let model = onnx::parse_model(&data).map_err(|e| format!("parse {}: {e}", model_path.display()))?;
-    let prog = compile(&model).map_err(|e| e.to_string())?;
+    let prog = compile_with_input_dims(&model, &input_dims).map_err(|e| e.to_string())?;
     println!(
         "model: {} layers, input {:?}, outputs {:?}",
         prog.layers.len(),
