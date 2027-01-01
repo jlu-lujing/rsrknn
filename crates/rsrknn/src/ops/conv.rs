@@ -295,30 +295,13 @@ pub fn conv_output_layout(s: &Conv2dShape) -> (usize, usize, usize, usize) {
 fn est_data_bank(s: &Conv2dShape) -> u32 {
     let p = conv_params_hw(s, false);
     let aligned = align_up(s.in_c, p.align_c);
-    let floor_grains = if p.use_nhwc { p.in_h } else { p.in_h + s.kh };
-    let min_grains = if p.is_spatial { s.kh.max(1) } else { 1 };
-    let mut fg = feature_grains(
-        p.width_stride * aligned * FP16_BYTES,
-        floor_grains,
-        min_grains,
-        p.use_nhwc,
-        p.is_spatial,
-        p.is_depthwise,
-    );
     data_bank(
         p.width_stride,
-        fg,
+        p.in_h as u32,
         aligned,
         p.use_nhwc,
         p.is_spatial,
         p.is_depthwise,
-    )
-    .max(
-        div_ceil(
-            p.width_stride * aligned * FP16_BYTES * p.in_h,
-            CBUF_BANK_SIZE,
-        )
-        .clamp(1, RK_CBUF_BANKS - 1) as u32,
     )
 }
 
@@ -597,27 +580,12 @@ fn cbuf_entries(
     }
 }
 
-fn feature_grains(
-    row_bytes: usize,
-    floor_grains: usize,
-    min_grains: usize,
-    use_nhwc: bool,
-    is_spatial: bool,
-    is_depthwise: bool,
-) -> u32 {
-    if use_nhwc && is_spatial {
-        // NHWC spatial convs use the input tile height as FEATURE_GRAINS.
-        return floor_grains.max(min_grains) as u32;
-    }
-    if is_depthwise && is_spatial {
-        // Depthwise spatial convs need the full window row count buffered;
-        // capping this lower (previously 13) causes sporadic stale rows.
-        return floor_grains.max(min_grains) as u32;
-    }
-    let even_rows_per_two_banks = (div_ceil(2 * CBUF_BANK_SIZE, row_bytes) + 1) & !1;
-    // A spatial kernel needs at least kh input rows resident; capping below
-    // the window height corrupts tall-kernel convs (e.g. LPRNet 13x1).
-    floor_grains.min(even_rows_per_two_banks.max(min_grains)) as u32
+fn feature_grains(floor_grains: usize, min_grains: usize) -> u32 {
+    // CNA `FEATURE_GRAINS` is the rows-per-M-tile hint. It must cover the
+    // whole input tile (plus a kernel margin for spatial convs); capping it
+    // below the tile height makes weight-streaming tasks read stale CBUF
+    // entries (wrong outputs at internal tile boundaries).
+    floor_grains.max(min_grains) as u32
 }
 
 fn data_bank(
@@ -727,28 +695,14 @@ pub fn make_conv2d_regs_fused(
     };
     let floor_grains = if p.use_nhwc { p.in_h } else { p.in_h + s.kh };
     let min_grains = if p.is_spatial { s.kh.max(1) } else { 1 };
-    let mut feature_grains = feature_grains(
-        p.width_stride * data_in_channel_aligned * FP16_BYTES,
-        floor_grains,
-        min_grains,
-        p.use_nhwc,
-        p.is_spatial,
-        p.is_depthwise,
-    );
+    let feature_grains = feature_grains(floor_grains, min_grains);
     let data_bank = data_bank(
         p.width_stride,
-        feature_grains,
+        p.in_h as u32,
         data_in_channel_aligned,
         p.use_nhwc,
         p.is_spatial,
         p.is_depthwise,
-    )
-    .max(
-        div_ceil(
-            p.width_stride * data_in_channel_aligned * FP16_BYTES * p.in_h,
-            CBUF_BANK_SIZE,
-        )
-        .clamp(1, RK_CBUF_BANKS - 1) as u32,
     );
     let out_channel_field = p.out_channel_field as u32;
     let effective_align_out = p.out_channel_field + 1;
@@ -1405,14 +1359,210 @@ fn dense_ic_chunk(s: &Conv2dShape, p: &ConvParams) -> usize {
     }
 }
 
+/// Largest CNA input width (padded columns) the hardware handles reliably.
+/// Empirically inputs wider than 4096 columns corrupt outputs (the CNA reads
+/// only the first 4096 columns / overflows its CBUF line entries), and wider
+/// DPU outputs can hang the job. `conv2d_f16` column-tiles anything wider.
+const MAX_CNA_IN_W: usize = 4096;
+/// Largest kernel width the CNA weight-size register/hardware accepts: kw=31
+/// works, kw>=32 hangs the job. Larger kernels are split into width chunks and
+/// accumulated.
+const MAX_CNA_KERNEL_W: usize = 31;
+
+/// Maximum output columns per conv2d call so that every tile's padded input
+/// width `(out_w - 1) * stride_w + kw` stays <= MAX_CNA_IN_W.
+fn max_width_tile_out(s: &Conv2dShape) -> usize {
+    if s.kw > MAX_CNA_IN_W {
+        1
+    } else {
+        (MAX_CNA_IN_W - s.kw) / s.stride_w.max(1) + 1
+    }
+}
+
 pub fn conv2d_f16(
     dev: &Device,
     s: Conv2dShape,
     input: &[u16],
     weight: &[u16],
 ) -> io::Result<Vec<f32>> {
+    if input.len() != s.in_c * s.in_h * s.in_w {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "conv2d_f16: input len {} != {}x{}x{}",
+                input.len(),
+                s.in_c,
+                s.in_h,
+                s.in_w
+            ),
+        ));
+    }
+    if weight.len() != s.weight_len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "conv2d_f16: weight len {} != {}",
+                weight.len(),
+                s.weight_len()
+            ),
+        ));
+    }
+    if s.groups == 0 || s.in_c % s.groups != 0 || s.out_c % s.groups != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("conv2d_f16: invalid groups {} for {:?}", s.groups, s),
+        ));
+    }
+    // Grouped (non-depthwise) convs are executed as independent per-group
+    // dense convs; the NPU weight/feature layout only models groups == 1 or
+    // full depthwise.
+    if s.groups > 1 && !s.is_depthwise() {
+        let in_per = s.in_c / s.groups;
+        let out_per = s.out_c / s.groups;
+        let out_h = s.out_h();
+        let out_w = s.out_w();
+        let out_plane = out_h * out_w;
+        let mut result = vec![0f32; s.out_c * out_plane];
+        let in_plane = in_per * s.in_h * s.in_w;
+        let w_per_oc = in_per * s.kh * s.kw;
+        let sub = Conv2dShape {
+            in_c: in_per,
+            out_c: out_per,
+            groups: 1,
+            ..s
+        };
+        for g in 0..s.groups {
+            let in_slice = &input[g * in_plane..(g + 1) * in_plane];
+            let w_slice = &weight[g * out_per * w_per_oc..(g + 1) * out_per * w_per_oc];
+            let part = conv2d_f16(dev, sub, in_slice, w_slice)?;
+            for oc in 0..out_per {
+                let src = &part[oc * out_plane..(oc + 1) * out_plane];
+                let dst = &mut result[(g * out_per + oc) * out_plane
+                    ..(g * out_per + oc + 1) * out_plane];
+                dst.copy_from_slice(src);
+            }
+        }
+        return Ok(result);
+    }
     let out_h = s.out_h();
     let out_w = s.out_w();
+    // Wide kernels (e.g. wav2vec2 positional conv kw=128): split the kernel
+    // along width into <= MAX_CNA_KERNEL_W chunks, run each over the matching
+    // input slice, and sum the partial outputs.
+    if s.kw > MAX_CNA_KERNEL_W {
+        let in_per = s.in_c / s.groups;
+        let n_k = div_ceil(s.kw, MAX_CNA_KERNEL_W);
+        let base_k = s.kw / n_k;
+        let rem_k = s.kw % n_k;
+        let out_plane = out_h * out_w;
+        let mut result = vec![0f32; s.out_c * out_plane];
+        let mut k0 = 0usize;
+        for ti in 0..n_k {
+            let len = base_k + if ti < rem_k { 1 } else { 0 };
+            if len == 0 {
+                continue;
+            }
+            let k1 = k0 + len;
+            let min_x = k0 as isize - s.pad_left as isize;
+            let max_x = (out_w as isize - 1) * s.stride_w as isize
+                + k1 as isize
+                - 1
+                - s.pad_left as isize;
+            let x0 = min_x.clamp(0, s.in_w as isize) as usize;
+            let x1 = (max_x + 1).clamp(0, s.in_w as isize) as usize;
+            if x1 > x0 {
+                let sub_w = x1 - x0;
+                let pad_left_sub = (x0 as isize - min_x) as usize;
+                let pad_right_sub = (max_x - (x1 as isize - 1)).max(0) as usize;
+                let mut sub_input = vec![0u16; s.in_c * s.in_h * sub_w];
+                for c in 0..s.in_c {
+                    for yy in 0..s.in_h {
+                        let src = (c * s.in_h + yy) * s.in_w + x0;
+                        let dst = (c * s.in_h + yy) * sub_w;
+                        sub_input[dst..dst + sub_w]
+                            .copy_from_slice(&input[src..src + sub_w]);
+                    }
+                }
+                let mut w_sub = vec![0u16; s.out_c * in_per * s.kh * len];
+                for oc in 0..s.out_c {
+                    for icg in 0..in_per {
+                        for ky in 0..s.kh {
+                            let src = ((oc * in_per + icg) * s.kh + ky) * s.kw + k0;
+                            let dst = ((oc * in_per + icg) * s.kh + ky) * len;
+                            w_sub[dst..dst + len].copy_from_slice(&weight[src..src + len]);
+                        }
+                    }
+                }
+                let sub = Conv2dShape {
+                    kw: len,
+                    in_w: sub_w,
+                    pad_left: pad_left_sub,
+                    pad_right: pad_right_sub,
+                    ..s
+                };
+                let part = conv2d_f16(dev, sub, &sub_input, &w_sub)?;
+                for (r, v) in result.iter_mut().zip(part.iter()) {
+                    *r += *v;
+                }
+            }
+            k0 = k1;
+        }
+        return Ok(result);
+    }
+    // Column tiles for wide Conv1D-style layers: keep every tile's padded
+    // input width <= MAX_CNA_IN_W (also keeps the tile output width <= 4096).
+    let max_tile_out_w = max_width_tile_out(&s);
+    if out_w > max_tile_out_w {
+        let n_w = div_ceil(out_w, max_tile_out_w).max(1);
+        let base_w = out_w / n_w;
+        let rem_w = out_w % n_w;
+        let out_plane = out_h * out_w;
+        let mut result = vec![0f32; s.out_c * out_plane];
+        let mut ox0 = 0usize;
+        for ti in 0..n_w {
+            let m_w = base_w + if ti < rem_w { 1 } else { 0 };
+            if m_w == 0 {
+                continue;
+            }
+            let ix_min = ox0 as isize * s.stride_w as isize - s.pad_left as isize;
+            let ix_max = (ox0 + m_w - 1) as isize * s.stride_w as isize
+                + s.kw as isize
+                - 1
+                - s.pad_left as isize;
+            let x0 = ix_min.clamp(0, s.in_w as isize) as usize;
+            let x1 = (ix_max + 1).clamp(0, s.in_w as isize) as usize;
+            if x1 > x0 {
+                let pad_left_sub = (x0 as isize - ix_min) as usize;
+                let pad_right_sub = (ix_max - (x1 as isize - 1)).max(0) as usize;
+                let sub_w = x1 - x0;
+                let mut sub_input = vec![0u16; s.in_c * s.in_h * sub_w];
+                for c in 0..s.in_c {
+                    for yy in 0..s.in_h {
+                        let src = (c * s.in_h + yy) * s.in_w + x0;
+                        let dst = (c * s.in_h + yy) * sub_w;
+                        sub_input[dst..dst + sub_w]
+                            .copy_from_slice(&input[src..src + sub_w]);
+                    }
+                }
+                let sub = Conv2dShape {
+                    in_w: sub_w,
+                    pad_left: pad_left_sub,
+                    pad_right: pad_right_sub,
+                    ..s
+                };
+                let part = conv2d_f16(dev, sub, &sub_input, weight)?;
+                for c in 0..s.out_c {
+                    for yy in 0..out_h {
+                        let src = (c * out_h + yy) * m_w;
+                        let dst = c * out_plane + yy * out_w + ox0;
+                        result[dst..dst + m_w].copy_from_slice(&part[src..src + m_w]);
+                    }
+                }
+            }
+            ox0 += m_w;
+        }
+        return Ok(result);
+    }
     let pg = conv_params(&s);
     let hw_out_fp16 = pg.is_spatial
         || pg.is_depthwise

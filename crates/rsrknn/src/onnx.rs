@@ -143,6 +143,7 @@ pub struct Graph {
     pub initializers: HashMap<String, Tensor>,
     pub inputs: Vec<ValueInfo>,
     pub outputs: Vec<ValueInfo>,
+    pub value_info: Vec<ValueInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -306,6 +307,7 @@ fn parse_graph(data: &[u8]) -> Result<Graph, String> {
     let mut initializers = HashMap::new();
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
+    let mut value_info = Vec::new();
     while !r.eof() {
         let (field, wire) = r.tag()?;
         match (field, wire) {
@@ -316,6 +318,7 @@ fn parse_graph(data: &[u8]) -> Result<Graph, String> {
             }
             (11, 2) => inputs.push(parse_value_info(r.bytes()?)?),
             (12, 2) => outputs.push(parse_value_info(r.bytes()?)?),
+            (13, 2) => value_info.push(parse_value_info(r.bytes()?)?),
             _ => r.skip(wire)?,
         }
     }
@@ -324,6 +327,7 @@ fn parse_graph(data: &[u8]) -> Result<Graph, String> {
         initializers,
         inputs,
         outputs,
+        value_info,
     })
 }
 
