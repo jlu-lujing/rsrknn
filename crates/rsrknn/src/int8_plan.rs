@@ -176,6 +176,10 @@ struct AddBuf {
     out_ws: usize,
     c1_alloc: usize,
     q: Q,
+    /// True when an NPU conv writes directly into this buffer (shared concat
+    /// output), so a CPU consumer must invalidate its cache range first.
+    /// CPU-produced buffers need no from-device sync before CPU reads.
+    np_dirty: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -404,6 +408,43 @@ unsafe fn add_atoms16_i16_neon(
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
+unsafe fn add_atoms16_fast_neon(
+    a: *const u8,
+    b: *const u8,
+    d: *mut u8,
+    base: usize,
+    plane: usize,
+    ma: i16,
+    mb: i16,
+    cc: i16,
+) {
+    use std::arch::aarch64::*;
+    let vma = vdupq_n_s16(ma);
+    let vmb = vdupq_n_s16(mb);
+    let vcc = vdupq_n_s16(cc);
+    for p in 0..plane {
+        let off = base + p * 16;
+        let va = vld1q_s8(a.add(off) as *const i8);
+        let vb = vld1q_s8(b.add(off) as *const i8);
+        let al = vmovl_s8(vget_low_s8(va));
+        let ah = vmovl_s8(vget_high_s8(va));
+        let bl = vmovl_s8(vget_low_s8(vb));
+        let bh = vmovl_s8(vget_high_s8(vb));
+        let rl = vaddq_s16(
+            vaddq_s16(vqrdmulhq_s16(al, vma), vqrdmulhq_s16(bl, vmb)),
+            vcc,
+        );
+        let rh = vaddq_s16(
+            vaddq_s16(vqrdmulhq_s16(ah, vma), vqrdmulhq_s16(bh, vmb)),
+            vcc,
+        );
+        let o8 = vcombine_s8(vqmovn_s16(rl), vqmovn_s16(rh));
+        vst1q_s8(d.add(off) as *mut i8, o8);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
 unsafe fn requant_atoms16_i16_neon(
     a: *const u8,
     d: *mut u8,
@@ -438,6 +479,31 @@ unsafe fn requant_atoms16_i16_neon(
         let lo = vqmovn_s16(vcombine_s16(p0, p1));
         let hi = vqmovn_s16(vcombine_s16(p2, p3));
         vst1q_s8(d.add(off) as *mut i8, vcombine_s8(lo, hi));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn requant_atoms16_fast_neon(
+    a: *const u8,
+    d: *mut u8,
+    base: usize,
+    plane: usize,
+    ma: i16,
+    ca: i16,
+) {
+    use std::arch::aarch64::*;
+    let vma = vdupq_n_s16(ma);
+    let vca = vdupq_n_s16(ca);
+    for p in 0..plane {
+        let off = base + p * 16;
+        let va = vld1q_s8(a.add(off) as *const i8);
+        let al = vmovl_s8(vget_low_s8(va));
+        let ah = vmovl_s8(vget_high_s8(va));
+        let rl = vaddq_s16(vqrdmulhq_s16(al, vma), vca);
+        let rh = vaddq_s16(vqrdmulhq_s16(ah, vma), vca);
+        let o8 = vcombine_s8(vqmovn_s16(rl), vqmovn_s16(rh));
+        vst1q_s8(d.add(off) as *mut i8, o8);
     }
 }
 
@@ -1426,6 +1492,7 @@ impl Int8Plan {
                     out_ws,
                     c1_alloc,
                     q,
+                    np_dirty: true,
                 });
                 shared_concat_add.insert(li, idx);
                 let mut ch_off = 0usize;
@@ -1826,6 +1893,7 @@ impl Int8Plan {
                         out_ws,
                         c1_alloc,
                         q: v.q,
+                        np_dirty: false,
                     });
                     let pt = sh.padding.0;
                     let pl = sh.padding.3;
@@ -1929,6 +1997,7 @@ impl Int8Plan {
                         out_ws,
                         c1_alloc,
                         q,
+                        np_dirty: false,
                     });
                     steps.push(Step::Concat {
                         inputs: ins,
@@ -2007,6 +2076,7 @@ impl Int8Plan {
                         out_ws,
                         c1_alloc,
                         q: qout,
+                        np_dirty: false,
                     });
                     steps.push(Step::Add {
                         a: a.base,
@@ -2217,6 +2287,7 @@ impl Int8Plan {
                                 out_ws,
                                 c1_alloc,
                                 q: src.q,
+                                np_dirty: false,
                             });
                             steps.push(Step::ResizeNearest {
                                 src: src.base,
@@ -2293,6 +2364,132 @@ impl Int8Plan {
                         let w = src.w;
                         let out_ws = h * w;
                         let c1_alloc = ((c + 63) / 64 * 64 / 16).max(1);
+                        let step_name = if let Some(&ci) = bn_clip_after.get(&li) {
+                            prog.layers[ci].output.clone()
+                        } else {
+                            out.clone()
+                        };
+                        // BN + ReLU is a per-channel affine + clamp. Run it as a
+                        // 1x1 depthwise int8 conv on the NPU using per-channel
+                        // weight scales: much cheaper than a CPU pass + cache
+                        // sync (ResNet50 has 17 such steps). Fall back to the
+                        // CPU/NEON implementation when scales/bias don't fit
+                        // the hardware per-channel multiplier or when disabled.
+                        if std::env::var("RSRCNN_I8_BN_NPU").as_deref() != Ok("0") {
+                            let mut fvals = vec![0f32; c];
+                            let mut offs = vec![0f32; c];
+                            let mut min_abs = f32::INFINITY;
+                            let mut max_abs = 0f32;
+                            let mut ok = c > 0 && h >= 4 && w > 0;
+                            for ch in 0..c {
+                                let gv = g.get(ch).copied().unwrap_or(1.0);
+                                let vv = v.get(ch).copied().unwrap_or(1.0);
+                                let f = gv / (vv + eps).sqrt();
+                                let off = b.get(ch).copied().unwrap_or(0.0)
+                                    - m.get(ch).copied().unwrap_or(0.0) * f;
+                                fvals[ch] = f;
+                                offs[ch] = off;
+                                if !f.is_finite() || f.abs() < 1e-12 {
+                                    ok = false;
+                                    break;
+                                }
+                                min_abs = min_abs.min(f.abs());
+                                max_abs = max_abs.max(f.abs());
+                            }
+                            if ok && max_abs <= min_abs * 30_000.0 {
+                                let mut wq = vec![0i8; c];
+                                let mut ws = vec![0f32; c];
+                                let mut bq = vec![0i32; c];
+                                for ch in 0..c {
+                                    let f = fvals[ch];
+                                    ws[ch] = f.abs() / 127.0;
+                                    wq[ch] = if f >= 0.0 { 127 } else { -127 };
+                                    let bv = offs[ch] as f64
+                                        / (src.q.scale as f64 * ws[ch] as f64);
+                                    if !bv.is_finite()
+                                        || bv.abs() > (i32::MAX as f64) / 4.0
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                    bq[ch] = bv.round() as i32;
+                                }
+                                if ok {
+                                    let (dma, ws_atoms, planes) = match src.base {
+                                        Base::Conv(i) => {
+                                            let m = &models[i];
+                                            (m.out_dma(), m.out_ws(), m.out_c1_alloc())
+                                        }
+                                        Base::Add(i) => {
+                                            let b = &add_bufs[i];
+                                            (b.buffer.dma_addr(), b.out_ws, b.c1_alloc)
+                                        }
+                                    };
+                                    let direct = DirectInputI8 {
+                                        dma,
+                                        plane_stride_atoms: ws_atoms,
+                                        planes_avail: planes,
+                                    };
+                                    let shape = Conv2dShape {
+                                        in_c: c,
+                                        in_h: h,
+                                        in_w: w,
+                                        out_c: c,
+                                        kh: 1,
+                                        kw: 1,
+                                        groups: c,
+                                        stride_h: 1,
+                                        stride_w: 1,
+                                        pad_top: 0,
+                                        pad_left: 0,
+                                        pad_bottom: 0,
+                                        pad_right: 0,
+                                    };
+                                    let iq = I8Quant {
+                                        in_zp: src.q.zp,
+                                        w_zp: 0,
+                                        out_zp: qout.zp,
+                                        in_scale: src.q.scale,
+                                        w_scale: ws[0],
+                                        out_scale: qout.scale,
+                                    };
+                                    if let Ok(model) = ConvI8Model::new_with_scales(
+                                        dev,
+                                        &shape,
+                                        &wq,
+                                        &bq,
+                                        iq,
+                                        Some(&ws),
+                                        Some(direct),
+                                    ) {
+                                        let idx = models.len();
+                                        models.push(model);
+                                        steps.push(Step::Conv {
+                                            model: idx,
+                                            fill: false,
+                                            name: Arc::from(step_name.as_str()),
+                                        });
+                                        let nv = NativeVal {
+                                            base: Base::Conv(idx),
+                                            c,
+                                            h,
+                                            w,
+                                            out_ws,
+                                            c1_alloc,
+                                            q: qout,
+                                        };
+                                        vals.insert(out.clone(), PlanVal::Native(nv));
+                                        if let Some(&ci) = bn_clip_after.get(&li) {
+                                            vals.insert(
+                                                prog.layers[ci].output.clone(),
+                                                PlanVal::Native(nv),
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         let mut buffer = dev
                             .alloc(c1_alloc * out_ws * 16 + 65536, data_flags)
                             .ok()?;
@@ -2307,6 +2504,7 @@ impl Int8Plan {
                             out_ws,
                             c1_alloc,
                             q: qout,
+                            np_dirty: false,
                         });
                         let groups = (c + 15) / 16;
                         let mut mul = vec![0f32; groups * 16];
@@ -2346,11 +2544,6 @@ impl Int8Plan {
                                 }
                             }
                         }
-                        let step_name = if let Some(&ci) = bn_clip_after.get(&li) {
-                            prog.layers[ci].output.clone()
-                        } else {
-                            out.clone()
-                        };
                         steps.push(Step::BatchNorm {
                             src: src.base,
                             out: out_idx,
@@ -2563,6 +2756,9 @@ impl Int8Plan {
             Base::Conv(i) => self.models[i].sync_out_cache(),
             Base::Add(i) => {
                 let ab = &self.add_bufs[i];
+                if !ab.np_dirty {
+                    return Ok(());
+                }
                 let bytes = ((ab.c + 15) / 16) * ab.out_ws * 16;
                 ab.buffer.sync_from_device_range(0, bytes)
             }
@@ -2881,6 +3077,22 @@ impl Int8Plan {
                     // matching i32 constant. Falls back to f32 when the scale
                     // ratio does not fit i16.
                     #[cfg(target_arch = "aarch64")]
+                    let fast_coeffs: Option<(i16, i16, i16)> = {
+                        if ma >= 0.0
+                            && mb >= 0.0
+                            && ma <= 1.0
+                            && mb <= 1.0
+                            && cc.abs() <= 32000.0
+                        {
+                            Some((
+                                (ma * 32767.0).round() as i16,
+                                (mb * 32767.0).round() as i16,
+                                cc.round() as i16,
+                            ))
+                        } else {
+                            None
+                        }
+                    };
                     let int_coeffs: Option<(i16, i16, i32, u32)> = {
                         const S: u32 = 14;
                         let qa_i = (ma as f64 * (1u32 << S) as f64).round();
@@ -2906,7 +3118,18 @@ impl Int8Plan {
                         let base = g * plane * 16;
                         #[cfg(target_arch = "aarch64")]
                         unsafe {
-                            if let Some((nia, nib, kc, sh)) = int_coeffs {
+                            if let Some((fa, fb, fc)) = fast_coeffs {
+                                add_atoms16_fast_neon(
+                                    raw_a.as_ptr(),
+                                    raw_b.as_ptr(),
+                                    dst.as_mut_ptr(),
+                                    base,
+                                    plane,
+                                    fa,
+                                    fb,
+                                    fc,
+                                );
+                            } else if let Some((nia, nib, kc, sh)) = int_coeffs {
                                 add_atoms16_i16_neon(
                                     raw_a.as_ptr(),
                                     raw_b.as_ptr(),
@@ -3220,6 +3443,74 @@ impl Int8Plan {
                                     }
                                 }
                             }
+                        } else if kh == 3
+                            && kw == 3
+                            && sh == 1
+                            && sw == 1
+                            && pt == 1
+                            && pl == 1
+                            && out_h == h
+                            && out_w == w
+                            && w >= 2
+                        {
+                            // Padded 3x3/stride1 MaxPool (SPPF): horizontal
+                            // 3-window max computed once per input row with a
+                            // sliding register window, then vertical max of
+                            // three cached rows. ~2x fewer vector loads than
+                            // recomputing the full 3x3 window per pixel.
+                            let row_bytes = out_w * 16;
+                            let mut hmax = vec![0u8; (h + 2) * row_bytes];
+                            let hptr = hmax.as_mut_ptr();
+                            unsafe {
+                                let neg = vdupq_n_s8(-128);
+                                for x in 0..out_w {
+                                    vst1q_s8(hptr.add(x * 16) as *mut i8, neg);
+                                    vst1q_s8(
+                                        hptr.add((h + 1) * row_bytes + x * 16) as *mut i8,
+                                        neg,
+                                    );
+                                }
+                            }
+                            for g in 0..groups {
+                                let in_g = g * in_ws * 16;
+                                let out_g = g * out_ws * 16;
+                                for y in 0..h {
+                                    let src_row = src_ptr.add(in_g + y * w * 16);
+                                    let dst_row = hptr.add((y + 1) * row_bytes);
+                                    let mut left = vdupq_n_s8(-128);
+                                    let mut mid = vld1q_s8(src_row as *const i8);
+                                    let mut right = vld1q_s8(src_row.add(16) as *const i8);
+                                    for ox in 0..out_w {
+                                        let m = vmaxq_s8(vmaxq_s8(left, mid), right);
+                                        vst1q_s8(dst_row.add(ox * 16) as *mut i8, m);
+                                        left = mid;
+                                        mid = right;
+                                        if ox + 2 < w {
+                                            right = vld1q_s8(
+                                                src_row.add((ox + 2) * 16) as *const i8,
+                                            );
+                                        } else {
+                                            right = vdupq_n_s8(-128);
+                                        }
+                                    }
+                                }
+                                for oy in 0..out_h {
+                                    let r0 = hptr.add(oy * row_bytes);
+                                    let r1 = r0.add(row_bytes);
+                                    let r2 = r1.add(row_bytes);
+                                    let orow = out_g + oy * out_w * 16;
+                                    for ox in 0..out_w {
+                                        let a = vld1q_s8(r0.add(ox * 16) as *const i8);
+                                        let b = vld1q_s8(r1.add(ox * 16) as *const i8);
+                                        let c = vld1q_s8(r2.add(ox * 16) as *const i8);
+                                        let m = vmaxq_s8(vmaxq_s8(a, b), c);
+                                        vst1q_s8(
+                                            dst_ptr.add(orow + ox * 16) as *mut i8,
+                                            m,
+                                        );
+                                    }
+                                }
+                            }
                         } else {
                             for g in 0..groups {
                                 let in_g = g * in_ws * 16;
@@ -3346,6 +3637,27 @@ impl Int8Plan {
                                 let ca = qout.zp as f32 - qin.zp as f32 * ma;
                                 #[cfg(target_arch = "aarch64")]
                                 {
+                                    if ma > 0.0
+                                        && ma <= 1.0
+                                        && ca.abs() <= 32000.0
+                                    {
+                                        let ma_i = (ma * 32767.0).round() as i16;
+                                        let ca_i = ca.round() as i16;
+                                        for g in 0..ng {
+                                            unsafe {
+                                                requant_atoms16_fast_neon(
+                                                    ptr,
+                                                    dst_ptr.add(dst_off),
+                                                    g * out_ws * 16,
+                                                    out_ws,
+                                                    ma_i,
+                                                    ca_i,
+                                                );
+                                            }
+                                        }
+                                        goff += ng;
+                                        continue;
+                                    }
                                     const S: u32 = 14;
                                     let ma_i = (ma as f64 * (1u32 << S) as f64).round();
                                     let ca_i = (ca as f64 * (1u32 << S) as f64).round();
@@ -3443,20 +3755,79 @@ impl Int8Plan {
                     let ab = &mut self.add_bufs[out];
                     let dst_ptr = ab.buffer.as_mut_slice().as_mut_ptr();
                     unsafe {
-                        for g in 0..groups {
-                            let in_g = g * in_ws * 16;
-                            let out_g = g * out_ws * 16;
-                            for oy in 0..out_h {
-                                let sy = oy / fy;
-                                let in_row = src_ptr.add(in_g + sy * in_w * 16);
-                                let out_row = dst_ptr.add(out_g + oy * out_w * 16);
-                                for ox in 0..out_w {
-                                    let sx = ox / fx;
-                                    std::ptr::copy_nonoverlapping(
-                                        in_row.add(sx * 16),
-                                        out_row.add(ox * 16),
-                                        16,
-                                    );
+                        if fy == 2 && fx == 2 {
+                            #[cfg(target_arch = "aarch64")]
+                            {
+                                use std::arch::aarch64::*;
+                                for g in 0..groups {
+                                    let in_g = g * in_ws * 16;
+                                    let out_g = g * out_ws * 16;
+                                    for sy in 0..in_h {
+                                        let in_row = src_ptr.add(in_g + sy * in_w * 16);
+                                        for ry in 0..2 {
+                                            let out_row = dst_ptr.add(
+                                                out_g + ((sy * 2 + ry) * out_w) * 16,
+                                            );
+                                            for ix in 0..in_w {
+                                                let v = vld1q_s8(
+                                                    in_row.add(ix * 16) as *const i8,
+                                                );
+                                                vst1q_s8(
+                                                    out_row.add(ix * 32) as *mut i8,
+                                                    v,
+                                                );
+                                                vst1q_s8(
+                                                    out_row.add(ix * 32 + 16) as *mut i8,
+                                                    v,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            {
+                                for g in 0..groups {
+                                    let in_g = g * in_ws * 16;
+                                    let out_g = g * out_ws * 16;
+                                    for sy in 0..in_h {
+                                        let in_row = src_ptr.add(in_g + sy * in_w * 16);
+                                        for ry in 0..2 {
+                                            let out_row = dst_ptr.add(
+                                                out_g + ((sy * 2 + ry) * out_w) * 16,
+                                            );
+                                            for ix in 0..in_w {
+                                                std::ptr::copy_nonoverlapping(
+                                                    in_row.add(ix * 16),
+                                                    out_row.add(ix * 32),
+                                                    16,
+                                                );
+                                                std::ptr::copy_nonoverlapping(
+                                                    in_row.add(ix * 16),
+                                                    out_row.add(ix * 32 + 16),
+                                                    16,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for g in 0..groups {
+                                let in_g = g * in_ws * 16;
+                                let out_g = g * out_ws * 16;
+                                for oy in 0..out_h {
+                                    let sy = oy / fy;
+                                    let in_row = src_ptr.add(in_g + sy * in_w * 16);
+                                    let out_row = dst_ptr.add(out_g + oy * out_w * 16);
+                                    for ox in 0..out_w {
+                                        let sx = ox / fx;
+                                        std::ptr::copy_nonoverlapping(
+                                            in_row.add(sx * 16),
+                                            out_row.add(ox * 16),
+                                            16,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3487,7 +3858,12 @@ impl Int8Plan {
                         Base::Add(i) => self.add_bufs[i].buffer.as_slice(),
                     };
                     let plane = h * w;
-                    let mut data = vec![0f32; c * plane];
+                    // Every element is written below (tile + remainder loops),
+                    // so avoid zero-filling the potentially multi-MB output.
+                    let mut data: Vec<f32> = Vec::with_capacity(c * plane);
+                    unsafe {
+                        data.set_len(c * plane);
+                    }
                     // The source is int8, so the post-sigmoid/dequantized
                     // value only has 256 possibilities. A lookup table avoids
                     // millions of scalar `exp()` calls on large YOLO outputs.
@@ -3500,13 +3876,55 @@ impl Int8Plan {
                         }
                         *slot = v;
                     }
-                    for ch in 0..c {
-                        let g = ch / 16;
-                        let lane = ch % 16;
-                        let base = g * plane * 16 + lane;
-                        let out_row = &mut data[ch * plane..(ch + 1) * plane];
-                        for p in 0..plane {
-                            out_row[p] = lut[raw[base + p * 16] as usize];
+                    let groups = (c + 15) / 16;
+                    let mut tile = [0u8; 512];
+                    for g in 0..groups {
+                        let nch = (c - g * 16).min(16);
+                        let gbase = g * plane * 16;
+                        let mut p0 = 0usize;
+                        while p0 + 32 <= plane {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    raw.as_ptr().add(gbase + p0 * 16),
+                                    tile.as_mut_ptr(),
+                                    512,
+                                );
+                            }
+                            for lane in 0..nch {
+                                let ch = g * 16 + lane;
+                                let dst = &mut data[ch * plane + p0..ch * plane + p0 + 32];
+                                for k in 0..32 {
+                                    dst[k] = lut[tile[k * 16 + lane] as usize];
+                                }
+                            }
+                            p0 += 32;
+                        }
+                        while p0 + 16 <= plane {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    raw.as_ptr().add(gbase + p0 * 16),
+                                    tile.as_mut_ptr(),
+                                    256,
+                                );
+                            }
+                            for lane in 0..nch {
+                                let ch = g * 16 + lane;
+                                let dst = &mut data[ch * plane + p0..ch * plane + p0 + 16];
+                                for k in 0..16 {
+                                    dst[k] = lut[tile[k * 16 + lane] as usize];
+                                }
+                            }
+                            p0 += 16;
+                        }
+                        if p0 < plane {
+                            let rem = plane - p0;
+                            for lane in 0..nch {
+                                let ch = g * 16 + lane;
+                                let dst = &mut data[ch * plane + p0..ch * plane + plane];
+                                for k in 0..rem {
+                                    dst[k] = lut[raw[gbase + (p0 + k) * 16 + lane] as usize];
+                                }
+                            }
                         }
                     }
                     self.output_slots[out_idx] = data;

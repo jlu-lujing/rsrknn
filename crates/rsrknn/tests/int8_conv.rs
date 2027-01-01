@@ -162,6 +162,7 @@ fn conv_dw_i8_matches_host() {
         ..mk(c, ih, iw, c, k, s, pad)
     };
     for (name, s) in [
+        ("dw64 k1", dw(64, 8, 8, 1, 1, 0)),
         ("dw64 k3p1", dw(64, 8, 8, 3, 1, 1)),
         ("dw96 k3p1 pad128", dw(96, 8, 8, 3, 1, 1)),
         ("dw64 9x7 s2", dw(64, 9, 7, 3, 2, 1)),
@@ -294,6 +295,8 @@ fn conv_i8_model_matches_host() {
     // Depthwise 112x112 row-tiled (3-core)
     let dw32 = Conv2dShape { groups: 32, ..mk(32, 112, 112, 32, 3, 1, 1) };
     check_model(&dev, dw32, q(0, 0, -128, scale(9.0)), "m-dw32-112");
+    let dw64k1 = Conv2dShape { groups: 64, ..mk(64, 16, 16, 64, 1, 1, 0) };
+    check_model(&dev, dw64k1, q(4, 0, -128, scale(1.0)), "m-dw64-k1");
     // Dense compact k3 with padded-to-16 input and real output channels
     check_model(&dev, mk(3, 64, 64, 32, 3, 2, 1), q(0, 0, -128, scale(3.0 * 9.0)), "m-stem3");
     // Dense compact k1/k3 with padded-to-16 input, real output rows and
