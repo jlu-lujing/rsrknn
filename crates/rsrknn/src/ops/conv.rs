@@ -244,7 +244,7 @@ fn conv_params_hw(s: &Conv2dShape, hw_pad: bool) -> ConvParams {
             usize::BITS - (s.in_c - 1).leading_zeros()
         };
         8.max((1usize << bl).min(32))
-    } else if !is_spatial && s.in_c >= 64 {
+    } else if s.groups == 1 && s.in_c > 16 {
         32
     } else {
         conv_align_c(s.in_c)
@@ -296,9 +296,11 @@ fn est_data_bank(s: &Conv2dShape) -> u32 {
     let p = conv_params_hw(s, false);
     let aligned = align_up(s.in_c, p.align_c);
     let floor_grains = if p.use_nhwc { p.in_h } else { p.in_h + s.kh };
+    let min_grains = if p.is_spatial { s.kh.max(1) } else { 1 };
     let mut fg = feature_grains(
         p.width_stride * aligned * FP16_BYTES,
         floor_grains,
+        min_grains,
         p.use_nhwc,
         p.is_spatial,
         p.is_depthwise,
@@ -598,21 +600,24 @@ fn cbuf_entries(
 fn feature_grains(
     row_bytes: usize,
     floor_grains: usize,
+    min_grains: usize,
     use_nhwc: bool,
     is_spatial: bool,
     is_depthwise: bool,
 ) -> u32 {
     if use_nhwc && is_spatial {
         // NHWC spatial convs use the input tile height as FEATURE_GRAINS.
-        return floor_grains as u32;
+        return floor_grains.max(min_grains) as u32;
     }
     if is_depthwise && is_spatial {
         // Depthwise spatial convs need the full window row count buffered;
         // capping this lower (previously 13) causes sporadic stale rows.
-        return floor_grains as u32;
+        return floor_grains.max(min_grains) as u32;
     }
     let even_rows_per_two_banks = (div_ceil(2 * CBUF_BANK_SIZE, row_bytes) + 1) & !1;
-    floor_grains.min(even_rows_per_two_banks) as u32
+    // A spatial kernel needs at least kh input rows resident; capping below
+    // the window height corrupts tall-kernel convs (e.g. LPRNet 13x1).
+    floor_grains.min(even_rows_per_two_banks.max(min_grains)) as u32
 }
 
 fn data_bank(
@@ -721,9 +726,11 @@ pub fn make_conv2d_regs_fused(
         weight_bytes_per_kernel * s.out_c
     };
     let floor_grains = if p.use_nhwc { p.in_h } else { p.in_h + s.kh };
+    let min_grains = if p.is_spatial { s.kh.max(1) } else { 1 };
     let mut feature_grains = feature_grains(
         p.width_stride * data_in_channel_aligned * FP16_BYTES,
         floor_grains,
+        min_grains,
         p.use_nhwc,
         p.is_spatial,
         p.is_depthwise,
@@ -1357,6 +1364,7 @@ struct ChanJob {
     sub: Conv2dShape,
     weight: Vec<u16>,
     c0: usize,
+    ic0: usize,
 }
 
 fn sl_in_offs_push(v: &mut Vec<usize>, x: usize) {
@@ -1368,6 +1376,33 @@ fn write_u16_slice_at(buf: &mut Buffer, off: usize, data: &[u16]) {
     let dst = &mut buf.as_mut_slice()
         [off..off + bytes.len()];
     dst.copy_from_slice(bytes);
+}
+
+/// Largest input-channel chunk that keeps one dense 16-output-channel job
+/// within the CNA CBUF bank budget (features + streamed weights <= 11 banks,
+/// leaving headroom to the 12-bank hardware limit). Large kernels such as
+/// 1024->128 3x3 would otherwise request 9 weight banks + 3 feature banks and
+/// hang the NPU.
+fn dense_ic_chunk(s: &Conv2dShape, p: &ConvParams) -> usize {
+    let align = p.align_c.max(1);
+    let oc_tile = 16.min(s.out_c.max(1));
+    let w_per_oc = s.kh * s.kw * FP16_BYTES;
+    let mut chunk = align_up(s.in_c.max(1), align);
+    loop {
+        let aligned = align_up(chunk, align);
+        let wb = div_ceil(oc_tile * chunk * s.kh * s.kw * FP16_BYTES, CBUF_BANK_SIZE);
+        let row_bytes = p.width_stride * aligned * FP16_BYTES;
+        let fb = div_ceil(row_bytes * s.kh.max(1), CBUF_BANK_SIZE);
+        if wb + fb <= 11 || chunk <= align {
+            let _ = w_per_oc;
+            return chunk;
+        }
+        let next = align_up(div_ceil(chunk, 2), align);
+        if next >= chunk {
+            return align;
+        }
+        chunk = next;
+    }
 }
 
 pub fn conv2d_f16(
@@ -1392,7 +1427,18 @@ pub fn conv2d_f16(
 
     // Row tiles: balanced sizes (no 1-row remainder; out_h == 1 is not
     // supported by the kernel configuration).
-    let max_rows = tile_out_rows(&s);
+    let row_probe = if !s.is_depthwise() && s.groups == 1 {
+        let pp = conv_params(&s);
+        let chunk = dense_ic_chunk(&s, &pp);
+        if chunk < s.in_c {
+            Conv2dShape { in_c: chunk, ..s }
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    let max_rows = tile_out_rows(&row_probe);
     let n_tiles = div_ceil(out_h, max_rows.max(1)).max(1);
     let base = out_h / n_tiles;
     let rem = out_h % n_tiles;
@@ -1432,30 +1478,56 @@ pub fn conv2d_f16(
                 sub,
                 weight: packed,
                 c0,
+                ic0: 0,
             });
             c0 += blk;
         }
     } else {
         let weight_per_oc = s.in_c * s.kh * s.kw;
-        let mut oc0 = 0usize;
-        while oc0 < s.out_c {
-            let oc_tile = 16.min(s.out_c - oc0);
-            let ts = Conv2dShape {
-                out_c: oc_tile,
-                ..s
-            };
-            let tp = conv_params(&ts);
-            let packed = pack_weights(
-                &ts,
-                &tp,
-                &weight[oc0 * weight_per_oc..(oc0 + oc_tile) * weight_per_oc],
-            );
-            chan_jobs.push(ChanJob {
-                sub: ts,
-                weight: packed,
-                c0: oc0,
-            });
-            oc0 += oc_tile;
+        let p_full = conv_params(&s);
+        let ic_chunk = if s.groups == 1 {
+            dense_ic_chunk(&s, &p_full)
+        } else {
+            s.in_c
+        };
+        let mut ii0 = 0usize;
+        while ii0 < s.in_c {
+            let chunk = ic_chunk.min(s.in_c - ii0);
+            let mut oc0 = 0usize;
+            while oc0 < s.out_c {
+                let oc_tile = 16.min(s.out_c - oc0);
+                let ts = Conv2dShape {
+                    in_c: chunk,
+                    out_c: oc_tile,
+                    ..s
+                };
+                let tp = conv_params(&ts);
+                let packed = if chunk == s.in_c {
+                    pack_weights(
+                        &ts,
+                        &tp,
+                        &weight[oc0 * weight_per_oc..(oc0 + oc_tile) * weight_per_oc],
+                    )
+                } else {
+                    let kw_elems = s.kh * s.kw;
+                    let mut w_slice = vec![0u16; oc_tile * chunk * kw_elems];
+                    for o in 0..oc_tile {
+                        let src_oc = (oc0 + o) * weight_per_oc + ii0 * kw_elems;
+                        let dst_oc = o * chunk * kw_elems;
+                        w_slice[dst_oc..dst_oc + chunk * kw_elems]
+                            .copy_from_slice(&weight[src_oc..src_oc + chunk * kw_elems]);
+                    }
+                    pack_weights(&ts, &tp, &w_slice)
+                };
+                chan_jobs.push(ChanJob {
+                    sub: ts,
+                    weight: packed,
+                    c0: oc0,
+                    ic0: ii0,
+                });
+                oc0 += oc_tile;
+            }
+            ii0 += chunk;
         }
     }
 
@@ -1531,7 +1603,10 @@ pub fn conv2d_f16(
         let sp = conv_params(&tile_sub);
         let out_c1 = div_ceil(sp.out_channel_field + 1, unpack_c2);
         let ows = sp.out_width_stride;
-        let size = (out_c1 * ows * unpack_c2 * elem_bytes).max(256);
+        // DPU writes padding C1 planes beyond the nominal channel count;
+        // reserve them so jobs cannot overwrite neighbouring output tiles
+        // (or unrelated GEM objects on a reassigned IOVA).
+        let size = ((out_c1 + OUT_EXTRA_PLANES) * ows * unpack_c2 * elem_bytes).max(256);
         out_offs.push(out_total);
         out_sizes.push(size);
         out_total += align_up(size, 4096);
@@ -1620,7 +1695,6 @@ pub fn conv2d_f16(
     write_u64_slice(&mut regcmd_buf, &words);
     regcmd_buf.sync_to_device()?;
     tasks_buf.sync_to_device()?;
-
     super::ensure_family(dev, super::FAMILY_CNA)?;
 
     let mut subcore = [
@@ -1683,11 +1757,11 @@ pub fn conv2d_f16(
                 let dst = &mut result[dst_base..dst_base + out_w];
                 if hw_out_fp16 {
                     for x in 0..out_w {
-                        dst[x] = half::to_f32(w16_all[src_base + x * c2]);
+                        dst[x] += half::to_f32(w16_all[src_base + x * c2]);
                     }
                 } else {
                     for x in 0..out_w {
-                        dst[x] = f32::from_bits(w32_all[src_base + x * c2]);
+                        dst[x] += f32::from_bits(w32_all[src_base + x * c2]);
                     }
                 }
             }
@@ -1741,7 +1815,7 @@ fn pack_tile_input(
                 None
             }
         } else {
-            Some(c)
+            Some(cj.ic0 + c)
         }
     };
     if p.use_nhwc {
@@ -2269,6 +2343,7 @@ impl ConvModel {
                 sub: chans[sc.chan].sub,
                 weight: Vec::new(),
                 c0: chans[sc.chan].c0,
+                ic0: 0,
             };
             let sub = tile_sub_shape(&s, &cj, sc.oy0, sc.m);
             let sp = conv_params(&sub);
@@ -2485,6 +2560,7 @@ impl ConvModel {
                 sub: cb.sub,
                 weight: Vec::new(),
                 c0: cb.c0,
+                ic0: 0,
             };
             let sub = tile_sub_shape(&s, &cj, jd.oy0, jd.m);
             let sl = &slices[jd.slice];

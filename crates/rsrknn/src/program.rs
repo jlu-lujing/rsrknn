@@ -72,13 +72,50 @@ pub enum CpuOp {
         eps: f32,
     },
     Identity,
-    Pad { pads: [usize; 4] },
+    Pad { pads: Vec<usize> },
+    Slice { starts: Vec<usize>, steps: Vec<usize> },
+    Gather {
+        axis: usize,
+        indices: Vec<i64>,
+        idx_dims: Vec<usize>,
+    },
     ResizeNearest { fy: usize, fx: usize },
+    ResizeNearestTo {
+        out_h: usize,
+        out_w: usize,
+        half_pixel: bool,
+    },
+    ResizeBilinear {
+        out_h: usize,
+        out_w: usize,
+        half_pixel: bool,
+    },
+    ConvTranspose {
+        weight: Vec<f32>,
+        bias: Option<Vec<f32>>,
+        groups: usize,
+        kh: usize,
+        kw: usize,
+        stride_h: usize,
+        stride_w: usize,
+        pad_top: usize,
+        pad_left: usize,
+        out_h: usize,
+        out_w: usize,
+    },
     Transpose { perm: Vec<usize> },
     ReduceMean { axes: Vec<usize>, keepdims: bool },
     ReduceSum { axes: Vec<usize>, keepdims: bool },
     MatMul,
     MatMulW { b: Vec<f32>, k: usize, n: usize },
+    MatMulBiasW {
+        b: Vec<f32>,
+        k: usize,
+        n: usize,
+        bias: Option<Vec<f32>>,
+        alpha: f32,
+        beta: f32,
+    },
     Pow,
     Div,
     Log,
@@ -113,6 +150,8 @@ pub struct Program {
     pub outputs: Vec<(String, Vec<usize>)>,
     pub shapes: HashMap<String, Vec<usize>>,
     pub initializers: HashMap<String, OnnxTensor>,
+    /// Compiler-folded Constant nodes needed at runtime (exact f32 values).
+    pub constants: HashMap<String, Tensor>,
     pub fast: std::sync::Mutex<crate::fast::FastCache>,
 }
 
@@ -126,10 +165,142 @@ struct ConstVal {
     vals: Vec<i64>,
 }
 
+fn const_binary_fold(
+    a: &ConstVal,
+    b: &ConstVal,
+    op: &str,
+) -> io::Result<ConstVal> {
+    let (od, ast, bst) = broadcast_dims(&a.dims, &b.dims)?;
+    let total: usize = od.iter().product();
+    let mut vals = Vec::with_capacity(total);
+    for idx in 0..total {
+        let mut rem = idx;
+        let mut ai = 0usize;
+        let mut bi = 0usize;
+        for d in (0..od.len()).rev() {
+            let c = rem % od[d].max(1);
+            rem /= od[d].max(1);
+            ai += c * ast[d];
+            bi += c * bst[d];
+        }
+        let x = a.vals[ai];
+        let y = b.vals[bi];
+        let v = match op {
+            "Add" => x + y,
+            "Sub" => x - y,
+            "Mul" => x * y,
+            "Div" => {
+                if y == 0 {
+                    return Err(err("constant Div by zero"));
+                }
+                ((x as f64) / (y as f64)).round() as i64
+            }
+            _ => return Err(err("unsupported const binary op")),
+        };
+        vals.push(v);
+    }
+    Ok(ConstVal { dims: od, vals })
+}
+
+fn normalize_slice_params(
+    dims: &[usize],
+    starts_i: &[i64],
+    ends_i: &[i64],
+    axes_i: &[i64],
+    steps_i: &[i64],
+) -> io::Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+    let rank = dims.len();
+    if starts_i.len() != ends_i.len() {
+        return Err(err("Slice starts/ends length mismatch"));
+    }
+    let mut starts: Vec<i64> = vec![0; rank];
+    let mut ends: Vec<i64> = dims.iter().map(|&x| x as i64).collect();
+    let mut steps: Vec<i64> = vec![1; rank];
+    for k in 0..starts_i.len() {
+        let ax = if k < axes_i.len() {
+            let a = axes_i[k];
+            if a < 0 {
+                (rank as i64 + a) as usize
+            } else {
+                a as usize
+            }
+        } else if axes_i.is_empty() {
+            k
+        } else {
+            return Err(err("Slice axes length mismatch"));
+        };
+        if ax >= rank {
+            return Err(err("Slice axis out of range"));
+        }
+        let n = dims[ax] as i64;
+        let mut st = starts_i[k];
+        let mut en = ends_i[k];
+        if st < 0 {
+            st += n;
+        }
+        if en < 0 {
+            en += n;
+        }
+        let sp = if k < steps_i.len() { steps_i[k] } else { 1 };
+        if sp <= 0 {
+            return Err(err("Slice negative/zero step unsupported"));
+        }
+        starts[ax] = st.clamp(0, n);
+        ends[ax] = en.clamp(0, n);
+        steps[ax] = sp;
+    }
+    let mut out_dims = vec![0usize; rank];
+    for i in 0..rank {
+        let len = if ends[i] > starts[i] {
+            ((ends[i] - starts[i] + steps[i] - 1) / steps[i]) as usize
+        } else {
+            0
+        };
+        out_dims[i] = len;
+    }
+    Ok((
+        starts.iter().map(|&x| x as usize).collect(),
+        steps.iter().map(|&x| x as usize).collect(),
+        out_dims,
+    ))
+}
+
+fn slice_const(
+    c: &ConstVal,
+    starts: &[usize],
+    steps: &[usize],
+    out_dims: &[usize],
+) -> Vec<i64> {
+    let rank = c.dims.len();
+    let mut src_strides = vec![1usize; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        src_strides[i] = src_strides[i + 1] * c.dims[i + 1];
+    }
+    let total: usize = out_dims.iter().product();
+    let mut out = Vec::with_capacity(total);
+    let mut counters = vec![0usize; rank];
+    for _ in 0..total {
+        let mut si = 0usize;
+        for i in 0..rank {
+            si += (starts[i] + counters[i] * steps[i]) * src_strides[i];
+        }
+        out.push(c.vals[si]);
+        for i in (0..rank).rev() {
+            counters[i] += 1;
+            if counters[i] < out_dims[i] {
+                break;
+            }
+            counters[i] = 0;
+        }
+    }
+    out
+}
+
 struct Compiler<'a> {
     graph: &'a crate::onnx::Graph,
     shapes: HashMap<String, Vec<usize>>,
     consts: HashMap<String, ConstVal>,
+    fconsts: HashMap<String, Tensor>,
     layers: Vec<Layer>,
 }
 
@@ -196,12 +367,41 @@ impl<'a> Compiler<'a> {
             return Ok(c.clone());
         }
         if let Some(t) = self.graph.initializers.get(name) {
+            let vals = match t.as_i64() {
+                Ok(v) => v,
+                Err(_) => t
+                    .as_f32()
+                    .map_err(err)?
+                    .into_iter()
+                    .map(|x| x.round() as i64)
+                    .collect(),
+            };
             return Ok(ConstVal {
                 dims: t.dims.clone(),
-                vals: t.as_i64().map_err(err)?,
+                vals,
             });
         }
         Err(err(format!("{name} is not a constant")))
+    }
+
+    fn const_f32(&self, name: &str) -> io::Result<Vec<f32>> {
+        if let Some(t) = self.fconsts.get(name) {
+            return Ok(t.data.clone());
+        }
+        if let Some(t) = self.graph.initializers.get(name) {
+            return t.as_f32().map_err(err);
+        }
+        if let Some(t) = self.consts.get(name) {
+            return Ok(t.vals.iter().map(|&v| v as f32).collect());
+        }
+        Err(err(format!("{name} is not a constant tensor")))
+    }
+
+    fn const_f32_at(&self, name: &str, idx: usize) -> io::Result<f32> {
+        self.const_f32(name)?
+            .get(idx)
+            .copied()
+            .ok_or_else(|| err(format!("{name} constant index {idx} out of range")))
     }
 
     fn emit(&mut self, op: LayerOp, inputs: Vec<String>, output: String, dims: Vec<usize>) {
@@ -233,6 +433,24 @@ impl<'a> Compiler<'a> {
                         .map(|&v| v.round() as i64)
                         .collect(),
                 };
+                self.shapes.insert(out0.clone(), t.dims.clone());
+                if let Ok(v) = t.as_f32() {
+                    self.fconsts.insert(
+                        out0.clone(),
+                        Tensor {
+                            dims: t.dims.clone(),
+                            data: v,
+                        },
+                    );
+                } else if let Ok(v) = t.as_i64() {
+                    self.fconsts.insert(
+                        out0.clone(),
+                        Tensor {
+                            dims: t.dims.clone(),
+                            data: v.into_iter().map(|x| x as f32).collect(),
+                        },
+                    );
+                }
                 self.consts.insert(
                     out0,
                     ConstVal {
@@ -253,26 +471,63 @@ impl<'a> Compiler<'a> {
                 self.shapes.insert(out0, vec![d.len()]);
             }
             "Gather" => {
-                let data = self.const_val(&node.inputs[0])?;
+                let data_dims = self.dims(&node.inputs[0])?;
+                let axis_raw = node.attr_int("axis").unwrap_or(0);
+                let axis = if axis_raw < 0 {
+                    (data_dims.len() as i64 + axis_raw) as usize
+                } else {
+                    axis_raw as usize
+                };
                 let idx = self.const_val(&node.inputs[1])?;
-                let axis = node.attr_int("axis").unwrap_or(0) as usize;
-                let mut out = Vec::new();
-                for &i in &idx.vals {
-                    let i = if i < 0 { data.dims[axis] as i64 + i } else { i } as usize;
-                    out.push(data.vals[i]);
+                let mut dims = data_dims[..axis].to_vec();
+                dims.extend(idx.dims.iter().copied());
+                dims.extend(data_dims[axis + 1..].iter().copied());
+                let outer: usize = data_dims[..axis].iter().product();
+                let inner: usize = data_dims[axis + 1..].iter().product();
+                let idx_total: usize = idx.dims.iter().product();
+                let axis_len = data_dims[axis];
+                let build = |data: &[i64]| -> io::Result<Vec<i64>> {
+                    let mut out = Vec::with_capacity(outer * idx_total * inner);
+                    for o in 0..outer {
+                        for j in 0..idx_total {
+                            let mut ii = idx.vals[j];
+                            if ii < 0 {
+                                ii += axis_len as i64;
+                            }
+                            if ii < 0 || ii >= axis_len as i64 {
+                                return Err(err("Gather index out of range"));
+                            }
+                            let ii = ii as usize;
+                            for k in 0..inner {
+                                out.push(data[(o * axis_len + ii) * inner + k]);
+                            }
+                        }
+                    }
+                    Ok(out)
+                };
+                if let Ok(data) = self.const_val(&node.inputs[0]) {
+                    let out = build(&data.vals)?;
+                    self.consts.insert(
+                        out0.clone(),
+                        ConstVal {
+                            dims: dims.clone(),
+                            vals: out,
+                        },
+                    );
+                } else {
+                    self.emit(
+                        LayerOp::Cpu {
+                            kind: CpuOp::Gather {
+                                axis,
+                                indices: idx.vals.clone(),
+                                idx_dims: idx.dims.clone(),
+                            },
+                        },
+                        vec![node.inputs[0].clone()],
+                        out0.clone(),
+                        dims.clone(),
+                    );
                 }
-                let mut dims = data.dims.clone();
-                dims[axis] = 1;
-                if idx.dims.is_empty() {
-                    dims.remove(axis);
-                }
-                self.consts.insert(
-                    out0.clone(),
-                    ConstVal {
-                        dims: dims.clone(),
-                        vals: out,
-                    },
-                );
                 self.shapes.insert(out0, dims);
             }
             "Unsqueeze" => {
@@ -368,29 +623,21 @@ impl<'a> Compiler<'a> {
             }
             "Conv" => {
                 let xd = self.dims(&node.inputs[0])?;
-                if xd.len() != 4 || xd[0] != 1 {
+                if xd.len() != 4 || xd[0] == 0 {
                     return Err(err(format!("Conv {}: bad input dims {:?}", node.name, xd)));
                 }
                 let in_c = xd[1];
                 let in_h = xd[2];
                 let in_w = xd[3];
-                let w = self
-                    .graph
-                    .initializers
-                    .get(&node.inputs[1])
-                    .ok_or_else(|| err(format!("Conv {}: weight {} not initializer", node.name, node.inputs[1])))?
-                    .clone();
-                if w.dims.len() != 4 {
-                    return Err(err(format!("Conv {}: bad weight dims {:?}", node.name, w.dims)));
+                let wdims = self.dims(&node.inputs[1])?;
+                let wf = self.const_f32(&node.inputs[1])?;
+                if wdims.len() != 4 {
+                    return Err(err(format!("Conv {}: bad weight dims {:?}", node.name, wdims)));
                 }
-                let out_c = w.dims[0];
-                let kh = w.dims[2];
-                let kw = w.dims[3];
+                let out_c = wdims[0];
+                let kh = wdims[2];
+                let kw = wdims[3];
                 let group = node.attr_int("group").unwrap_or(1) as usize;
-                let pads: Vec<usize> = node
-                    .attr_ints("pads")
-                    .map(|p| p.iter().map(|&x| x as usize).collect())
-                    .unwrap_or_else(|| vec![0, 0, 0, 0]);
                 let strides: Vec<usize> = node
                     .attr_ints("strides")
                     .map(|p| p.iter().map(|&x| x as usize).collect())
@@ -398,12 +645,25 @@ impl<'a> Compiler<'a> {
                 if node.attr_ints("dilations").map(|d| d != [1, 1]).unwrap_or(false) {
                     return Err(err(format!("Conv {}: dilations unsupported", node.name)));
                 }
-                if let Some(auto_pad) = node.attrs.get("auto_pad") {
-                    if let Attr::Bytes(b) = auto_pad {
-                        let s = String::from_utf8_lossy(b);
-                        if s != "NOTSET" {
-                            return Err(err(format!("Conv {}: auto_pad {s} unsupported", node.name)));
-                        }
+                let mut pads: Vec<usize> = node
+                    .attr_ints("pads")
+                    .map(|p| p.iter().map(|&x| x as usize).collect())
+                    .unwrap_or_else(|| vec![0, 0, 0, 0]);
+                if let Some(Attr::Bytes(b)) = node.attrs.get("auto_pad") {
+                    let ap = String::from_utf8_lossy(b);
+                    if ap == "SAME_UPPER" || ap == "SAME_LOWER" {
+                        let out_h = (in_h + strides[0] - 1) / strides[0];
+                        let out_w = (in_w + strides[1] - 1) / strides[1];
+                        let th = ((out_h - 1) * strides[0] + kh).saturating_sub(in_h);
+                        let tw = ((out_w - 1) * strides[1] + kw).saturating_sub(in_w);
+                        let (pt, pb, pl, pr) = if ap == "SAME_LOWER" {
+                            ((th + 1) / 2, th / 2, (tw + 1) / 2, tw / 2)
+                        } else {
+                            (th / 2, th - th / 2, tw / 2, tw - tw / 2)
+                        };
+                        pads = vec![pt, pl, pb, pr];
+                    } else if ap != "NOTSET" && !ap.is_empty() {
+                        return Err(err(format!("Conv {}: auto_pad {ap} unsupported", node.name)));
                     }
                 }
                 let shape = Conv2dShape {
@@ -423,14 +683,9 @@ impl<'a> Compiler<'a> {
                 };
                 let out_h = shape.out_h();
                 let out_w = shape.out_w();
-                let weight = f32_tensor_to_u16(&w)?;
+                let weight: Vec<u16> = wf.iter().map(|&x| from_f32(x)).collect();
                 let bias = if node.inputs.len() > 2 && !node.inputs[2].is_empty() {
-                    let b = self
-                        .graph
-                        .initializers
-                        .get(&node.inputs[2])
-                        .ok_or_else(|| err(format!("Conv {}: bias not initializer", node.name)))?;
-                    Some(b.as_f32().map_err(err)?)
+                    Some(self.const_f32(&node.inputs[2])?)
                 } else {
                     None
                 };
@@ -438,17 +693,82 @@ impl<'a> Compiler<'a> {
                     LayerOp::Conv { shape, weight, bias },
                     vec![node.inputs[0].clone()],
                     out0,
-                    vec![1, out_c, out_h, out_w],
+                    vec![xd[0], out_c, out_h, out_w],
+                );
+            }
+            "ConvTranspose" => {
+                let xd = self.dims(&node.inputs[0])?;
+                if xd.len() != 4 || xd[0] == 0 {
+                    return Err(err(format!("ConvTranspose {}: bad input dims {:?}", node.name, xd)));
+                }
+                let w = self
+                    .graph
+                    .initializers
+                    .get(&node.inputs[1])
+                    .ok_or_else(|| err(format!("ConvTranspose {}: weight not initializer", node.name)))?;
+                if w.dims.len() != 4 {
+                    return Err(err(format!("ConvTranspose {}: bad weight dims {:?}", node.name, w.dims)));
+                }
+                let in_c = xd[1];
+                let in_h = xd[2];
+                let in_w = xd[3];
+                let groups = node.attr_int("group").unwrap_or(1) as usize;
+                let kh = w.dims[2];
+                let kw = w.dims[3];
+                let out_c = w.dims[1] * groups;
+                if w.dims[0] != in_c {
+                    return Err(err(format!("ConvTranspose {}: weight in_c mismatch", node.name)));
+                }
+                let strides = node.attr_ints("strides").map(|v| v.to_vec()).unwrap_or_else(|| vec![1, 1]);
+                let (sh, sw) = (strides[0] as usize, strides[1] as usize);
+                let pads = node.attr_ints("pads").map(|v| v.to_vec()).unwrap_or_else(|| vec![0, 0, 0, 0]);
+                let (pt, pl, pb, pr) = (pads[0] as usize, pads[1] as usize, pads[2] as usize, pads[3] as usize);
+                let out_pad = node.attr_ints("output_padding").map(|v| v.to_vec()).unwrap_or_else(|| vec![0, 0]);
+                let out_h = (in_h - 1) * sh + kh + out_pad[0] as usize - pt - pb;
+                let out_w = (in_w - 1) * sw + kw + out_pad[1] as usize - pl - pr;
+                let weight = w.as_f32().map_err(err)?;
+                let bias = if node.inputs.len() > 2 && !node.inputs[2].is_empty() {
+                    Some(scalar_f32_vec(self.graph, &node.inputs[2])?)
+                } else {
+                    None
+                };
+                self.emit(
+                    LayerOp::Cpu {
+                        kind: CpuOp::ConvTranspose {
+                            weight,
+                            bias,
+                            groups,
+                            kh,
+                            kw,
+                            stride_h: sh,
+                            stride_w: sw,
+                            pad_top: pt,
+                            pad_left: pl,
+                            out_h,
+                            out_w,
+                        },
+                    },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    vec![xd[0], out_c, out_h, out_w],
                 );
             }
             "Cast" => {
                 let d = self.dims(&node.inputs[0])?;
-                self.emit(
-                    LayerOp::Cpu { kind: CpuOp::Identity },
-                    vec![node.inputs[0].clone()],
-                    out0,
-                    d,
-                );
+                if let Ok(c) = self.const_val(&node.inputs[0]) {
+                    if let Some(ft) = self.fconsts.get(&node.inputs[0]).cloned() {
+                        self.fconsts.insert(out0.clone(), ft);
+                    }
+                    self.consts.insert(out0.clone(), c);
+                    self.shapes.insert(out0, d);
+                } else {
+                    self.emit(
+                        LayerOp::Cpu { kind: CpuOp::Identity },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        d,
+                    );
+                }
             }
             "Pow" => {
                 let da = self.dims(&node.inputs[0])?;
@@ -464,13 +784,29 @@ impl<'a> Compiler<'a> {
             "Div" => {
                 let da = self.dims(&node.inputs[0])?;
                 let db = self.dims(&node.inputs[1])?;
-                let (od, _, _) = broadcast_dims(&da, &db)?;
-                self.emit(
-                    LayerOp::Cpu { kind: CpuOp::Div },
-                    vec![node.inputs[0].clone(), node.inputs[1].clone()],
-                    out0,
-                    od,
-                );
+                if let (Ok(a), Ok(b)) = (
+                    self.const_val(&node.inputs[0]),
+                    self.const_val(&node.inputs[1]),
+                ) {
+                    let c = const_binary_fold(&a, &b, "Div")?;
+                    self.shapes.insert(out0.clone(), c.dims.clone());
+                    self.fconsts.insert(
+                        out0.clone(),
+                        Tensor {
+                            dims: c.dims.clone(),
+                            data: c.vals.iter().map(|&v| v as f32).collect(),
+                        },
+                    );
+                    self.consts.insert(out0, c);
+                } else {
+                    let (od, _, _) = broadcast_dims(&da, &db)?;
+                    self.emit(
+                        LayerOp::Cpu { kind: CpuOp::Div },
+                        vec![node.inputs[0].clone(), node.inputs[1].clone()],
+                        out0,
+                        od,
+                    );
+                }
             }
             "Log" => {
                 let d = self.dims(&node.inputs[0])?;
@@ -485,10 +821,10 @@ impl<'a> Compiler<'a> {
                 let mut min = f32::NEG_INFINITY;
                 let mut max = f32::INFINITY;
                 if node.inputs.len() > 1 && !node.inputs[1].is_empty() {
-                    min = scalar_f32(self.graph, &node.inputs[1])?;
+                    min = self.const_f32_at(&node.inputs[1], 0)?;
                 }
                 if node.inputs.len() > 2 && !node.inputs[2].is_empty() {
-                    max = scalar_f32(self.graph, &node.inputs[2])?;
+                    max = self.const_f32_at(&node.inputs[2], 0)?;
                 }
                 if let Some(v) = node.attr_float("min") {
                     min = v;
@@ -507,38 +843,44 @@ impl<'a> Compiler<'a> {
             "Add" | "Sub" | "Mul" => {
                 let da = self.dims(&node.inputs[0])?;
                 let db = self.dims(&node.inputs[1])?;
-                if da != db {
-                    return Err(err(format!(
-                        "{} {}: broadcast {:?} vs {:?} unsupported",
-                        node.op_type, node.name, da, db
-                    )));
+                if let (Ok(a), Ok(b)) = (
+                    self.const_val(&node.inputs[0]),
+                    self.const_val(&node.inputs[1]),
+                ) {
+                    let c = const_binary_fold(&a, &b, node.op_type.as_str())?;
+                    self.shapes.insert(out0.clone(), c.dims.clone());
+                    self.fconsts.insert(
+                        out0.clone(),
+                        Tensor {
+                            dims: c.dims.clone(),
+                            data: c.vals.iter().map(|&v| v as f32).collect(),
+                        },
+                    );
+                    self.consts.insert(out0, c);
+                } else {
+                    let (od, _, _) = broadcast_dims(&da, &db)?;
+                    let op = match node.op_type.as_str() {
+                        "Add" => EltwiseOp::Add,
+                        "Sub" => EltwiseOp::Sub,
+                        _ => EltwiseOp::Mul,
+                    };
+                    self.emit(
+                        LayerOp::Eltwise { op },
+                        vec![node.inputs[0].clone(), node.inputs[1].clone()],
+                        out0,
+                        od,
+                    );
                 }
-                let op = match node.op_type.as_str() {
-                    "Add" => EltwiseOp::Add,
-                    "Sub" => EltwiseOp::Sub,
-                    _ => EltwiseOp::Mul,
-                };
-                self.emit(
-                    LayerOp::Eltwise { op },
-                    vec![node.inputs[0].clone(), node.inputs[1].clone()],
-                    out0,
-                    da,
-                );
             }
             "Max" => {
                 let da = self.dims(&node.inputs[0])?;
                 let db = self.dims(&node.inputs[1])?;
-                if da != db {
-                    return Err(err(format!(
-                        "Max {}: broadcast {:?} vs {:?} unsupported",
-                        node.name, da, db
-                    )));
-                }
+                let (od, _, _) = broadcast_dims(&da, &db)?;
                 self.emit(
                     LayerOp::Cpu { kind: CpuOp::MaxEl },
                     vec![node.inputs[0].clone(), node.inputs[1].clone()],
                     out0,
-                    da,
+                    od,
                 );
             }
             "Relu" => {
@@ -721,16 +1063,35 @@ impl<'a> Compiler<'a> {
             "MatMul" => {
                 let ad = self.dims(&node.inputs[0])?;
                 let bd = self.dims(&node.inputs[1])?;
-                if ad.len() == 2 && bd.len() == 2 && ad[0] == 1 && ad[1] == bd[0] {
-                    let b = self
-                        .graph
-                        .initializers
-                        .get(&node.inputs[1])
-                        .ok_or_else(|| err(format!("MatMul {}: B not initializer", node.name)))?
-                        .clone();
-                    let bf = b.as_f32().map_err(err)?;
-                    let k = ad[1];
-                    let n = bd[1];
+                if ad.len() < 2 || bd.len() < 2 {
+                    return Err(err(format!("MatMul {}: bad dims {:?} x {:?}", node.name, ad, bd)));
+                }
+                let ra = ad.len();
+                let rb = bd.len();
+                let k = ad[ra - 1];
+                if bd[rb - 2] != k {
+                    return Err(err(format!("MatMul {}: k mismatch {:?} x {:?}", node.name, ad, bd)));
+                }
+                let m = ad[ra - 2];
+                let n = bd[rb - 1];
+                let abatch = &ad[..ra - 2];
+                let bbatch = &bd[..rb - 2];
+                let brank = abatch.len().max(bbatch.len());
+                let mut ab = vec![1usize; brank];
+                let mut bb = vec![1usize; brank];
+                ab[brank - abatch.len()..].copy_from_slice(abatch);
+                bb[brank - bbatch.len()..].copy_from_slice(bbatch);
+                let mut out_dims = Vec::with_capacity(brank + 2);
+                for i in 0..brank {
+                    if ab[i] != bb[i] && ab[i] != 1 && bb[i] != 1 {
+                        return Err(err(format!("MatMul {}: batch broadcast mismatch", node.name)));
+                    }
+                    out_dims.push(ab[i].max(bb[i]));
+                }
+                out_dims.push(m);
+                out_dims.push(n);
+                if ra == 2 && rb == 2 && m == 1 {
+                    let bf = self.const_f32(&node.inputs[1])?;
                     let mut wt = vec![0u16; k * n];
                     for i in 0..k {
                         for o in 0..n {
@@ -750,13 +1111,11 @@ impl<'a> Compiler<'a> {
                         out0,
                         vec![1, n],
                     );
-                } else if let Some(b) = self.graph.initializers.get(&node.inputs[1]) {
-                    let bf = b.as_f32().map_err(err)?;
-                    let last = ad.len() - 1;
-                    let k = ad[last];
-                    let n = bd[bd.len() - 1];
-                    let mut out_dims = ad.clone();
-                    out_dims[last] = n;
+                } else if ra == 2 && rb == 2
+                    && (self.graph.initializers.contains_key(&node.inputs[1])
+                        || self.fconsts.contains_key(&node.inputs[1]))
+                {
+                    let bf = self.const_f32(&node.inputs[1])?;
                     self.emit(
                         LayerOp::Cpu {
                             kind: CpuOp::MatMulW {
@@ -770,10 +1129,6 @@ impl<'a> Compiler<'a> {
                         out_dims,
                     );
                 } else {
-                    let last = ad.len() - 1;
-                    let n_cols = bd[bd.len() - 1];
-                    let mut out_dims = ad.clone();
-                    out_dims[last] = n_cols;
                     self.emit(
                         LayerOp::Cpu { kind: CpuOp::MatMul },
                         vec![node.inputs[0].clone(), node.inputs[1].clone()],
@@ -788,10 +1143,7 @@ impl<'a> Compiler<'a> {
                 let eps = node.attr_float("epsilon").unwrap_or(1e-5);
                 let get = |idx: usize| -> Option<Vec<f32>> {
                     if idx < node.inputs.len() && !node.inputs[idx].is_empty() {
-                        self.graph
-                            .initializers
-                            .get(&node.inputs[idx])
-                            .and_then(|t| t.as_f32().ok())
+                        self.const_f32(&node.inputs[idx]).ok()
                     } else {
                         None
                     }
@@ -886,32 +1238,124 @@ impl<'a> Compiler<'a> {
                     );
                 }
             }
+            "Slice" => {
+                let d = self.dims(&node.inputs[0])?;
+                let get_ints = |cmp: &Self, idx: usize, attr: &str| -> io::Result<Vec<i64>> {
+                    if node.inputs.len() > idx && !node.inputs[idx].is_empty() {
+                        Ok(cmp.const_val(&node.inputs[idx])?.vals)
+                    } else if let Some(a) = node.attr_ints(attr) {
+                        Ok(a.to_vec())
+                    } else {
+                        Ok(Vec::new())
+                    }
+                };
+                let starts_i = get_ints(&self, 1, "starts")?;
+                let ends_i = get_ints(&self, 2, "ends")?;
+                let mut axes_i = get_ints(&self, 3, "axes")?;
+                if axes_i.is_empty() {
+                    axes_i = (0..starts_i.len() as i64).collect();
+                }
+                let steps_i = get_ints(&self, 4, "steps")?;
+                let (starts, steps, out_dims) =
+                    normalize_slice_params(&d, &starts_i, &ends_i, &axes_i, &steps_i)?;
+                if let Ok(c) = self.const_val(&node.inputs[0]) {
+                    if c.dims == d {
+                        let vals = slice_const(&c, &starts, &steps, &out_dims);
+                        self.consts.insert(
+                            out0.clone(),
+                            ConstVal {
+                                dims: out_dims.clone(),
+                                vals,
+                            },
+                        );
+                        self.shapes.insert(out0, out_dims);
+                        return Ok(());
+                    }
+                }
+                self.emit(
+                    LayerOp::Cpu {
+                        kind: CpuOp::Slice { starts, steps },
+                    },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    out_dims,
+                );
+            }
+            "Split" => {
+                let d = self.dims(&node.inputs[0])?;
+                let axis_raw = node.attr_int("axis").unwrap_or(0);
+                let axis = if axis_raw < 0 {
+                    (d.len() as i64 + axis_raw) as usize
+                } else {
+                    axis_raw as usize
+                };
+                let split_sizes: Vec<usize> = if node.inputs.len() > 1 && !node.inputs[1].is_empty() {
+                    self.const_val(&node.inputs[1])?.vals.iter().map(|&x| x as usize).collect()
+                } else if let Some(a) = node.attr_ints("split") {
+                    a.iter().map(|&x| x as usize).collect()
+                } else {
+                    let n = node.outputs.len();
+                    vec![d[axis] / n; n]
+                };
+                if split_sizes.iter().sum::<usize>() != d[axis] {
+                    return Err(err(format!("Split {}: split sizes mismatch", node.name)));
+                }
+                let mut off = 0usize;
+                for (oi, &sz) in split_sizes.iter().enumerate() {
+                    let out_name = node
+                        .outputs
+                        .get(oi)
+                        .ok_or_else(|| err(format!("Split {}: missing output {oi}", node.name)))?
+                        .clone();
+                    let mut starts = vec![0usize; d.len()];
+                    let mut steps = vec![1usize; d.len()];
+                    let mut out_dims = d.clone();
+                    starts[axis] = off;
+                    out_dims[axis] = sz;
+                    steps[axis] = 1;
+                    self.emit(
+                        LayerOp::Cpu {
+                            kind: CpuOp::Slice { starts, steps },
+                        },
+                        vec![node.inputs[0].clone()],
+                        out_name,
+                        out_dims,
+                    );
+                    off += sz;
+                }
+            }
             "Pad" => {
                 let d = self.dims(&node.inputs[0])?;
-                let pads: Vec<i64> = if node.inputs.len() > 1 && !node.inputs[1].is_empty() {
+                let pads_i: Vec<i64> = if node.inputs.len() > 1 && !node.inputs[1].is_empty() {
                     self.const_val(&node.inputs[1])?.vals
                 } else {
                     node.attr_ints("pads").map(|p| p.to_vec()).unwrap_or_default()
                 };
-                // 4D NCHW: pads = [n1,c1,h1,w1, n2,c2,h2,w2]
-                let (pt, pl, pb, pr) = (
-                    pads[2] as usize,
-                    pads[3] as usize,
-                    pads[6] as usize,
-                    pads[7] as usize,
-                );
-                let mode = node
-                    .attr_ints("mode")
-                    .and_then(|m| m.first().copied())
-                    .unwrap_or(0);
-                if mode != 0 {
-                    return Err(err(format!("Pad {}: mode != constant unsupported", node.name)));
+                if let Some(crate::onnx::Attr::Bytes(mode)) = node.attrs.get("mode") {
+                    if mode != b"constant" {
+                        return Err(err(format!("Pad {}: mode != constant unsupported", node.name)));
+                    }
                 }
-                let out_dims = vec![d[0], d[1], d[2] + pt + pb, d[3] + pl + pr];
+                let rank = d.len();
+                if pads_i.len() != 2 * rank {
+                    return Err(err(format!(
+                        "Pad {}: pads len {} != 2*rank {}",
+                        node.name, pads_i.len(), rank
+                    )));
+                }
+                let mut pads = Vec::with_capacity(2 * rank);
+                for &p in &pads_i {
+                    if p < 0 {
+                        return Err(err(format!("Pad {}: negative pad unsupported", node.name)));
+                    }
+                    pads.push(p as usize);
+                }
+                let mut out_dims = d.clone();
+                for i in 0..rank {
+                    out_dims[i] = d[i] + pads[i] + pads[rank + i];
+                }
                 self.emit(
-                    LayerOp::Cpu {
-                        kind: CpuOp::Pad { pads: [pt, pl, pb, pr] },
-                    },
+                    LayerOp::Cpu { kind: CpuOp::Pad { pads } },
                     vec![node.inputs[0].clone()],
                     out0,
                     out_dims,
@@ -945,28 +1389,65 @@ impl<'a> Compiler<'a> {
             }
             "Resize" => {
                 let d = self.dims(&node.inputs[0])?;
-                // scales/sizes input
-                let mut fy = 1usize;
-                let mut fx = 1usize;
-                // inputs: [X, roi, scales(f32), sizes(i64)]
+                if d.len() != 4 {
+                    return Err(err(format!("Resize {}: bad dims {:?}", node.name, d)));
+                }
+                let mut out_h = d[2];
+                let mut out_w = d[3];
+                let mut have_sizes = false;
                 if node.inputs.len() > 3 && !node.inputs[3].is_empty() {
-                    let sizes = self.const_val(&node.inputs[3])?.vals;
-                    if sizes.len() == 4 {
-                        fy = (sizes[2] as usize) / d[2];
-                        fx = (sizes[3] as usize) / d[3];
-                    }
-                } else if node.inputs.len() > 2 && !node.inputs[2].is_empty() {
-                    let sc = self.const_val(&node.inputs[2])?.vals;
-                    if sc.len() == 4 {
-                        fy = sc[2].max(1) as usize;
-                        fx = sc[3].max(1) as usize;
+                    if let Ok(v) = self.const_val(&node.inputs[3]) {
+                        if v.vals.len() == 4 {
+                            out_h = v.vals[2].max(1) as usize;
+                            out_w = v.vals[3].max(1) as usize;
+                            have_sizes = true;
+                        }
                     }
                 }
-                let out_dims = vec![d[0], d[1], d[2] * fy, d[3] * fx];
+                if !have_sizes {
+                    let mut fy = 1usize;
+                    let mut fx = 1usize;
+                    if node.inputs.len() > 2 && !node.inputs[2].is_empty() {
+                        if let Ok(v) = self.const_val(&node.inputs[2]) {
+                            if v.vals.len() == 4 {
+                                fy = v.vals[2].max(1) as usize;
+                                fx = v.vals[3].max(1) as usize;
+                            }
+                        }
+                    } else if let Some(a) = node.attr_ints("scales") {
+                        if a.len() == 4 {
+                            fy = a[2].max(1) as usize;
+                            fx = a[3].max(1) as usize;
+                        }
+                    }
+                    out_h = d[2].saturating_mul(fy);
+                    out_w = d[3].saturating_mul(fx);
+                }
+                let mode = match node.attrs.get("mode") {
+                    Some(crate::onnx::Attr::Bytes(b)) => String::from_utf8_lossy(b).to_string(),
+                    _ => "nearest".to_string(),
+                };
+                let coord = match node.attrs.get("coordinate_transformation_mode") {
+                    Some(crate::onnx::Attr::Bytes(b)) => String::from_utf8_lossy(b).to_string(),
+                    _ => "half_pixel".to_string(),
+                };
+                let half_pixel = coord != "asymmetric" && coord != "align_corners";
+                let out_dims = vec![d[0], d[1], out_h, out_w];
+                let kind = if mode == "linear" || mode == "bilinear" {
+                    CpuOp::ResizeBilinear { out_h, out_w, half_pixel }
+                } else if out_h % d[2] == 0 && out_w % d[3] == 0 {
+                    let fy = out_h / d[2];
+                    let fx = out_w / d[3];
+                    if fy >= 1 && fx >= 1 && (fy == fx || !half_pixel) {
+                        CpuOp::ResizeNearest { fy, fx }
+                    } else {
+                        CpuOp::ResizeNearestTo { out_h, out_w, half_pixel }
+                    }
+                } else {
+                    CpuOp::ResizeNearestTo { out_h, out_w, half_pixel }
+                };
                 self.emit(
-                    LayerOp::Cpu {
-                        kind: CpuOp::ResizeNearest { fy, fx },
-                    },
+                    LayerOp::Cpu { kind },
                     vec![node.inputs[0].clone()],
                     out0,
                     out_dims,
@@ -985,19 +1466,37 @@ impl<'a> Compiler<'a> {
                     out_dims,
                 );
             }
-            "Identity" | "Dropout" | "Squeeze" => {
+            "Identity" | "Dropout" => {
                 let d = self.dims(&node.inputs[0])?;
+                self.emit(
+                    LayerOp::Cpu { kind: CpuOp::Identity },
+                    vec![node.inputs[0].clone()],
+                    out0,
+                    d,
+                );
+            }
+            "Squeeze" => {
+                let d = self.dims(&node.inputs[0])?;
+                let mut axes: Vec<usize> = if node.inputs.len() > 1 && !node.inputs[1].is_empty() {
+                    self.const_val(&node.inputs[1])?.vals.iter().map(|&x| {
+                        if x < 0 { (d.len() as i64 + x) as usize } else { x as usize }
+                    }).collect()
+                } else {
+                    node.attr_ints("axes").map(|a| a.iter().map(|&x| {
+                        if x < 0 { (d.len() as i64 + x) as usize } else { x as usize }
+                    }).collect()).unwrap_or_default()
+                };
                 let mut out_dims = d.clone();
-                if node.op_type == "Squeeze" {
-                    let axes: Vec<usize> = if node.inputs.len() > 1 && !node.inputs[1].is_empty() {
-                        self.const_val(&node.inputs[1])?.vals.iter().map(|&x| x as usize).collect()
-                    } else {
-                        node.attr_ints("axes").map(|a| a.iter().map(|&x| x as usize).collect()).unwrap_or_default()
-                    };
-                    for a in axes {
-                        out_dims[a] = 1;
+                if axes.is_empty() {
+                    out_dims.retain(|&x| x != 1);
+                } else {
+                    axes.sort_unstable();
+                    axes.dedup();
+                    for &a in axes.iter().rev() {
+                        if a < out_dims.len() && out_dims[a] == 1 {
+                            out_dims.remove(a);
+                        }
                     }
-                    out_dims.retain(|&x| x != 1 || d.contains(&1));
                 }
                 self.emit(
                     LayerOp::Cpu { kind: CpuOp::Identity },
@@ -1015,7 +1514,7 @@ impl<'a> Compiler<'a> {
                     LayerOp::GlobalAveragePool,
                     vec![node.inputs[0].clone()],
                     out0,
-                    vec![1, d[1], 1, 1],
+                    vec![d[0], d[1], 1, 1],
                 );
             }
             "AveragePool" => {
@@ -1048,7 +1547,7 @@ impl<'a> Compiler<'a> {
                         LayerOp::GlobalAveragePool,
                         vec![node.inputs[0].clone()],
                         out0,
-                        vec![1, d[1], 1, 1],
+                        vec![d[0], d[1], 1, 1],
                     );
                 } else {
                     self.emit(
@@ -1069,12 +1568,8 @@ impl<'a> Compiler<'a> {
             }
             "Gemm" => {
                 let ad = self.dims(&node.inputs[0])?;
-                let b = self
-                    .graph
-                    .initializers
-                    .get(&node.inputs[1])
-                    .ok_or_else(|| err(format!("Gemm {}: B not initializer", node.name)))?
-                    .clone();
+                let b_dims = self.dims(&node.inputs[1])?;
+                let bf = self.const_f32(&node.inputs[1])?;
                 let alpha = node.attr_float("alpha").unwrap_or(1.0);
                 let beta = node.attr_float("beta").unwrap_or(1.0);
                 let trans_a = node.attr_int("transA").unwrap_or(0);
@@ -1082,55 +1577,72 @@ impl<'a> Compiler<'a> {
                 if trans_a != 0 {
                     return Err(err(format!("Gemm {}: transA unsupported", node.name)));
                 }
-                if ad.len() != 2 || ad[0] != 1 {
+                if ad.len() != 2 || ad[0] == 0 {
                     return Err(err(format!("Gemm {}: bad A dims {:?}", node.name, ad)));
                 }
+                let m = ad[0];
                 let k = ad[1];
-                let bf = b.as_f32().map_err(err)?;
-                let (n, weight_t) = if trans_b == 1 {
-                    // B is [n, k]
-                    let n = b.dims[0];
-                    if b.dims[1] != k {
-                        return Err(err(format!("Gemm {}: B {:?} vs k={}", node.name, b.dims, k)));
+                let (n, b_kn) = if trans_b == 1 {
+                    let n = b_dims[0];
+                    if b_dims[1] != k {
+                        return Err(err(format!("Gemm {}: B {:?} vs k={}", node.name, b_dims, k)));
                     }
-                    let mut wt = vec![0u16; k * n];
+                    let mut bk = vec![0f32; k * n];
                     for o in 0..n {
                         for i in 0..k {
-                            wt[i * n + o] = from_f32(bf[o * k + i]);
+                            bk[i * n + o] = bf[o * k + i];
                         }
                     }
-                    (n, wt)
+                    (n, bk)
                 } else {
-                    let n = b.dims[1];
-                    if b.dims[0] != k {
-                        return Err(err(format!("Gemm {}: B {:?} vs k={}", node.name, b.dims, k)));
+                    let n = b_dims[1];
+                    if b_dims[0] != k {
+                        return Err(err(format!("Gemm {}: B {:?} vs k={}", node.name, b_dims, k)));
                     }
-                    let mut wt = vec![0u16; k * n];
-                    for i in 0..k {
-                        for o in 0..n {
-                            wt[i * n + o] = from_f32(bf[i * n + o]);
-                        }
-                    }
-                    (n, wt)
+                    (n, bf)
                 };
                 let bias = if node.inputs.len() > 2 && !node.inputs[2].is_empty() {
-                    Some(scalar_f32_vec(self.graph, &node.inputs[2])?)
+                    Some(self.const_f32(&node.inputs[2])?)
                 } else {
                     None
                 };
-                self.emit(
-                    LayerOp::Gemm {
-                        k,
-                        n,
-                        weight_t,
-                        bias,
-                        alpha,
-                        beta,
-                    },
-                    vec![node.inputs[0].clone()],
-                    out0,
-                    vec![1, n],
-                );
+                if m == 1 {
+                    let mut weight_t = vec![0u16; k * n];
+                    for i in 0..k {
+                        for o in 0..n {
+                            weight_t[i * n + o] = from_f32(b_kn[i * n + o]);
+                        }
+                    }
+                    self.emit(
+                        LayerOp::Gemm {
+                            k,
+                            n,
+                            weight_t,
+                            bias,
+                            alpha,
+                            beta,
+                        },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        vec![1, n],
+                    );
+                } else {
+                    self.emit(
+                        LayerOp::Cpu {
+                            kind: CpuOp::MatMulBiasW {
+                                b: b_kn,
+                                k,
+                                n,
+                                bias,
+                                alpha,
+                                beta,
+                            },
+                        },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        vec![m, n],
+                    );
+                }
             }
             other => {
                 return Err(err(format!(
@@ -1174,6 +1686,7 @@ pub fn compile(model: &Model) -> io::Result<Program> {
         graph: g,
         shapes: HashMap::new(),
         consts: HashMap::new(),
+        fconsts: HashMap::new(),
         layers: Vec::new(),
     };
     let mut inputs: Vec<(String, Vec<usize>)> = Vec::new();
@@ -1325,6 +1838,7 @@ pub fn compile(model: &Model) -> io::Result<Program> {
         outputs,
         shapes: c.shapes,
         initializers: g.initializers.clone(),
+        constants: c.fconsts,
         inputs,
         fast: std::sync::Mutex::new(crate::fast::FastCache::Unbuilt),
     })
@@ -1616,6 +2130,24 @@ impl Program {
 
     /// Like [`run`](Self::run) but calls `observe` after every layer with the
     /// produced tensor.
+    /// Debug helper: run generically and capture selected layer outputs.
+    pub fn run_debug_outputs(
+        &self,
+        dev: &Device,
+        input: &Tensor,
+        wanted: &[String],
+    ) -> io::Result<HashMap<String, Tensor>> {
+        let mut map = HashMap::new();
+        map.insert(self.input_name.clone(), input.clone());
+        let mut found = HashMap::new();
+        self.run_observed_map(dev, &map, |_, layer, tensor| {
+            if wanted.iter().any(|w| w == &layer.output) {
+                found.insert(layer.output.clone(), tensor.clone());
+            }
+        })?;
+        Ok(found)
+    }
+
     fn run_observed_map(
         &self,
         dev: &Device,
@@ -1646,7 +2178,12 @@ impl Program {
                 }
             }
         }
-        // Seed constant tensors so binary ops can reference initializers.
+        // Seed runtime constants (folded Constant nodes) and initializers.
+        for (name, t) in &self.constants {
+            if !vals.contains_key(name) {
+                vals.insert(name.clone(), t.clone());
+            }
+        }
         for (name, t) in &self.initializers {
             if vals.contains_key(name) {
                 continue;
@@ -1673,17 +2210,27 @@ impl Program {
             let data: Vec<f32> = (|| -> io::Result<Vec<f32>> { Ok(match &layer.op {
                 LayerOp::Conv { shape, weight, bias } => {
                     let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                    let inp16 = to_u16(&x.data);
-                    let mut out = conv2d_f16(dev, *shape, &inp16, weight)?;
-                    if let Some(b) = bias {
-                        let out_c = shape.out_c;
-                        let atoms = out.len() / out_c;
-                        for c in 0..out_c {
-                            let bv = b[c];
-                            for a in 0..atoms {
-                                out[c * atoms + a] += bv;
+                    let batch = x.dims[0];
+                    let in_plane = shape.in_c * shape.in_h * shape.in_w;
+                    let out_plane = shape.out_c * shape.out_h() * shape.out_w();
+                    let mut out = Vec::with_capacity(batch * out_plane);
+                    for bi in 0..batch {
+                        let inp16: Vec<u16> = x.data[bi * in_plane..(bi + 1) * in_plane]
+                            .iter()
+                            .map(|&v| from_f32(v))
+                            .collect();
+                        let mut part = conv2d_f16(dev, *shape, &inp16, weight)?;
+                        if let Some(b) = bias {
+                            let out_c = shape.out_c;
+                            let atoms = part.len() / out_c;
+                            for c in 0..out_c {
+                                let bv = b[c];
+                                for a in 0..atoms {
+                                    part[c * atoms + a] += bv;
+                                }
                             }
                         }
+                        out.extend_from_slice(&part);
                     }
                     out
                 }
@@ -1696,30 +2243,54 @@ impl Program {
                     // between CNA and DPU-EW families needs a ~107 ms reset.
                     let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                     let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
-                    a.data
-                        .iter()
-                        .zip(b.data.iter())
-                        .map(|(x, y)| match op {
-                            EltwiseOp::Add => x + y,
-                            EltwiseOp::Sub => x - y,
-                            EltwiseOp::Mul => x * y,
-                            EltwiseOp::Max => x.max(*y),
-                        })
-                        .collect()
+                    let apply = |x: f32, y: f32| match op {
+                        EltwiseOp::Add => x + y,
+                        EltwiseOp::Sub => x - y,
+                        EltwiseOp::Mul => x * y,
+                        EltwiseOp::Max => x.max(y),
+                    };
+                    if a.dims == b.dims {
+                        a.data
+                            .iter()
+                            .zip(b.data.iter())
+                            .map(|(&x, &y)| apply(x, y))
+                            .collect()
+                    } else {
+                        let (od, ast, bst) = broadcast_dims(&a.dims, &b.dims)?;
+                        let total: usize = od.iter().product();
+                        let mut out = Vec::with_capacity(total);
+                        for idx in 0..total {
+                            let mut rem = idx;
+                            let mut ai = 0usize;
+                            let mut bi = 0usize;
+                            for d in (0..od.len()).rev() {
+                                let c = rem % od[d];
+                                rem /= od[d];
+                                ai += c * ast[d];
+                                bi += c * bst[d];
+                            }
+                            out.push(apply(a.data[ai], b.data[bi]));
+                        }
+                        out
+                    }
                 }
                 LayerOp::GlobalAveragePool => {
                     // CPU: global average is a cheap reduction; the NPU path
                     // would need one submit per 8-channel block.
                     let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                    let (c, h, w) = (out_dims[1], x.dims[2], x.dims[3]);
-                    let plane = h * w;
-                    let mut out = vec![0f32; c];
-                    for ch in 0..c {
-                        let mut sum = 0f64;
-                        for v in &x.data[ch * plane..(ch + 1) * plane] {
-                            sum += *v as f64;
+                    let n = x.dims[0];
+                    let c = x.dims[1];
+                    let plane = x.dims[2] * x.dims[3];
+                    let mut out = vec![0f32; n * c];
+                    for ni in 0..n {
+                        for ch in 0..c {
+                            let base = (ni * c + ch) * plane;
+                            let mut sum = 0f64;
+                            for v in &x.data[base..base + plane] {
+                                sum += *v as f64;
+                            }
+                            out[ni * c + ch] = (sum / plane as f64) as f32;
                         }
-                        out[ch] = (sum / plane as f64) as f32;
                     }
                     out
                 }
@@ -1902,30 +2473,253 @@ impl Program {
                     }
                     CpuOp::Pad { pads } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let (pt, pl, pb, pr) = (pads[0], pads[1], pads[2], pads[3]);
-                        let (c, h, w) = (x.dims[1], x.dims[2], x.dims[3]);
-                        let (nh, nw) = (h + pt + pb, w + pl + pr);
-                        let mut out = vec![0f32; c * nh * nw];
-                        for ch in 0..c {
-                            for y in 0..h {
-                                for xx in 0..w {
-                                    out[ch * nh * nw + (y + pt) * nw + (xx + pl)] =
-                                        x.data[ch * h * w + y * w + xx];
+                        let rank = x.dims.len();
+                        let mut out = vec![0f32; out_dims.iter().product()];
+                        let mut out_strides = vec![1usize; rank];
+                        for i in (0..rank.saturating_sub(1)).rev() {
+                            out_strides[i] = out_strides[i + 1] * out_dims[i + 1];
+                        }
+                        let mut cnt = vec![0usize; rank];
+                        for &v in &x.data {
+                            let mut oi = 0usize;
+                            for i in 0..rank {
+                                oi += (cnt[i] + pads[i]) * out_strides[i];
+                            }
+                            out[oi] = v;
+                            for i in (0..rank).rev() {
+                                cnt[i] += 1;
+                                if cnt[i] < x.dims[i] {
+                                    break;
                                 }
+                                cnt[i] = 0;
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::Slice { starts, steps } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let rank = x.dims.len();
+                        let mut src_strides = vec![1usize; rank];
+                        for i in (0..rank.saturating_sub(1)).rev() {
+                            src_strides[i] = src_strides[i + 1] * x.dims[i + 1];
+                        }
+                        let total: usize = out_dims.iter().product();
+                        let mut out = Vec::with_capacity(total);
+                        if rank == 0 {
+                            out.extend_from_slice(&x.data);
+                        } else {
+                            let inner_len = out_dims[rank - 1];
+                            let inner_start = starts[rank - 1];
+                            let inner_step = steps[rank - 1];
+                            let outer_total: usize = out_dims[..rank - 1].iter().product();
+                            let mut cnt = vec![0usize; rank - 1];
+                            for _ in 0..outer_total {
+                                let mut base = 0usize;
+                                for d in 0..rank - 1 {
+                                    base += (starts[d] + cnt[d] * steps[d]) * src_strides[d];
+                                }
+                                if inner_step == 1 {
+                                    out.extend_from_slice(
+                                        &x.data[base + inner_start..base + inner_start + inner_len],
+                                    );
+                                } else {
+                                    for i in 0..inner_len {
+                                        out.push(x.data[base + inner_start + i * inner_step]);
+                                    }
+                                }
+                                for d in (0..rank - 1).rev() {
+                                    cnt[d] += 1;
+                                    if cnt[d] < out_dims[d] {
+                                        break;
+                                    }
+                                    cnt[d] = 0;
+                                }
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::Gather { axis, indices, idx_dims } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let axis_len = x.dims[*axis];
+                        let outer: usize = x.dims[..*axis].iter().product();
+                        let inner: usize = x.dims[*axis + 1..].iter().product();
+                        let idx_total: usize = idx_dims.iter().product();
+                        let mut out = Vec::with_capacity(outer * idx_total * inner);
+                        for o in 0..outer {
+                            for j in 0..idx_total {
+                                let mut ii = indices[j];
+                                if ii < 0 {
+                                    ii += axis_len as i64;
+                                }
+                                let ii = ii.clamp(0, axis_len as i64 - 1) as usize;
+                                let src = (o * axis_len + ii) * inner;
+                                out.extend_from_slice(&x.data[src..src + inner]);
                             }
                         }
                         out
                     }
                     CpuOp::ResizeNearest { fy, fx } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let (c, h, w) = (x.dims[1], x.dims[2], x.dims[3]);
+                        let n = x.dims[0];
+                        let c = x.dims[1];
+                        let h = x.dims[2];
+                        let w = x.dims[3];
                         let (nh, nw) = (h * fy, w * fx);
-                        let mut out = vec![0f32; c * nh * nw];
-                        for ch in 0..c {
-                            for y in 0..nh {
-                                for xx in 0..nw {
-                                    out[ch * nh * nw + y * nw + xx] =
-                                        x.data[ch * h * w + (y / fy) * w + (xx / fx)];
+                        let mut out = vec![0f32; n * c * nh * nw];
+                        for ni in 0..n {
+                            for ch in 0..c {
+                                let ib = (ni * c + ch) * h * w;
+                                let ob = (ni * c + ch) * nh * nw;
+                                for y in 0..nh {
+                                    for xx in 0..nw {
+                                        out[ob + y * nw + xx] =
+                                            x.data[ib + (y / fy) * w + (xx / fx)];
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::ResizeNearestTo { out_h, out_w, half_pixel } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let n = x.dims[0];
+                        let c = x.dims[1];
+                        let h = x.dims[2];
+                        let w = x.dims[3];
+                        let mut out = vec![0f32; n * c * out_h * out_w];
+                        for ni in 0..n {
+                            for ch in 0..c {
+                                let ib = (ni * c + ch) * h * w;
+                                let ob = (ni * c + ch) * out_h * out_w;
+                                for oy in 0..*out_h {
+                                    let sy = if *half_pixel {
+                                        (((oy as f64 + 0.5) * h as f64 / *out_h as f64).floor() as usize)
+                                            .min(h - 1)
+                                    } else {
+                                        (oy * h / *out_h).min(h - 1)
+                                    };
+                                    for ox in 0..*out_w {
+                                        let sx = if *half_pixel {
+                                            (((ox as f64 + 0.5) * w as f64 / *out_w as f64).floor() as usize)
+                                                .min(w - 1)
+                                        } else {
+                                            (ox * w / *out_w).min(w - 1)
+                                        };
+                                        out[ob + oy * out_w + ox] = x.data[ib + sy * w + sx];
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::ResizeBilinear { out_h, out_w, half_pixel } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let n = x.dims[0];
+                        let c = x.dims[1];
+                        let h = x.dims[2];
+                        let w = x.dims[3];
+                        let mut out = vec![0f32; n * c * out_h * out_w];
+                        for ni in 0..n {
+                            for ch in 0..c {
+                                let ib = (ni * c + ch) * h * w;
+                                let ob = (ni * c + ch) * out_h * out_w;
+                                for oy in 0..*out_h {
+                                    let fy_coord = if *half_pixel {
+                                        (oy as f64 + 0.5) * h as f64 / *out_h as f64 - 0.5
+                                    } else {
+                                        oy as f64 * h as f64 / *out_h as f64
+                                    };
+                                    let fy_coord = fy_coord.clamp(0.0, (h - 1) as f64);
+                                    let y0 = fy_coord.floor() as usize;
+                                    let y1 = (y0 + 1).min(h - 1);
+                                    let wy = (fy_coord - y0 as f64) as f32;
+                                    for ox in 0..*out_w {
+                                        let fx_coord = if *half_pixel {
+                                            (ox as f64 + 0.5) * w as f64 / *out_w as f64 - 0.5
+                                        } else {
+                                            ox as f64 * w as f64 / *out_w as f64
+                                        };
+                                        let fx_coord = fx_coord.clamp(0.0, (w - 1) as f64);
+                                        let x0 = fx_coord.floor() as usize;
+                                        let x1 = (x0 + 1).min(w - 1);
+                                        let wx = (fx_coord - x0 as f64) as f32;
+                                        let p00 = x.data[ib + y0 * w + x0];
+                                        let p01 = x.data[ib + y0 * w + x1];
+                                        let p10 = x.data[ib + y1 * w + x0];
+                                        let p11 = x.data[ib + y1 * w + x1];
+                                        let top = p00 * (1.0 - wx) + p01 * wx;
+                                        let bot = p10 * (1.0 - wx) + p11 * wx;
+                                        out[ob + oy * out_w + ox] = top * (1.0 - wy) + bot * wy;
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::ConvTranspose {
+                        weight,
+                        bias,
+                        groups,
+                        kh,
+                        kw,
+                        stride_h,
+                        stride_w,
+                        pad_top,
+                        pad_left,
+                        out_h,
+                        out_w,
+                    } => {
+                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let n = x.dims[0];
+                        let in_c = x.dims[1];
+                        let in_h = x.dims[2];
+                        let in_w = x.dims[3];
+                        let out_c = out_dims[1];
+                        let in_per_g = in_c / *groups;
+                        let out_per_g = out_c / *groups;
+                        let mut out = vec![0f32; n * out_c * out_h * out_w];
+                        for ni in 0..n {
+                            for ic in 0..in_c {
+                                let gidx = ic / in_per_g;
+                                for iy in 0..in_h {
+                                    for ix in 0..in_w {
+                                        let xv = x.data[((ni * in_c + ic) * in_h + iy) * in_w + ix];
+                                        for ky in 0..*kh {
+                                            let oy = iy * *stride_h + ky;
+                                            if oy < *pad_top {
+                                                continue;
+                                            }
+                                            let oy = oy - *pad_top;
+                                            if oy >= *out_h {
+                                                continue;
+                                            }
+                                            for kx in 0..*kw {
+                                                let ox = ix * *stride_w + kx;
+                                                if ox < *pad_left {
+                                                    continue;
+                                                }
+                                                let ox = ox - *pad_left;
+                                                if ox >= *out_w {
+                                                    continue;
+                                                }
+                                                for oc in 0..out_per_g {
+                                                    let ocg = gidx * out_per_g + oc;
+                                                    let wv = weight[((ic * out_per_g + oc) * kh + ky) * kw + kx];
+                                                    out[((ni * out_c + ocg) * out_h + oy) * out_w + ox]
+                                                        += xv * wv;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(b) = bias {
+                                for oc in 0..out_c {
+                                    let bv = b.get(oc).copied().unwrap_or(0.0);
+                                    let base = (ni * out_c + oc) * out_h * out_w;
+                                    for v in &mut out[base..base + out_h * out_w] {
+                                        *v += bv;
+                                    }
                                 }
                             }
                         }
@@ -1934,7 +2728,26 @@ impl Program {
                     CpuOp::MaxEl => {
                         let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                         let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
-                        a.data.iter().zip(b.data.iter()).map(|(x, y)| x.max(*y)).collect()
+                        if a.dims == b.dims {
+                            a.data.iter().zip(b.data.iter()).map(|(x, y)| x.max(*y)).collect()
+                        } else {
+                            let (od, ast, bst) = broadcast_dims(&a.dims, &b.dims)?;
+                            let total: usize = od.iter().product();
+                            let mut out = Vec::with_capacity(total);
+                            for idx in 0..total {
+                                let mut rem = idx;
+                                let mut ai = 0usize;
+                                let mut bi = 0usize;
+                                for d in (0..od.len()).rev() {
+                                    let c = rem % od[d];
+                                    rem /= od[d];
+                                    ai += c * ast[d];
+                                    bi += c * bst[d];
+                                }
+                                out.push(a.data[ai].max(b.data[bi]));
+                            }
+                            out
+                        }
                     }
                     CpuOp::Pow | CpuOp::Div => {
                         let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
@@ -2102,27 +2915,88 @@ impl Program {
                     CpuOp::MatMul => {
                         let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                         let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
-                        // a: [..., m, k], b: [..., k, n] with same leading dims
                         let ad = a.dims.clone();
                         let bd = b.dims.clone();
-                        let rank = ad.len();
-                        let m = ad[rank - 2];
-                        let k = ad[rank - 1];
-                        let n = bd[rank - 1];
-                        let batch: usize = ad[..rank - 2].iter().product();
+                        let ra = ad.len();
+                        let rb = bd.len();
+                        let m = ad[ra - 2];
+                        let k = ad[ra - 1];
+                        let n = bd[rb - 1];
+                        let abatch = ad[..ra - 2].to_vec();
+                        let bbatch = bd[..rb - 2].to_vec();
+                        let brank = abatch.len().max(bbatch.len());
+                        let mut ab = vec![1usize; brank];
+                        let mut bb = vec![1usize; brank];
+                        ab[brank - abatch.len()..].copy_from_slice(&abatch);
+                        bb[brank - bbatch.len()..].copy_from_slice(&bbatch);
+                        let mut out_batch = vec![1usize; brank];
+                        for i in 0..brank {
+                            out_batch[i] = ab[i].max(bb[i]);
+                        }
+                        let batch: usize = out_batch.iter().product();
+                        let mut a_str = vec![0usize; brank];
+                        let mut b_str = vec![0usize; brank];
+                        let mut sa = 1usize;
+                        let mut sb = 1usize;
+                        for i in (0..brank).rev() {
+                            a_str[i] = if ab[i] == 1 { 0 } else { sa };
+                            b_str[i] = if bb[i] == 1 { 0 } else { sb };
+                            sa *= ab[i];
+                            sb *= bb[i];
+                        }
                         let mut out = vec![0f32; batch * m * n];
+                        let mut cnt = vec![0usize; brank];
                         for bi in 0..batch {
-                            let ab = bi * m * k;
-                            let bb = bi * k * n;
-                            let ob = bi * m * n;
+                            let mut aoff = 0usize;
+                            let mut boff = 0usize;
+                            for d in 0..brank {
+                                aoff += cnt[d] * a_str[d];
+                                boff += cnt[d] * b_str[d];
+                            }
+                            let abase = aoff * m * k;
+                            let bbase = boff * k * n;
+                            let obase = bi * m * n;
                             for i in 0..m {
                                 for j in 0..n {
                                     let mut acc = 0f32;
                                     for t in 0..k {
-                                        acc += a.data[ab + i * k + t] * b.data[bb + t * n + j];
+                                        acc += a.data[abase + i * k + t] * b.data[bbase + t * n + j];
                                     }
-                                    out[ob + i * n + j] = acc;
+                                    out[obase + i * n + j] = acc;
                                 }
+                            }
+                            for d in (0..brank).rev() {
+                                cnt[d] += 1;
+                                if cnt[d] < out_batch[d] {
+                                    break;
+                                }
+                                cnt[d] = 0;
+                            }
+                        }
+                        let _ = out_dims;
+                        out
+                    }
+                    CpuOp::MatMulBiasW { b, k, n, bias, alpha, beta } => {
+                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let m = a.data.len() / *k;
+                        let mut out = vec![0f32; m * *n];
+                        for i in 0..m {
+                            for j in 0..*n {
+                                let mut acc = 0f32;
+                                let row = &a.data[i * *k..(i + 1) * *k];
+                                for t in 0..*k {
+                                    acc += row[t] * b[t * *n + j];
+                                }
+                                let mut v = acc * *alpha;
+                                if let Some(bs) = bias {
+                                    let bv = if bs.len() == 1 {
+                                        bs[0]
+                                    } else {
+                                        bs.get(j).copied().unwrap_or(0.0)
+                                    };
+                                    v += *beta * bv;
+                                }
+                                out[i * *n + j] = v;
                             }
                         }
                         out
