@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use rsrknn::onnx;
-use rsrknn::program::{compile_with_input_dims, Tensor};
+use rsrknn::program::{compile_with_input_values, Tensor};
 use rsrknn::Device;
 
 fn main() -> std::process::ExitCode {
@@ -33,6 +33,8 @@ fn run() -> Result<(), String> {
     let mut bench = false;
     let mut packed = false;
     let mut input_dims: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut const_inputs: std::collections::HashMap<String, Vec<f32>> =
         std::collections::HashMap::new();
     let mut i = 1;
     while i < args.len() {
@@ -68,6 +70,20 @@ fn run() -> Result<(), String> {
                 let dims = dims.map_err(|_| "bad --input-dims shape")?;
                 input_dims.insert(name.to_string(), dims);
             }
+            "--const-input" | "--input-values" => {
+                i += 1;
+                let a = args.get(i).ok_or("missing --const-input value")?;
+                let (name, vals_s) = a
+                    .split_once('=')
+                    .ok_or("--const-input expects name=v0,v1,...")?;
+                let vals: Result<Vec<f32>, _> = vals_s
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.parse::<f32>())
+                    .collect();
+                let vals = vals.map_err(|_| "bad --const-input values")?;
+                const_inputs.insert(name.to_string(), vals);
+            }
             "--bench" => bench = true,
             "--packed" => packed = true,
             other => {
@@ -79,12 +95,13 @@ fn run() -> Result<(), String> {
         i += 1;
     }
     let model_path = model_path.ok_or(
-        "usage: rsrknn-run model.onnx [-i in.f32] [-o out.f32] [-n N] [--bench] [--packed]",
+        "usage: rsrknn-run model.onnx [-i [name=]in.f32] [-o out.f32] [-n N] [--bench] [--packed] [--input-dims name=d0,d1,...] [--const-input name=v0,v1,...]",
     )?;
 
     let data = std::fs::read(&model_path).map_err(|e| format!("read {}: {e}", model_path.display()))?;
     let model = onnx::parse_model(&data).map_err(|e| format!("parse {}: {e}", model_path.display()))?;
-    let prog = compile_with_input_dims(&model, &input_dims).map_err(|e| e.to_string())?;
+    let prog = compile_with_input_values(&model, &input_dims, &const_inputs)
+        .map_err(|e| e.to_string())?;
     println!(
         "model: {} layers, input {:?}, outputs {:?}",
         prog.layers.len(),

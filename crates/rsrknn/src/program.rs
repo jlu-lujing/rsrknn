@@ -283,6 +283,45 @@ fn const_binary_fold(
     Ok(ConstVal { dims: od, vals })
 }
 
+fn const_binary_f32_fold(
+    a: &ConstVal,
+    af: &[f32],
+    b: &ConstVal,
+    bf: &[f32],
+    op: &str,
+) -> io::Result<(Vec<usize>, Vec<f32>)> {
+    let (od, ast, bst) = broadcast_dims(&a.dims, &b.dims)?;
+    let total: usize = od.iter().product();
+    let mut vals = Vec::with_capacity(total);
+    for idx in 0..total {
+        let mut rem = idx;
+        let mut ai = 0usize;
+        let mut bi = 0usize;
+        for d in (0..od.len()).rev() {
+            let c = rem % od[d].max(1);
+            rem /= od[d].max(1);
+            ai += c * ast[d];
+            bi += c * bst[d];
+        }
+        let x = af[ai];
+        let y = bf[bi];
+        let v = match op {
+            "Add" => x + y,
+            "Sub" => x - y,
+            "Mul" => x * y,
+            "Div" => {
+                if y == 0.0 {
+                    return Err(err("constant Div by zero"));
+                }
+                x / y
+            }
+            _ => return Err(err("unsupported const binary f32 op")),
+        };
+        vals.push(v);
+    }
+    Ok((od, vals))
+}
+
 fn normalize_slice_params(
     dims: &[usize],
     starts_i: &[i64],
@@ -1153,13 +1192,24 @@ impl<'a> Compiler<'a> {
                     self.const_val(&node.inputs[0]),
                     self.const_val(&node.inputs[1]),
                 ) {
-                    let c = const_binary_fold(&a, &b, if integer { "IntDiv" } else { "Div" })?;
+                    let (od, fvals) = if integer {
+                        let c = const_binary_fold(&a, &b, "IntDiv")?;
+                        (c.dims, c.vals.iter().map(|&v| v as f32).collect())
+                    } else {
+                        let af = self.const_f32(&node.inputs[0])?;
+                        let bf = self.const_f32(&node.inputs[1])?;
+                        const_binary_f32_fold(&a, &af, &b, &bf, "Div")?
+                    };
+                    let c = ConstVal {
+                        dims: od.clone(),
+                        vals: fvals.iter().map(|&v| v.round() as i64).collect(),
+                    };
                     self.shapes.insert(out0.clone(), c.dims.clone());
                     self.fconsts.insert(
                         out0.clone(),
                         Tensor {
-                            dims: c.dims.clone(),
-                            data: c.vals.iter().map(|&v| v as f32).collect(),
+                            dims: od,
+                            data: fvals,
                         },
                     );
                     self.consts.insert(out0, c);
@@ -1215,13 +1265,20 @@ impl<'a> Compiler<'a> {
                     self.const_val(&node.inputs[0]),
                     self.const_val(&node.inputs[1]),
                 ) {
-                    let c = const_binary_fold(&a, &b, node.op_type.as_str())?;
+                    let af = self.const_f32(&node.inputs[0])?;
+                    let bf = self.const_f32(&node.inputs[1])?;
+                    let (od, fvals) =
+                        const_binary_f32_fold(&a, &af, &b, &bf, node.op_type.as_str())?;
+                    let c = ConstVal {
+                        dims: od.clone(),
+                        vals: fvals.iter().map(|&v| v.round() as i64).collect(),
+                    };
                     self.shapes.insert(out0.clone(), c.dims.clone());
                     self.fconsts.insert(
                         out0.clone(),
                         Tensor {
-                            dims: c.dims.clone(),
-                            data: c.vals.iter().map(|&v| v as f32).collect(),
+                            dims: od,
+                            data: fvals,
                         },
                     );
                     self.consts.insert(out0, c);
@@ -1500,18 +1557,99 @@ impl<'a> Compiler<'a> {
                 if !keepdims {
                     out_dims.retain(|&x| x != 0);
                 }
+                let reduced: Vec<bool> =
+                    (0..d.len()).map(|ax| axes.contains(&ax)).collect();
                 let kind = match node.op_type.as_str() {
                     "ReduceMean" => CpuOp::ReduceMean { axes, keepdims },
                     "ReduceSum" => CpuOp::ReduceSum { axes, keepdims },
                     "ReduceL2" => CpuOp::ReduceL2 { axes, keepdims },
                     _ => CpuOp::ReduceMax { axes, keepdims },
                 };
-                self.emit(
-                    LayerOp::Cpu { kind },
-                    vec![node.inputs[0].clone()],
-                    out0,
-                    out_dims,
-                );
+                if self.const_val(&node.inputs[0]).is_ok() {
+                    let inv = self.const_f32(&node.inputs[0])?;
+                    let in_total: usize = d.iter().product();
+                    let out_total: usize = out_dims.iter().product();
+                    let mut acc = vec![
+                        if matches!(kind, CpuOp::ReduceMax { .. }) {
+                            f32::NEG_INFINITY
+                        } else {
+                            0.0
+                        };
+                        out_total
+                    ];
+                    let mut cnt = vec![0usize; out_total];
+                    for i in 0..in_total {
+                        let mut rem = i;
+                        let mut coords = vec![0usize; d.len()];
+                        for ax in (0..d.len()).rev() {
+                            let dim = d[ax].max(1);
+                            coords[ax] = rem % dim;
+                            rem /= dim;
+                        }
+                        let mut oi = 0usize;
+                        if keepdims {
+                            for ax in 0..d.len() {
+                                let c = if reduced[ax] { 0 } else { coords[ax] };
+                                oi = oi * out_dims[ax] + c;
+                            }
+                        } else {
+                            let mut k = 0usize;
+                            for ax in 0..d.len() {
+                                if !reduced[ax] {
+                                    oi = oi * out_dims[k] + coords[ax];
+                                    k += 1;
+                                }
+                            }
+                        }
+                        let v = inv[i];
+                        match kind {
+                            CpuOp::ReduceMax { .. } => {
+                                if v > acc[oi] {
+                                    acc[oi] = v;
+                                }
+                            }
+                            CpuOp::ReduceSum { .. } => acc[oi] += v,
+                            CpuOp::ReduceMean { .. } => acc[oi] += v,
+                            CpuOp::ReduceL2 { .. } => acc[oi] += v * v,
+                            _ => unreachable!(),
+                        }
+                        cnt[oi] += 1;
+                    }
+                    let mut fvals = acc;
+                    match kind {
+                        CpuOp::ReduceMean { .. } => {
+                            for (o, &n) in fvals.iter_mut().zip(cnt.iter()) {
+                                *o /= n.max(1) as f32;
+                            }
+                        }
+                        CpuOp::ReduceL2 { .. } => {
+                            for o in fvals.iter_mut() {
+                                *o = o.sqrt();
+                            }
+                        }
+                        _ => {}
+                    }
+                    let c = ConstVal {
+                        dims: out_dims.clone(),
+                        vals: fvals.iter().map(|&v| v.round() as i64).collect(),
+                    };
+                    self.shapes.insert(out0.clone(), out_dims.clone());
+                    self.fconsts.insert(
+                        out0.clone(),
+                        Tensor {
+                            dims: out_dims,
+                            data: fvals,
+                        },
+                    );
+                    self.consts.insert(out0, c);
+                } else {
+                    self.emit(
+                        LayerOp::Cpu { kind },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        out_dims,
+                    );
+                }
             }
             "MatMul" => {
                 let ad = self.dims(&node.inputs[0])?;
@@ -1724,19 +1862,55 @@ impl<'a> Compiler<'a> {
                 };
                 let mut od = d.clone();
                 od.insert(axis, depth);
-                self.emit(
-                    LayerOp::Cpu {
-                        kind: CpuOp::OneHot {
-                            depth,
-                            axis,
-                            off,
-                            on,
+                if let Ok(x) = self.const_val(&node.inputs[0]) {
+                    // Constant-fold OneHot when its indices are compile-time
+                    // constants (e.g. Shape-derived repeat vectors consumed by
+                    // Reshape/Tile in exported prompt encoders).
+                    let total: usize = od.iter().product();
+                    let mut vals = vec![off; total];
+                    let inner_stride: usize = od[axis + 1..].iter().product();
+                    let axis_stride = inner_stride * depth;
+                    for i in 0..x.vals.len() {
+                        let before = (i / inner_stride) * axis_stride;
+                        let after = i % inner_stride;
+                        let mut idx = x.vals[i];
+                        if idx < 0 {
+                            idx += depth as i64;
+                        }
+                        if idx >= 0 && (idx as usize) < depth {
+                            vals[before + idx as usize * inner_stride + after] = on;
+                        }
+                    }
+                    self.shapes.insert(out0.clone(), od.clone());
+                    self.fconsts.insert(
+                        out0.clone(),
+                        Tensor {
+                            dims: od.clone(),
+                            data: vals.clone(),
                         },
-                    },
-                    vec![node.inputs[0].clone()],
-                    out0,
-                    od,
-                );
+                    );
+                    self.consts.insert(
+                        out0,
+                        ConstVal {
+                            dims: od,
+                            vals: vals.iter().map(|&v| v.round() as i64).collect(),
+                        },
+                    );
+                } else {
+                    self.emit(
+                        LayerOp::Cpu {
+                            kind: CpuOp::OneHot {
+                                depth,
+                                axis,
+                                off,
+                                on,
+                            },
+                        },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        od,
+                    );
+                }
             }
             "ConstantOfShape" => {
                 let shape: Vec<usize> = self
@@ -1794,21 +1968,63 @@ impl<'a> Compiler<'a> {
             }
             "Floor" => {
                 let d = self.dims(&node.inputs[0])?;
-                self.emit(
-                    LayerOp::Cpu { kind: CpuOp::Floor },
-                    vec![node.inputs[0].clone()],
-                    out0,
-                    d,
-                );
+                if self.const_val(&node.inputs[0]).is_ok() {
+                    let fvals: Vec<f32> = self
+                        .const_f32(&node.inputs[0])?
+                        .iter()
+                        .map(|&v| v.floor())
+                        .collect();
+                    let c = ConstVal {
+                        dims: d.clone(),
+                        vals: fvals.iter().map(|&v| v.round() as i64).collect(),
+                    };
+                    self.shapes.insert(out0.clone(), d.clone());
+                    self.fconsts.insert(
+                        out0.clone(),
+                        Tensor {
+                            dims: d,
+                            data: fvals,
+                        },
+                    );
+                    self.consts.insert(out0, c);
+                } else {
+                    self.emit(
+                        LayerOp::Cpu { kind: CpuOp::Floor },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        d,
+                    );
+                }
             }
             "Reciprocal" => {
                 let d = self.dims(&node.inputs[0])?;
-                self.emit(
-                    LayerOp::Cpu { kind: CpuOp::Reciprocal },
-                    vec![node.inputs[0].clone()],
-                    out0,
-                    d,
-                );
+                if self.const_val(&node.inputs[0]).is_ok() {
+                    let fvals: Vec<f32> = self
+                        .const_f32(&node.inputs[0])?
+                        .iter()
+                        .map(|&v| 1.0 / v)
+                        .collect();
+                    let c = ConstVal {
+                        dims: d.clone(),
+                        vals: fvals.iter().map(|&v| v.round() as i64).collect(),
+                    };
+                    self.shapes.insert(out0.clone(), d.clone());
+                    self.fconsts.insert(
+                        out0.clone(),
+                        Tensor {
+                            dims: d,
+                            data: fvals,
+                        },
+                    );
+                    self.consts.insert(out0, c);
+                } else {
+                    self.emit(
+                        LayerOp::Cpu { kind: CpuOp::Reciprocal },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        d,
+                    );
+                }
             }
             "InstanceNormalization" => {
                 let d = self.dims(&node.inputs[0])?;
@@ -2681,11 +2897,28 @@ pub fn compile_with_input_dims(
     model: &Model,
     input_overrides: &HashMap<String, Vec<usize>>,
 ) -> io::Result<Program> {
+    compile_with_input_values(model, input_overrides, &HashMap::new())
+}
+
+/// Compile an ONNX model with concrete shapes for dynamic graph inputs and
+/// optional compile-time constant values for runtime inputs.
+///
+/// Inputs listed in `const_input_values` are folded into constants (e.g. shape
+/// values such as `orig_im_size` that control Resize/Slice output shapes);
+/// they are not required at run time and are excluded from `Program::inputs`.
+pub fn compile_with_input_values(
+    model: &Model,
+    input_overrides: &HashMap<String, Vec<usize>>,
+    const_input_values: &HashMap<String, Vec<f32>>,
+) -> io::Result<Program> {
     let g = &model.graph;
     let input: &ValueInfo = g
         .inputs
         .iter()
-        .find(|i| !g.initializers.contains_key(&i.name))
+        .find(|i| {
+            !g.initializers.contains_key(&i.name)
+                && !const_input_values.contains_key(&i.name)
+        })
         .ok_or_else(|| err("graph has no runtime input"))?;
     // Allow a dynamic batch dimension (treated as batch 1) unless overridden;
     // other dynamic dims require an explicit override (e.g. CLIP 224x224).
@@ -2740,7 +2973,34 @@ pub fn compile_with_input_dims(
         // Some ONNX exports also list initializers in graph.input; only
         // genuine runtime inputs belong to Program.inputs.
         if !g.initializers.contains_key(&vi.name) {
-            inputs.push((vi.name.clone(), dims));
+            if let Some(vals) = const_input_values.get(&vi.name) {
+                let n: usize = dims.iter().product();
+                if vals.len() != n {
+                    return Err(err(format!(
+                        "const input {} has {} values, expected {} for dims {:?}",
+                        vi.name,
+                        vals.len(),
+                        n,
+                        dims
+                    )));
+                }
+                c.consts.insert(
+                    vi.name.clone(),
+                    ConstVal {
+                        dims: dims.clone(),
+                        vals: vals.iter().map(|&v| v.round() as i64).collect(),
+                    },
+                );
+                c.fconsts.insert(
+                    vi.name.clone(),
+                    Tensor {
+                        dims,
+                        data: vals.clone(),
+                    },
+                );
+            } else {
+                inputs.push((vi.name.clone(), dims));
+            }
         }
     }
     for node in &g.nodes {
