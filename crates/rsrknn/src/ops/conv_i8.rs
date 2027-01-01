@@ -158,6 +158,8 @@ pub struct I8EwAdd {
     pub plane_stride_atoms: usize,
     pub skip_zp: i32,
     pub skip_scale: f32,
+    /// Apply ReLU (clamp >= 0) to the conv branch before the EW add.
+    pub relu_before: bool,
 }
 
 /// QNNPACK derivation of the OUT_CVT `(MUL, SHIFT)` pair (keeps the 0x8000 carry:
@@ -1073,6 +1075,7 @@ struct EwJob {
     scale: i16,
     shift: u32,
     offset: i32,
+    relu_before: bool,
 }
 
 fn make_job_regs_i8(
@@ -1263,7 +1266,11 @@ fn make_job_regs_i8(
             DPU_WDMA_SIZE_1,
             (((out_h - 1) as u32) << 16) | (out_w - 1) as u32,
         ),
-        e(T_DPU, DPU_BN_CFG, 0x53),
+        e(
+            T_DPU,
+            DPU_BN_CFG,
+            if ew.is_some_and(|w| w.relu_before) { 0x12 } else { 0x53 },
+        ),
         e(T_DPU, DPU_BN_ALU_CFG, 0),
         e(T_DPU, DPU_BN_MUL_CFG, 0),
         e(T_DPU, DPU_BN_RELUX_CMP, 0),
@@ -2651,6 +2658,7 @@ impl ConvI8Model {
                     scale,
                     shift,
                     offset,
+                    relu_before: ew.relu_before,
                 }
             });
             let regs = make_job_regs_i8(

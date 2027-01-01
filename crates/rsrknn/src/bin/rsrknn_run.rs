@@ -139,6 +139,17 @@ fn run() -> Result<(), String> {
     if packed && repeats == 0 {
         packed = false;
     }
+    let mut prealloc: Vec<Tensor> = if packed {
+        Vec::new()
+    } else {
+        prog.outputs
+            .iter()
+            .map(|(_, d)| Tensor {
+                dims: d.clone(),
+                data: vec![0.0; d.iter().product()],
+            })
+            .collect()
+    };
     let t0 = std::time::Instant::now();
     if packed {
         for _ in 0..repeats {
@@ -149,11 +160,10 @@ fn run() -> Result<(), String> {
         }
     } else {
         for _ in 0..repeats {
-            out = Some(
-                prog.run_map_multi(&dev, &input_map)
-                    .map_err(|e| format!("run: {e}"))?,
-            );
+            prog.run_map_multi_into(&dev, &input_map, &mut prealloc)
+                .map_err(|e| format!("run: {e}"))?;
         }
+        out = Some(prealloc);
     }
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     let outs = out.unwrap();

@@ -466,6 +466,7 @@ fn conv_i8_ew_add_matches_host() {
         plane_stride_atoms: h * w,
         skip_zp,
         skip_scale,
+        relu_before: false,
     };
     let mut model = ConvI8Model::new_with_scales_ew(
         &dev, &s, &weight, &bias, q, None, None, Some(ew),
@@ -569,6 +570,92 @@ fn conv_i8_argb_k2_matches_host() {
     let got = m.read_out_nchw_i8();
     let bad = got.iter().zip(want.iter()).filter(|(a,b)| a != b).count();
     println!("argb k2 bad={bad}");
+    assert_eq!(bad, 0);
+}
+
+#[test]
+fn conv_i8_ew_add_relu_matches_host() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().unwrap();
+    let s = mk(32, 14, 14, 32, 1, 1, 0);
+    let q = I8Quant {
+        in_zp: 7,
+        w_zp: 0,
+        out_zp: -5,
+        in_scale: 0.01,
+        w_scale: 0.1,
+        out_scale: 1.0,
+    };
+    let skip_zp = -9i32;
+    let skip_scale = 0.5f32;
+    let weight = rand_i8(s.weight_len(), 0x1111, -60, 60);
+    let bias = rand_i32(s.out_c, 0x2222, -3000, 3000);
+    let xq = rand_i8(s.in_c * s.in_h * s.in_w, 0x3333, -70, 70);
+    let skipq = rand_i8(s.out_c * s.out_h() * s.out_w(), 0x4444, -70, 70);
+    let h = s.out_h();
+    let w = s.out_w();
+    let planes = (s.out_c + 15) / 16;
+    let mut sbuf = dev
+        .alloc(
+            planes * h * w * 16,
+            RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU,
+        )
+        .unwrap();
+    for x in sbuf.as_mut_slice().iter_mut() {
+        *x = 0;
+    }
+    for c in 0..s.out_c {
+        for p in 0..h * w {
+            let v = skipq[c * h * w + p] as u8;
+            let off = ((c / 16) * h * w + p) * 16 + (c % 16);
+            sbuf.as_mut_slice()[off] = v;
+        }
+    }
+    sbuf.sync_to_device().unwrap();
+    let ew = I8EwAdd {
+        dma: sbuf.dma_addr(),
+        plane_stride_atoms: h * w,
+        skip_zp,
+        skip_scale,
+        relu_before: true,
+    };
+    let mut model = ConvI8Model::new_with_scales_ew(
+        &dev, &s, &weight, &bias, q, None, None, Some(ew),
+    )
+    .unwrap();
+    let xf = deq_input(&s, &xq, &q);
+    model.fill_from_nchw_f32(&xf, s.in_h, s.in_w).unwrap();
+    model.submit_with_sync(&dev, true).unwrap();
+    let got = model.read_out_nchw_i8();
+    let mut bad = 0usize;
+    for oc in 0..s.out_c {
+        for oy in 0..h {
+            for ox in 0..w {
+                let mut acc = bias[oc] as i64;
+                for ic in 0..s.in_c {
+                    let xv = xq[(ic * s.in_h + oy) * s.in_w + ox] as i64 - q.in_zp as i64;
+                    acc += xv * weight[oc * s.in_c + ic] as i64;
+                }
+                let conv_real = acc as f64 * (q.in_scale * q.w_scale) as f64;
+                let relu_real = conv_real.max(0.0);
+                let sv = skipq[(oc * h + oy) * w + ox] as i64 - skip_zp as i64;
+                let real = relu_real + sv as f64 * skip_scale as f64;
+                let v = real / q.out_scale as f64 + q.out_zp as f64;
+                let ideal = (v + 0.5).floor().clamp(-128.0, 127.0) as i8;
+                let d = (got[(oc * h + oy) * w + ox] as i32 - ideal as i32).abs();
+                if d > 1 {
+                    if bad < 8 {
+                        println!(
+                            "mismatch oc={oc} y={oy} x={ox} got={} ideal={} d={d} acc={} relu={} sv={}",
+                            got[(oc * h + oy) * w + ox], ideal, acc, relu_real, sv
+                        );
+                    }
+                    bad += 1;
+                }
+            }
+        }
+    }
+    println!("ew add relu bad={bad}");
     assert_eq!(bad, 0);
 }
 

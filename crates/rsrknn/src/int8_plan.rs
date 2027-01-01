@@ -543,6 +543,96 @@ fn debug_compare(name: &str, got: &[f32]) {
     eprintln!("dbg {name}: cos={cos:.5} maxd={maxd:.4} got=[{gmin:.3},{gmax:.3}] ref=[{wmin:.3},{wmax:.3}]");
 }
 
+fn output_to_f32(
+    raw: &[u8],
+    c: usize,
+    h: usize,
+    w: usize,
+    q: Q,
+    sigmoid: bool,
+    data: &mut [f32],
+) {
+    let plane = h * w;
+    let mut lut = [0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let qv = i as u8 as i8 as f32;
+        let mut v = (qv - q.zp as f32) * q.scale;
+        if sigmoid {
+            v = 1.0 / (1.0 + (-v).exp());
+        }
+        *slot = v;
+    }
+    let groups = (c + 15) / 16;
+    let mut tile = [0u8; 512];
+    for g in 0..groups {
+        let nch = (c - g * 16).min(16);
+        let gbase = g * plane * 16;
+        let mut p0 = 0usize;
+        while p0 + 32 <= plane {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    raw.as_ptr().add(gbase + p0 * 16),
+                    tile.as_mut_ptr(),
+                    512,
+                );
+            }
+            let tile_ptr = tile.as_ptr();
+            let lut_ptr = lut.as_ptr();
+            for lane in 0..nch {
+                let dst = unsafe { data.as_mut_ptr().add((g * 16 + lane) * plane + p0) };
+                let src = unsafe { tile_ptr.add(lane) };
+                let mut k = 0usize;
+                while k < 32 {
+                    unsafe {
+                        *dst.add(k) = *lut_ptr.add(*src.add(k * 16) as usize);
+                        *dst.add(k + 1) = *lut_ptr.add(*src.add((k + 1) * 16) as usize);
+                        *dst.add(k + 2) = *lut_ptr.add(*src.add((k + 2) * 16) as usize);
+                        *dst.add(k + 3) = *lut_ptr.add(*src.add((k + 3) * 16) as usize);
+                    }
+                    k += 4;
+                }
+            }
+            p0 += 32;
+        }
+        while p0 + 16 <= plane {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    raw.as_ptr().add(gbase + p0 * 16),
+                    tile.as_mut_ptr(),
+                    256,
+                );
+            }
+            let tile_ptr = tile.as_ptr();
+            let lut_ptr = lut.as_ptr();
+            for lane in 0..nch {
+                let dst = unsafe { data.as_mut_ptr().add((g * 16 + lane) * plane + p0) };
+                let src = unsafe { tile_ptr.add(lane) };
+                let mut k = 0usize;
+                while k < 16 {
+                    unsafe {
+                        *dst.add(k) = *lut_ptr.add(*src.add(k * 16) as usize);
+                        *dst.add(k + 1) = *lut_ptr.add(*src.add((k + 1) * 16) as usize);
+                        *dst.add(k + 2) = *lut_ptr.add(*src.add((k + 2) * 16) as usize);
+                        *dst.add(k + 3) = *lut_ptr.add(*src.add((k + 3) * 16) as usize);
+                    }
+                    k += 4;
+                }
+            }
+            p0 += 16;
+        }
+        if p0 < plane {
+            let rem = plane - p0;
+            for lane in 0..nch {
+                let ch = g * 16 + lane;
+                let dst = &mut data[ch * plane + p0..ch * plane + plane];
+                for k in 0..rem {
+                    dst[k] = lut[raw[gbase + (p0 + k) * 16 + lane] as usize];
+                }
+            }
+        }
+    }
+}
+
 pub struct Int8Plan {
     batch: bool,
     models: Vec<ConvI8Model>,
@@ -1513,6 +1603,7 @@ impl Int8Plan {
         let mut fused_clips: HashSet<usize> = HashSet::new();
         let mut fused_adds: HashSet<usize> = HashSet::new();
         let mut planned_outputs: HashSet<usize> = HashSet::new();
+        let mut deferred_output_steps: Vec<Step> = Vec::new();
         let output_index: HashMap<String, usize> = prog
             .outputs
             .iter()
@@ -1602,74 +1693,138 @@ impl Int8Plan {
                     // already available as a native int8 tensor of the same
                     // shape. The conv then writes the Add output directly.
                     let mut ew_fuse: Option<(usize, Option<usize>, NativeVal, I8EwAdd)> = None;
-                    if !clip_after.contains_key(&li) && !shape.is_depthwise() {
-                        if let Some(next_layer) = prog.layers.get(li + 1) {
-                            if let LayerOp::Eltwise { op } = &next_layer.op {
-                                if matches!(op, crate::ops::eltwise::EltwiseOp::Add)
-                                    && next_layer.inputs.len() == 2
-                                    && next_layer.inputs.iter().any(|x| x == &out)
+                    if !shape.is_depthwise() && !forced_conv_q.contains_key(&li) {
+                        let mut cand: Option<(usize, Option<usize>, String)> = None;
+                        if !clip_after.contains_key(&li) {
+                            if let Some(nl) = prog.layers.get(li + 1) {
+                                if matches!(
+                                    nl.op,
+                                    LayerOp::Eltwise { op }
+                                        if matches!(op, crate::ops::eltwise::EltwiseOp::Add)
+                                ) && nl.inputs.len() == 2
+                                    && nl.inputs.iter().any(|x| x == &out)
                                 {
-                                    let only_this_use = prog.layers.iter().all(|ll| {
-                                        ll.inputs.iter().filter(|x| *x == &out).count()
-                                            == 0
-                                            || (std::ptr::eq(ll, next_layer))
-                                    });
-                                    let other_name = next_layer
-                                        .inputs
-                                        .iter()
-                                        .find(|x| *x != &out)
-                                        .cloned();
-                                    if only_this_use {
-                                        if let Some(one) = other_name {
-                                            if let Some(PlanVal::Native(ov)) = vals.get(&one) {
-                                                if ov.c == shape.out_c
-                                                    && ov.h == shape.out_h()
-                                                    && ov.w == shape.out_w()
-                                                    && ov.out_ws == shape.out_h() * shape.out_w()
+                                    cand = Some((li + 1, None, out.clone()));
+                                }
+                            }
+                        }
+                        if cand.is_none() {
+                            if let Some(&ci) = clip_after.get(&li) {
+                                let clip = &prog.layers[ci];
+                                if let LayerOp::Clip { min, max } = &clip.op {
+                                    if *min == 0.0
+                                        && *max > 0.0
+                                        && clip.inputs.len() == 1
+                                        && clip.inputs[0] == out
+                                    {
+                                        let conv_uses = prog
+                                            .layers
+                                            .iter()
+                                            .filter(|ll| {
+                                                ll.inputs.iter().any(|x| x == &out)
+                                            })
+                                            .count();
+                                        let clip_uses = prog
+                                            .layers
+                                            .iter()
+                                            .filter(|ll| {
+                                                ll.inputs
+                                                    .iter()
+                                                    .any(|x| x == &clip.output)
+                                            })
+                                            .count();
+                                        if conv_uses == 1 && clip_uses == 1 {
+                                            if let Some(al) = prog.layers.get(ci + 1) {
+                                                if matches!(
+                                                    al.op,
+                                                    LayerOp::Eltwise { op }
+                                                        if matches!(
+                                                            op,
+                                                            crate::ops::eltwise::EltwiseOp::Add
+                                                        )
+                                                ) && al.inputs.len() == 2
+                                                    && al
+                                                        .inputs
+                                                        .iter()
+                                                        .any(|x| x == &clip.output)
                                                 {
-                                                    let add_li = li + 1;
-                                                    let clip_li = if let Some(cl) =
-                                                        prog.layers.get(add_li + 1)
-                                                    {
-                                                        if let LayerOp::Clip { min, max } = &cl.op {
-                                                            let uses = prog
-                                                                .layers
-                                                                .iter()
-                                                                .filter(|ll| {
-                                                                    ll.inputs
-                                                                        .iter()
-                                                                        .any(|x| x == &next_layer.output)
+                                                    cand = Some((
+                                                        ci + 1,
+                                                        Some(ci),
+                                                        clip.output.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((add_li, conv_clip_li, main_out)) = cand {
+                            let add_layer = &prog.layers[add_li];
+                            let only_this_use = prog.layers.iter().all(|ll| {
+                                ll.inputs
+                                    .iter()
+                                    .filter(|x| *x == &main_out)
+                                    .count()
+                                    == 0
+                                    || std::ptr::eq(ll, add_layer)
+                            });
+                            let other_name = add_layer
+                                .inputs
+                                .iter()
+                                .find(|x| *x != &main_out)
+                                .cloned();
+                            if only_this_use {
+                                if let Some(one) = other_name {
+                                    if let Some(PlanVal::Native(ov)) = vals.get(&one) {
+                                        if ov.c == shape.out_c
+                                            && ov.h == shape.out_h()
+                                            && ov.w == shape.out_w()
+                                            && ov.out_ws == shape.out_h() * shape.out_w()
+                                        {
+                                            let add_clip_li =
+                                                if let Some(cl) = prog.layers.get(add_li + 1) {
+                                                    if let LayerOp::Clip { min, max } = &cl.op {
+                                                        let uses = prog
+                                                            .layers
+                                                            .iter()
+                                                            .filter(|ll| {
+                                                                ll.inputs.iter().any(|x| {
+                                                                    x == &add_layer.output
                                                                 })
-                                                                .count();
-                                                            if *min == 0.0
-                                                                && *max > 0.0
-                                                                && cl.inputs.len() == 1
-                                                                && cl.inputs[0] == next_layer.output
-                                                                && uses == 1
-                                                            {
-                                                                Some(add_li + 1)
-                                                            } else {
-                                                                None
-                                                            }
+                                                            })
+                                                            .count();
+                                                        if *min == 0.0
+                                                            && *max > 0.0
+                                                            && cl.inputs.len() == 1
+                                                            && cl.inputs[0] == add_layer.output
+                                                            && uses == 1
+                                                        {
+                                                            Some(add_li + 1)
                                                         } else {
                                                             None
                                                         }
                                                     } else {
                                                         None
-                                                    };
-                                                    let dma = match ov.base {
-                                                        Base::Conv(i) => models[i].out_dma(),
-                                                        Base::Add(i) => add_bufs[i].buffer.dma_addr(),
-                                                    };
-                                                    let ew = I8EwAdd {
-                                                        dma,
-                                                        plane_stride_atoms: ov.out_ws,
-                                                        skip_zp: ov.q.zp,
-                                                        skip_scale: ov.q.scale,
-                                                    };
-                                                    ew_fuse = Some((add_li, clip_li, *ov, ew));
+                                                    }
+                                                } else {
+                                                    None
+                                                };
+                                            let dma = match ov.base {
+                                                Base::Conv(i) => models[i].out_dma(),
+                                                Base::Add(i) => {
+                                                    add_bufs[i].buffer.dma_addr()
                                                 }
-                                            }
+                                            };
+                                            let ew = I8EwAdd {
+                                                dma,
+                                                plane_stride_atoms: ov.out_ws,
+                                                skip_zp: ov.q.zp,
+                                                skip_scale: ov.q.scale,
+                                                relu_before: conv_clip_li.is_some(),
+                                            };
+                                            ew_fuse = Some((add_li, add_clip_li, *ov, ew));
                                         }
                                     }
                                 }
@@ -1681,12 +1836,17 @@ impl Int8Plan {
                             fused_clips.insert(ci);
                         }
                         q
-                    } else if let Some((_add_li, clip_li, _ov, _ew)) = ew_fuse {
-                        if let Some(ci) = clip_li {
+                    } else if let Some((add_li, add_clip_li, _ov, ew)) = ew_fuse {
+                        if ew.relu_before {
+                            if let Some(&ci) = clip_after.get(&li) {
+                                fused_clips.insert(ci);
+                            }
+                        }
+                        if let Some(ci) = add_clip_li {
                             fused_clips.insert(ci);
-                            if let LayerOp::Clip { max, .. } = prog.layers[ci].op {
+                            if let LayerOp::Clip { max, .. } = &prog.layers[ci].op {
                                 if let Some(&(_, mx)) = ranges.get(&prog.layers[ci].output) {
-                                    let hi = mx.min(max);
+                                    let hi = mx.min(*max);
                                     if hi > 0.0 {
                                         quant_range(0.0, hi).unwrap_or(Q {
                                             scale: 6.0 / 255.0,
@@ -1702,7 +1862,7 @@ impl Int8Plan {
                                 return None;
                             }
                         } else {
-                            let add_layer = &prog.layers[li + 1];
+                            let add_layer = &prog.layers[add_li];
                             let (mn, mx) = *ranges.get(&add_layer.output)?;
                             quant_range(mn, mx)?
                         }
@@ -1833,9 +1993,9 @@ impl Int8Plan {
                     };
                     models.push(model);
                     layer_to_model.insert(li, idx);
-                    let step_name = if let Some((add_li, clip_li, _, _)) = ew_fuse {
+                    let step_name = if let Some((add_li, add_clip_li, _, _)) = ew_fuse {
                         fused_adds.insert(add_li);
-                        if let Some(ci) = clip_li {
+                        if let Some(ci) = add_clip_li {
                             fused_clips.insert(ci);
                             prog.layers[ci].output.clone()
                         } else {
@@ -1848,12 +2008,12 @@ impl Int8Plan {
                     };
                     steps.push(Step::Conv { model: idx, fill, name: Arc::from(step_name) });
                     vals.insert(out.clone(), PlanVal::Native(nv));
-                    if let Some((add_li, clip_li, _, _)) = ew_fuse {
+                    if let Some((add_li, add_clip_li, _, _)) = ew_fuse {
                         vals.insert(
                             prog.layers[add_li].output.clone(),
                             PlanVal::Native(nv),
                         );
-                        if let Some(ci) = clip_li {
+                        if let Some(ci) = add_clip_li {
                             vals.insert(
                                 prog.layers[ci].output.clone(),
                                 PlanVal::Native(nv),
@@ -2320,7 +2480,7 @@ impl Int8Plan {
                             _ => return None,
                         };
                         let oi = *output_index.get(&out)?;
-                        steps.push(Step::Output {
+                        deferred_output_steps.push(Step::Output {
                             src: src.base,
                             out_idx: oi,
                             c: src.c,
@@ -2708,6 +2868,7 @@ impl Int8Plan {
             }
             steps = new_steps;
         }
+        steps.extend(deferred_output_steps);
         let single_f32 = prog.outputs.len() == 1
             && matches!(vals.get(&prog.outputs[0].0), Some(PlanVal::F32 { .. }));
         if !single_f32 {
@@ -2795,21 +2956,31 @@ impl Int8Plan {
     /// Run with the input buffer already filled (e.g. via
     /// [`fill_packed_input`](Self::fill_packed_input)).
     pub fn run_prefilled(&mut self, dev: &Device) -> io::Result<Tensor> {
-        Ok(self.run_inner(dev, None, None)?.remove(0))
+        Ok(self.run_inner(dev, None, None, None)?.remove(0))
     }
 
     /// Run with a pre-quantized packed RGB int8 input (`w*h*3` bytes),
     /// copying it into the input buffer each call.
     pub fn run_packed_argb(&mut self, dev: &Device, packed: &[u8]) -> io::Result<Tensor> {
-        Ok(self.run_inner(dev, None, Some(packed))?.remove(0))
+        Ok(self.run_inner(dev, None, Some(packed), None)?.remove(0))
     }
 
     pub fn run(&mut self, dev: &Device, input: &[f32]) -> io::Result<Tensor> {
-        Ok(self.run_inner(dev, Some(input), None)?.remove(0))
+        Ok(self.run_inner(dev, Some(input), None, None)?.remove(0))
     }
 
     pub fn run_multi(&mut self, dev: &Device, input: &[f32]) -> io::Result<Vec<Tensor>> {
-        self.run_inner(dev, Some(input), None)
+        self.run_inner(dev, Some(input), None, None)
+    }
+
+    pub fn run_multi_into(
+        &mut self,
+        dev: &Device,
+        input: &[f32],
+        out: &mut [Tensor],
+    ) -> io::Result<()> {
+        let _ = self.run_inner(dev, Some(input), None, Some(out))?;
+        Ok(())
     }
 
     fn run_inner(
@@ -2817,6 +2988,7 @@ impl Int8Plan {
         dev: &Device,
         input: Option<&[f32]>,
         packed: Option<&[u8]>,
+        mut out_bufs: Option<&mut [Tensor]>,
     ) -> io::Result<Vec<Tensor>> {
         let _ = self.input_q;
         let timing = std::env::var("RSRCNN_TIMING").as_deref() == Ok("1");
@@ -3853,86 +4025,41 @@ impl Int8Plan {
                 } => {
                     let tm0 = std::time::Instant::now();
                     self.sync_base(dev, src)?;
+                    let t_sync_o = tm0.elapsed();
                     let raw = match src {
                         Base::Conv(i) => self.models[i].out_raw(),
                         Base::Add(i) => self.add_bufs[i].buffer.as_slice(),
                     };
                     let plane = h * w;
-                    // Every element is written below (tile + remainder loops),
-                    // so avoid zero-filling the potentially multi-MB output.
-                    let mut data: Vec<f32> = Vec::with_capacity(c * plane);
-                    unsafe {
-                        data.set_len(c * plane);
+                    if let Some(bufs) = out_bufs.as_deref_mut() {
+                        let t = bufs.get_mut(out_idx).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "run_multi_into: output slice too short",
+                            )
+                        })?;
+                        let dims = self.output_dims[out_idx].clone();
+                        if t.dims != dims || t.data.len() != c * plane {
+                            t.dims = dims;
+                            t.data.resize(c * plane, 0.0);
+                        }
+                        output_to_f32(raw, c, h, w, q, sigmoid, &mut t.data);
+                    } else {
+                        let mut data: Vec<f32> = Vec::with_capacity(c * plane);
+                        unsafe {
+                            data.set_len(c * plane);
+                        }
+                        output_to_f32(raw, c, h, w, q, sigmoid, &mut data);
+                        self.output_slots[out_idx] = data;
                     }
-                    // The source is int8, so the post-sigmoid/dequantized
-                    // value only has 256 possibilities. A lookup table avoids
-                    // millions of scalar `exp()` calls on large YOLO outputs.
-                    let mut lut = [0f32; 256];
-                    for (i, slot) in lut.iter_mut().enumerate() {
-                        let qv = i as u8 as i8 as f32;
-                        let mut v = (qv - q.zp as f32) * q.scale;
-                        if sigmoid {
-                            v = 1.0 / (1.0 + (-v).exp());
-                        }
-                        *slot = v;
-                    }
-                    let groups = (c + 15) / 16;
-                    let mut tile = [0u8; 512];
-                    for g in 0..groups {
-                        let nch = (c - g * 16).min(16);
-                        let gbase = g * plane * 16;
-                        let mut p0 = 0usize;
-                        while p0 + 32 <= plane {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    raw.as_ptr().add(gbase + p0 * 16),
-                                    tile.as_mut_ptr(),
-                                    512,
-                                );
-                            }
-                            for lane in 0..nch {
-                                let ch = g * 16 + lane;
-                                let dst = &mut data[ch * plane + p0..ch * plane + p0 + 32];
-                                for k in 0..32 {
-                                    dst[k] = lut[tile[k * 16 + lane] as usize];
-                                }
-                            }
-                            p0 += 32;
-                        }
-                        while p0 + 16 <= plane {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    raw.as_ptr().add(gbase + p0 * 16),
-                                    tile.as_mut_ptr(),
-                                    256,
-                                );
-                            }
-                            for lane in 0..nch {
-                                let ch = g * 16 + lane;
-                                let dst = &mut data[ch * plane + p0..ch * plane + p0 + 16];
-                                for k in 0..16 {
-                                    dst[k] = lut[tile[k * 16 + lane] as usize];
-                                }
-                            }
-                            p0 += 16;
-                        }
-                        if p0 < plane {
-                            let rem = plane - p0;
-                            for lane in 0..nch {
-                                let ch = g * 16 + lane;
-                                let dst = &mut data[ch * plane + p0..ch * plane + plane];
-                                for k in 0..rem {
-                                    dst[k] = lut[raw[gbase + (p0 + k) * 16 + lane] as usize];
-                                }
-                            }
-                        }
-                    }
-                    self.output_slots[out_idx] = data;
                     if timing {
                         let e = tm0.elapsed();
                         t_misc += e;
                         if verbose {
-                            eprintln!("  i8 output {out_idx} c={} {}x{} sigmoid={} took {:?}", c, h, w, sigmoid, e);
+                            eprintln!(
+                                "  i8 output {out_idx} c={} {}x{} sigmoid={} took {:?} (sync {:?} rest {:?})",
+                                c, h, w, sigmoid, e, t_sync_o, e - t_sync_o
+                            );
                         }
                     }
                 }
@@ -4141,6 +4268,15 @@ impl Int8Plan {
                 t_gemm,
                 t_all.elapsed()
             );
+        }
+        if let Some(bufs) = out_bufs.as_deref_mut() {
+            if self.single_f32 {
+                if let Some(t) = bufs.get_mut(0) {
+                    t.dims = self.output_dims[0].clone();
+                    t.data = f32_buf;
+                }
+            }
+            return Ok(Vec::new());
         }
         if self.single_f32 {
             Ok(vec![Tensor {

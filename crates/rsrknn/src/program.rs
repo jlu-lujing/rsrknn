@@ -1413,6 +1413,53 @@ impl Program {
         self.run_observed_map(dev, &map, |_, _, _| {})
     }
 
+    /// Like [`run_multi`](Self::run_multi) but writes into caller-provided
+    /// output tensors (reused across runs to avoid allocation/page-fault
+    /// overhead).
+    pub fn run_multi_into(
+        &self,
+        dev: &Device,
+        input: &Tensor,
+        outs: &mut [Tensor],
+    ) -> io::Result<()> {
+        if input.dims != self.input_dims {
+            return Err(err(format!(
+                "input dims {:?} != expected {:?}",
+                input.dims, self.input_dims
+            )));
+        }
+        if outs.len() != self.outputs.len() {
+            return Err(err(format!(
+                "run_multi_into: expected {} outputs, got {}",
+                self.outputs.len(),
+                outs.len()
+            )));
+        }
+        if self.inputs.len() == 1 {
+            self.ensure_plans(dev, &input.data);
+            let mut cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *cache {
+                crate::fast::FastCache::ReadyI8(plan) => {
+                    return plan.run_multi_into(dev, &input.data, outs);
+                }
+                crate::fast::FastCache::Ready(plan) => {
+                    if outs.len() == 1 {
+                        outs[0] = plan.run(dev, &input.data)?;
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut map = HashMap::new();
+        map.insert(self.input_name.clone(), input.clone());
+        let res = self.run_observed_map(dev, &map, |_, _, _| {})?;
+        for (dst, src) in outs.iter_mut().zip(res) {
+            *dst = src;
+        }
+        Ok(())
+    }
+
     /// Snapshot the packed ARGB int8 input produced by the int8 plan's first
     /// input layer (available after an int8 plan has been built by a first
     /// `run`).
@@ -1488,6 +1535,36 @@ impl Program {
             return self.run_multi(dev, &t);
         }
         self.run_observed_map(dev, inputs, |_, _, _| {})
+    }
+
+    /// Like [`run_map_multi`](Self::run_map_multi) but writes caller-owned
+    /// output tensors.
+    pub fn run_map_multi_into(
+        &self,
+        dev: &Device,
+        inputs: &HashMap<String, Tensor>,
+        outs: &mut [Tensor],
+    ) -> io::Result<()> {
+        if self.inputs.len() == 1 && inputs.len() == 1 {
+            let (name, dims) = &self.inputs[0];
+            if let Some(t) = inputs.get(name) {
+                return self.run_multi_into(dev, t, outs);
+            }
+            let n: usize = dims.iter().product();
+            let t = Tensor {
+                dims: dims.clone(),
+                data: vec![0.0; n],
+            };
+            return self.run_multi_into(dev, &t, outs);
+        }
+        let res = self.run_observed_map(dev, inputs, |_, _, _| {})?;
+        if outs.len() != res.len() {
+            return Err(err("run_map_multi_into: output count mismatch"));
+        }
+        for (dst, src) in outs.iter_mut().zip(res) {
+            *dst = src;
+        }
+        Ok(())
     }
 
     pub fn run_observed(
