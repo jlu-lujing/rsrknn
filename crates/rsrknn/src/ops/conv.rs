@@ -1342,12 +1342,20 @@ fn dense_ic_chunk(s: &Conv2dShape, p: &ConvParams) -> usize {
     let oc_tile = 16.min(s.out_c.max(1));
     let w_per_oc = s.kh * s.kw * FP16_BYTES;
     let mut chunk = align_up(s.in_c.max(1), align);
+    let kh = s.kh.max(1);
+    // CNA programs FEATURE_GRAINS = tile_in_h + kh, so the CBUF feature
+    // footprint is (tile_in_h + kh) rows. For channel-chunk sizing use the
+    // smallest achievable row tile (min(in_h, kh) input rows) and keep the
+    // feature footprint strictly below the hardware limit (<= 9 banks, i.e.
+    // at least 2 banks left for streamed weights) in addition to the shared
+    // feature+weight <= 11 bank budget.
+    let feature_rows = s.in_h.max(1).min(kh) + kh;
     loop {
         let aligned = align_up(chunk, align);
         let wb = div_ceil(oc_tile * chunk * s.kh * s.kw * FP16_BYTES, CBUF_BANK_SIZE);
         let row_bytes = p.width_stride * aligned * FP16_BYTES;
-        let fb = div_ceil(row_bytes * s.kh.max(1), CBUF_BANK_SIZE);
-        if wb + fb <= 11 || chunk <= align {
+        let fb = div_ceil(row_bytes * feature_rows, CBUF_BANK_SIZE);
+        if (fb <= 9 && wb + fb <= 11) || chunk <= align {
             let _ = w_per_oc;
             return chunk;
         }
