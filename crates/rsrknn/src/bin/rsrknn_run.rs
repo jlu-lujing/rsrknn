@@ -70,10 +70,10 @@ fn run() -> Result<(), String> {
     let model = onnx::parse_model(&data).map_err(|e| format!("parse {}: {e}", model_path.display()))?;
     let prog = compile(&model).map_err(|e| e.to_string())?;
     println!(
-        "model: {} layers, input {:?}, output {:?}",
+        "model: {} layers, input {:?}, outputs {:?}",
         prog.layers.len(),
         prog.input_dims,
-        prog.output_dims
+        prog.outputs
     );
 
     let read_f32 = |p: &PathBuf| -> Result<Vec<f32>, String> {
@@ -119,8 +119,11 @@ fn run() -> Result<(), String> {
 
     let dev = Device::open_default().map_err(|e| format!("open npu: {e}"))?;
 
-    let mut out = None;
+    let mut out: Option<Vec<Tensor>> = None;
     let mut packed = packed;
+    if packed && prog.outputs.len() != 1 {
+        return Err("--packed requires a single-output model".to_string());
+    }
     if packed {
         // one untimed run to build the int8 plan and produce packed input
         let _ = prog.run_map(&dev, &input_map).map_err(|e| format!("run: {e}"))?;
@@ -139,34 +142,64 @@ fn run() -> Result<(), String> {
     let t0 = std::time::Instant::now();
     if packed {
         for _ in 0..repeats {
-            out = Some(
+            out = Some(vec![
                 prog.run_prefilled(&dev)
-                    .map_err(|e| format!("run prefilled: {e}"))?,
-            );
+                    .map_err(|e| format!("run prefilled: {e}"))?
+            ]);
         }
     } else {
         for _ in 0..repeats {
-            out = Some(prog.run_map(&dev, &input_map).map_err(|e| format!("run: {e}"))?);
+            out = Some(
+                prog.run_map_multi(&dev, &input_map)
+                    .map_err(|e| format!("run: {e}"))?,
+            );
         }
     }
     let ms = t0.elapsed().as_secs_f64() * 1e3;
-    let out = out.unwrap();
-    println!(
-        "{}: {:.1} ms ({} run(s)), output {:?}, first values {:?}",
-        if bench { "bench" } else { "run" },
-        ms / repeats as f64,
-        repeats,
-        out.dims,
-        &out.data[..out.data.len().min(8)]
-    );
+    let outs = out.unwrap();
+    if outs.len() == 1 {
+        let out = &outs[0];
+        println!(
+            "{}: {:.1} ms ({} run(s)), output {:?}, first values {:?}",
+            if bench { "bench" } else { "run" },
+            ms / repeats as f64,
+            repeats,
+            out.dims,
+            &out.data[..out.data.len().min(8)]
+        );
+    } else {
+        println!(
+            "{}: {:.1} ms ({} run(s)), {} outputs {:?}",
+            if bench { "bench" } else { "run" },
+            ms / repeats as f64,
+            repeats,
+            outs.len(),
+            outs.iter().map(|o| o.dims.clone()).collect::<Vec<_>>()
+        );
+        for (i, out) in outs.iter().enumerate() {
+            println!(
+                "  out {i}: dims {:?}, first values {:?}",
+                out.dims,
+                &out.data[..out.data.len().min(8)]
+            );
+        }
+    }
 
     if let Some(p) = &output_path {
-        let mut bytes = Vec::with_capacity(out.data.len() * 4);
-        for v in &out.data {
-            bytes.extend_from_slice(&v.to_le_bytes());
+        for (i, out) in outs.iter().enumerate() {
+            let path = if outs.len() == 1 {
+                p.clone()
+            } else {
+                PathBuf::from(format!("{}.{i}", p.display()))
+            };
+            let mut bytes = Vec::with_capacity(out.data.len() * 4);
+            for v in &out.data {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(&path, &bytes)
+                .map_err(|e| format!("write {}: {e}", path.display()))?;
+            println!("wrote {} ({} bytes)", path.display(), bytes.len());
         }
-        std::fs::write(p, &bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
-        println!("wrote {} ({} bytes)", p.display(), bytes.len());
     }
     Ok(())
 }

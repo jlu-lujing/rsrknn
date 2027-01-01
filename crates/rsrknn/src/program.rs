@@ -109,6 +109,8 @@ pub struct Program {
     pub inputs: Vec<(String, Vec<usize>)>,
     pub output_name: String,
     pub output_dims: Vec<usize>,
+    /// All graph outputs `(tensor name after identity folding, dims)`.
+    pub outputs: Vec<(String, Vec<usize>)>,
     pub shapes: HashMap<String, Vec<usize>>,
     pub initializers: HashMap<String, OnnxTensor>,
     pub fast: std::sync::Mutex<crate::fast::FastCache>,
@@ -1187,6 +1189,89 @@ pub fn compile(model: &Model) -> io::Result<Program> {
     for node in &g.nodes {
         c.compile_node(node)?;
     }
+    // Fold a BatchNorm into a directly following Conv when the BN output has
+    // no other consumer and no activation sits in between (e.g. ResNet-v2
+    // stem BN -> Conv7x7). Conv(BN(x)) stays affine, so scaling the input
+    // channels and adjusting the bias is exact. BNs followed by ReLU stay as
+    // explicit CPU/int8 BatchNorm layers.
+    let n_layers = c.layers.len();
+    for i in 0..n_layers {
+        let (gamma, beta, mean, var, eps) = match &c.layers[i].op {
+            LayerOp::Cpu {
+                kind: CpuOp::BatchNorm { g, b, m, v, eps },
+            } => (g.clone(), b.clone(), m.clone(), v.clone(), *eps),
+            _ => continue,
+        };
+        let out_name = c.layers[i].output.clone();
+        let mut consumer: Option<usize> = None;
+        let mut ncons = 0usize;
+        for j in 0..n_layers {
+            if j != i && c.layers[j].inputs.iter().any(|x| x == &out_name) {
+                ncons += 1;
+                consumer = Some(j);
+                if ncons > 1 {
+                    break;
+                }
+            }
+        }
+        if ncons != 1 {
+            continue;
+        }
+        let j = consumer.unwrap();
+        let direct_conv = matches!(c.layers[j].op, LayerOp::Conv { .. })
+            && c.layers[j].inputs.len() == 1
+            && c.layers[j].inputs[0] == out_name;
+        if !direct_conv {
+            continue;
+        }
+        let (shape, weight) = match &c.layers[j].op {
+            LayerOp::Conv {
+                shape,
+                weight,
+                bias,
+            } => (*shape, (weight.clone(), bias.clone())),
+            _ => continue,
+        };
+        let (weight, bias) = weight;
+        let groups = shape.groups.max(1);
+        let in_per = shape.in_c / groups;
+        let out_per = shape.out_c / groups;
+        let kk = shape.kh * shape.kw;
+        let mut sc = vec![0f32; shape.in_c];
+        let mut off = vec![0f32; shape.in_c];
+        for ch in 0..shape.in_c {
+            let gv = gamma.get(ch).copied().unwrap_or(1.0);
+            let vv = var.get(ch).copied().unwrap_or(1.0);
+            let f = gv / (vv + eps).sqrt();
+            sc[ch] = f;
+            off[ch] = beta.get(ch).copied().unwrap_or(0.0)
+                - mean.get(ch).copied().unwrap_or(0.0) * f;
+        }
+        let mut new_w = weight.clone();
+        let mut new_b = bias.unwrap_or_else(|| vec![0f32; shape.out_c]);
+        for oc in 0..shape.out_c {
+            let grp = oc / out_per;
+            let mut add = 0f32;
+            for local in 0..in_per {
+                let ic = grp * in_per + local;
+                let base = oc * in_per * kk + local * kk;
+                for k in 0..kk {
+                    let idx = base + k;
+                    let w0 = to_f32(weight[idx]);
+                    add += w0 * off[ic];
+                    new_w[idx] = from_f32(w0 * sc[ic]);
+                }
+            }
+            new_b[oc] += add;
+        }
+        if let LayerOp::Conv { weight, bias, .. } = &mut c.layers[j].op {
+            *weight = new_w;
+            *bias = Some(new_b);
+        }
+        c.layers[i].op = LayerOp::Cpu {
+            kind: CpuOp::Identity,
+        };
+    }
     // Drop same-shape Identity layers (folded BatchNorm, Dropout, ...) and
     // rewrite consumers to the original tensor name.
     let mut rename: HashMap<String, String> = HashMap::new();
@@ -1218,21 +1303,26 @@ pub fn compile(model: &Model) -> io::Result<Program> {
         kept_layers.push(layer);
     }
     c.layers = kept_layers;
-    let output = g
-        .outputs
-        .first()
-        .ok_or_else(|| err("graph has no output"))?;
-    let output_dims = c.dims(&output.name)?;
-    let mut output_name = output.name.clone();
-    while let Some(next) = rename.get(&output_name) {
-        output_name = next.clone();
+    if g.outputs.is_empty() {
+        return Err(err("graph has no output"));
     }
+    let mut outputs: Vec<(String, Vec<usize>)> = Vec::with_capacity(g.outputs.len());
+    for output in &g.outputs {
+        let dims = c.dims(&output.name)?;
+        let mut output_name = output.name.clone();
+        while let Some(next) = rename.get(&output_name) {
+            output_name = next.clone();
+        }
+        outputs.push((output_name, dims));
+    }
+    let (output_name, output_dims) = outputs[0].clone();
     Ok(Program {
         layers: c.layers,
         input_name: input.name.clone(),
         input_dims,
         output_name,
         output_dims,
+        outputs,
         shapes: c.shapes,
         initializers: g.initializers.clone(),
         inputs,
@@ -1254,24 +1344,8 @@ impl Program {
             )));
         }
         if self.inputs.len() == 1 {
+            self.ensure_plans(dev, &input.data);
             let mut cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*cache, crate::fast::FastCache::Unbuilt) {
-                let mut built_i8 = false;
-                if std::env::var("RSRCNN_INT8").as_deref() == Ok("1") {
-                    if let Some(p) =
-                        crate::int8_plan::Int8Plan::build(self, dev, &input.data)
-                    {
-                        *cache = crate::fast::FastCache::ReadyI8(Box::new(p));
-                        built_i8 = true;
-                    }
-                }
-                if !built_i8 {
-                    match crate::fast::FastPlan::build(self, dev) {
-                        Some(p) => *cache = crate::fast::FastCache::Ready(p),
-                        None => *cache = crate::fast::FastCache::Unavailable,
-                    }
-                }
-            }
             match &mut *cache {
                 crate::fast::FastCache::Ready(plan) => {
                     return plan.run(dev, &input.data);
@@ -1285,6 +1359,55 @@ impl Program {
         // Fast plan unavailable: run generically. Note: go straight to
         // run_observed_map (run_map would call back into run for single-input
         // graphs and recurse).
+        let mut map = HashMap::new();
+        map.insert(self.input_name.clone(), input.clone());
+        Ok(self.run_observed_map(dev, &map, |_, _, _| {})?.remove(0))
+    }
+
+    fn ensure_plans(&self, dev: &Device, input: &[f32]) {
+        let mut cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*cache, crate::fast::FastCache::Unbuilt) {
+            let mut built_i8 = false;
+            if std::env::var("RSRCNN_INT8").as_deref() == Ok("1") {
+                if let Some(p) = crate::int8_plan::Int8Plan::build(self, dev, input) {
+                    *cache = crate::fast::FastCache::ReadyI8(Box::new(p));
+                    built_i8 = true;
+                }
+            }
+            if !built_i8 {
+                if self.outputs.len() == 1 {
+                    match crate::fast::FastPlan::build(self, dev) {
+                        Some(p) => *cache = crate::fast::FastCache::Ready(p),
+                        None => *cache = crate::fast::FastCache::Unavailable,
+                    }
+                } else {
+                    *cache = crate::fast::FastCache::Unavailable;
+                }
+            }
+        }
+    }
+
+    /// Run the program and return every graph output (in graph order).
+    pub fn run_multi(&self, dev: &Device, input: &Tensor) -> io::Result<Vec<Tensor>> {
+        if input.dims != self.input_dims {
+            return Err(err(format!(
+                "input dims {:?} != expected {:?}",
+                input.dims, self.input_dims
+            )));
+        }
+        if self.inputs.len() == 1 {
+            self.ensure_plans(dev, &input.data);
+            let mut cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *cache {
+                crate::fast::FastCache::ReadyI8(plan) => {
+                    return plan.run_multi(dev, &input.data);
+                }
+                crate::fast::FastCache::Ready(plan) => {
+                    return Ok(vec![plan.run(dev, &input.data)?]);
+                }
+                _ => {}
+            }
+        }
         let mut map = HashMap::new();
         map.insert(self.input_name.clone(), input.clone());
         self.run_observed_map(dev, &map, |_, _, _| {})
@@ -1343,17 +1466,26 @@ impl Program {
     /// Run with explicit tensors for every graph input (missing ones are
     /// zero-filled).
     pub fn run_map(&self, dev: &Device, inputs: &HashMap<String, Tensor>) -> io::Result<Tensor> {
+        Ok(self.run_map_multi(dev, inputs)?.remove(0))
+    }
+
+    /// Like [`run_map`](Self::run_map) but returns every graph output.
+    pub fn run_map_multi(
+        &self,
+        dev: &Device,
+        inputs: &HashMap<String, Tensor>,
+    ) -> io::Result<Vec<Tensor>> {
         if self.inputs.len() == 1 && inputs.len() == 1 {
             let (name, dims) = &self.inputs[0];
             if let Some(t) = inputs.get(name) {
-                return self.run(dev, t);
+                return self.run_multi(dev, t);
             }
             let n: usize = dims.iter().product();
             let t = Tensor {
                 dims: dims.clone(),
                 data: vec![0.0; n],
             };
-            return self.run(dev, &t);
+            return self.run_multi(dev, &t);
         }
         self.run_observed_map(dev, inputs, |_, _, _| {})
     }
@@ -1366,7 +1498,7 @@ impl Program {
     ) -> io::Result<Tensor> {
         let mut map = HashMap::new();
         map.insert(self.input_name.clone(), input.clone());
-        self.run_observed_map(dev, &map, observe)
+        Ok(self.run_observed_map(dev, &map, observe)?.remove(0))
     }
 
     /// Run the generic (non-fast) executor and collect per-layer output min/max
@@ -1385,7 +1517,7 @@ impl Program {
             },
         );
         let mut ranges: HashMap<String, (f32, f32)> = HashMap::new();
-        self.run_observed_map(dev, &map, |_, layer, t| {
+        let _ = self.run_observed_map(dev, &map, |_, layer, t| {
             let mut mn = f32::INFINITY;
             let mut mx = f32::NEG_INFINITY;
             for &v in &t.data {
@@ -1412,7 +1544,7 @@ impl Program {
         dev: &Device,
         inputs: &HashMap<String, Tensor>,
         mut observe: impl FnMut(usize, &Layer, &Tensor),
-    ) -> io::Result<Tensor> {
+    ) -> io::Result<Vec<Tensor>> {
         let mut vals: HashMap<String, Tensor> = HashMap::new();
         for (name, dims) in &self.inputs {
             match inputs.get(name) {
@@ -1937,7 +2069,13 @@ impl Program {
             observe(layer_idx, layer, &tensor);
             vals.insert(layer.output.clone(), tensor);
         }
-        vals.remove(&self.output_name)
-            .ok_or_else(|| err(format!("output {} was never produced", self.output_name)))
+        let mut outs = Vec::with_capacity(self.outputs.len());
+        for (name, _dims) in &self.outputs {
+            let t = vals
+                .remove(name)
+                .ok_or_else(|| err(format!("output {name} was never produced")))?;
+            outs.push(t);
+        }
+        Ok(outs)
     }
 }

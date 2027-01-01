@@ -142,6 +142,7 @@ fn conv_i8_matches_host() {
     check(&dev, mk(64, 10, 12, 64, 3, 1, 1), q(23, 0, 5, scale(64.0 * 9.0)), "k3p1");
     check(&dev, mk(40, 20, 20, 48, 3, 1, 1), q(7, 0, -9, scale(40.0 * 9.0)), "IC40 OC48 pad");
     check(&dev, mk(3, 64, 64, 32, 3, 2, 1), q(0, 0, -128, scale(3.0 * 9.0)), "stem IC3 s2");
+    check(&dev, mk(3, 16, 16, 12, 2, 2, 0), q(0, 0, -128, scale(3.0 * 4.0)), "k2 s2 stem");
     check(&dev, mk(32, 8, 8, 16, 1, 1, 0), q(-5, 0, 3, scale(32.0)), "1x1 OC16 pad");
     check(&dev, mk(16, 16, 16, 32, 5, 2, 2), q(1, 0, 127, scale(16.0 * 25.0)), "k5 s2");
     check(&dev, mk(64, 6, 10, 64, 3, 1, 1), q(37, 0, -20, scale(64.0 * 9.0)), "zp37");
@@ -343,6 +344,39 @@ fn conv_i8_model_direct_chain() {
 }
 
 #[test]
+fn conv_i8_direct_stride2_pad() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().unwrap();
+    let scale = |k: f64| (60.0 / (k.sqrt() * 3364.0)) as f32;
+    let s1 = mk(64, 16, 16, 64, 1, 1, 0);
+    let s2 = mk(64, 16, 16, 64, 3, 2, 1);
+    let q1 = q(7, 0, -128, scale(64.0));
+    let q2 = q(-2, 0, -10, scale(64.0 * 9.0));
+    let w1 = rand_i8(s1.weight_len(), 0x1111, -60, 60);
+    let b1 = rand_i32(s1.out_c, 0x2222, -3000, 3000);
+    let w2 = rand_i8(s2.weight_len(), 0x3333, -60, 60);
+    let b2 = rand_i32(s2.out_c, 0x4444, -3000, 3000);
+    let xq = rand_i8(s1.in_c * s1.in_h * s1.in_w, 0x5555, -70, 70);
+    let xf = deq_input(&s1, &xq, &q1);
+    let want1 = host_model(&s1, &xq, &w1, &b1, &q1);
+    let want2 = host_model(&s2, &want1, &w2, &b2, &q2);
+    let mut m1 = ConvI8Model::new(&dev, &s1, &w1, &b1, q1, None).unwrap();
+    m1.fill_from_nchw_f32(&xf, s1.in_h, s1.in_w).unwrap();
+    m1.submit_with_sync(&dev, false).unwrap();
+    let direct = DirectInputI8 {
+        dma: m1.out_dma(),
+        plane_stride_atoms: m1.out_ws(),
+        planes_avail: m1.out_c1_alloc(),
+    };
+    let m2 = ConvI8Model::new(&dev, &s2, &w2, &b2, q2, Some(direct)).unwrap();
+    m2.submit_with_sync(&dev, true).unwrap();
+    let got2 = m2.read_out_nchw_i8();
+    let bad = got2.iter().zip(want2.iter()).filter(|(g, w)| g != w).count();
+    println!("direct stride2 pad bad={bad}");
+    assert_eq!(bad, 0);
+}
+
+#[test]
 fn conv_i8_chained_models_one_submit() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = Device::open_default().unwrap();
@@ -487,6 +521,53 @@ fn conv_i8_argb_stem_matches_host() {
     assert_eq!(bad, 0);
 }
 
+
+#[test]
+fn conv_i8_argb_k2_640_matches_host() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().unwrap();
+    let s = mk(3, 640, 640, 12, 2, 2, 0);
+    let qq = I8Quant { in_zp: -1, w_zp: 0, out_zp: -1, in_scale: 2.0/255.0, w_scale: 1.0/127.0, out_scale: 2.0/255.0 };
+    let xq = rand_i8(s.in_c * s.in_h * s.in_w, 0x3333, -128, 127);
+    let weight = rand_i8(s.weight_len(), 0x1111, -60, 60);
+    let bias = rand_i32(s.out_c, 0x2222, -3000, 3000);
+    let want = host_model(&s, &xq, &weight, &bias, &qq);
+    let xf = deq_input(&s, &xq, &qq);
+    let mut m = ConvI8Model::new_with_plan(
+        &dev, &s, &weight, &bias, qq, None, None, None, false, None, true, None, false, None, false,
+    ).unwrap();
+    println!("tasks={}", m.n_tasks());
+    m.fill_from_nchw_f32(&xf, s.in_h, s.in_w).unwrap();
+    m.submit(&dev).unwrap();
+    let got = m.read_out_nchw_i8();
+    let bad = got.iter().zip(want.iter()).filter(|(a,b)| a != b).count();
+    let first = got.iter().zip(want.iter()).enumerate().find(|(_,(a,b))| a != b);
+    println!("argb k2 640 bad={bad} first={first:?}");
+    assert_eq!(bad, 0);
+}
+
+#[test]
+fn conv_i8_argb_k2_matches_host() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::open_default().unwrap();
+    let scale = |k: f64| (60.0 / (k.sqrt() * 3364.0)) as f32;
+    let s = mk(3, 64, 64, 12, 2, 2, 0);
+    let qq = q(0, 0, -128, scale(3.0 * 4.0));
+    let xq = rand_i8(s.in_c * s.in_h * s.in_w, 0x3333, -70, 70);
+    let weight = rand_i8(s.weight_len(), 0x1111, -60, 60);
+    let bias = rand_i32(s.out_c, 0x2222, -3000, 3000);
+    let want = host_model(&s, &xq, &weight, &bias, &qq);
+    let xf = deq_input(&s, &xq, &qq);
+    let mut m = ConvI8Model::new_with_plan(
+        &dev, &s, &weight, &bias, qq, None, None, None, false, None, true, None, false, None, false,
+    ).unwrap();
+    m.fill_from_nchw_f32(&xf, s.in_h, s.in_w).unwrap();
+    m.submit(&dev).unwrap();
+    let got = m.read_out_nchw_i8();
+    let bad = got.iter().zip(want.iter()).filter(|(a,b)| a != b).count();
+    println!("argb k2 bad={bad}");
+    assert_eq!(bad, 0);
+}
 
 #[test]
 fn zz_batch_submit_matches_single() {

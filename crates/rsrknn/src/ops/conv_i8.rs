@@ -2152,6 +2152,17 @@ impl ConvI8Model {
                         "ConvI8Model: cannot tile forced ARGB bands",
                     )
                 })?;
+                if tiles.iter().any(|t| {
+                    in_w
+                        .saturating_mul(t.h_sub)
+                        .saturating_mul(3)
+                        > 65_536
+                }) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ConvI8Model: ARGB tile exceeds 64 KiB CNA tile budget",
+                    ));
+                }
                 Some((vec![units], tiles, 0))
               } else {
                 let wbanks = div_ceil(units * 32 * w_per_oc, CBUF_BANK_SIZE);
@@ -2182,16 +2193,40 @@ impl ConvI8Model {
                 Some((vec![units], tiles, wbanks))
               }
             } else if use_argb {
-                let nt = out_h.min(3);
-                let tiles = plan_row_tiles_n(
-                    in_h, out_h, kh, s.stride_h, s.pad_top, 1022, nt,
-                )
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "ConvI8Model: cannot tile ARGB conv",
-                    )
-                })?;
+                // The ARGB stream packs 3 bytes/pixel into the CNA input
+                // buffer, and the hardware path only handles up to a 64 KiB
+                // input tile correctly; wider tiles (e.g. 640-wide 640p stem
+                // convs) silently read the wrong rows. Limit each tile to
+                // that byte budget (~21k pixels).
+                let mut nt = out_h.min(3);
+                let tiles = loop {
+                    if nt > out_h {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "ConvI8Model: cannot tile ARGB conv",
+                        ));
+                    }
+                    if let Some(tiles) = plan_row_tiles_n(
+                        in_h, out_h, kh, s.stride_h, s.pad_top, 1022, nt,
+                    ) {
+                        if tiles.iter().all(|t| {
+                            in_w
+                                .saturating_mul(t.h_sub)
+                                .saturating_mul(3)
+                                <= 65_536
+                        })
+                        {
+                            break tiles;
+                        }
+                    }
+                    if nt == out_h {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "ConvI8Model: cannot tile ARGB conv",
+                        ));
+                    }
+                    nt = (nt + 3).min(out_h);
+                };
                 Some((vec![units], tiles, 0))
             } else if let Some(nt) = forced_nt {
                 choose_plan_forced(
