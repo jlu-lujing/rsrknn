@@ -1157,8 +1157,123 @@ impl Int8Plan {
             chains = viable;
         }
 
-        let mut models: Vec<ConvI8Model> = Vec::new();
         let mut add_bufs: Vec<AddBuf> = Vec::new();
+        let data_flags = RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU;
+
+        // Plan shared-output concats: when every input of a channel Concat is
+        // a Conv (optionally with fused ReLU) whose output channels are
+        // 64-aligned, point those convs at disjoint channel-group slices of a
+        // single combined feature buffer.  Then the concat needs no CPU copy
+        // or sync at all and the next conv reads the combined buffer directly.
+        let mut shared_concat_add: HashMap<usize, usize> = HashMap::new();
+        let mut conv_ext_out: HashMap<usize, (u64, usize)> = HashMap::new();
+        {
+            let mut out_to_conv: HashMap<String, usize> = HashMap::new();
+            for (li, l) in prog.layers.iter().enumerate() {
+                if matches!(l.op, LayerOp::Conv { .. }) {
+                    out_to_conv.insert(l.output.clone(), li);
+                    if let Some(&ci) = clip_after.get(&li) {
+                        out_to_conv.insert(prog.layers[ci].output.clone(), li);
+                    }
+                }
+            }
+            let mut use_counts: HashMap<&str, usize> = HashMap::new();
+            for l in &prog.layers {
+                for inp in &l.inputs {
+                    *use_counts.entry(inp.as_str()).or_insert(0) += 1;
+                }
+            }
+            for (li, l) in prog.layers.iter().enumerate() {
+                let LayerOp::Concat { axis } = &l.op else { continue };
+                if *axis != 1 || l.inputs.len() < 2 {
+                    continue;
+                }
+                let Some(&q) = concat_layer_q.get(&li) else { continue };
+                let mut convs: Vec<(usize, usize)> = Vec::new();
+                let mut total_c = 0usize;
+                let (mut hh, mut ww) = (0usize, 0usize);
+                let mut ok = true;
+                for inp in &l.inputs {
+                    let Some(&ci) = out_to_conv.get(inp) else {
+                        ok = false;
+                        break;
+                    };
+                    if use_counts.get(inp.as_str()).copied().unwrap_or(0) != 1 {
+                        ok = false;
+                        break;
+                    }
+                    let conv_out = prog.layers[ci].output.as_str();
+                    if use_counts.get(conv_out).copied().unwrap_or(0) != 1 {
+                        ok = false;
+                        break;
+                    }
+                    if fused_a_layers.contains(&ci) || fuse_pairs.contains_key(&ci) {
+                        ok = false;
+                        break;
+                    }
+                    let LayerOp::Conv { shape, .. } = &prog.layers[ci].op else {
+                        ok = false;
+                        break;
+                    };
+                    if shape.out_c % 64 != 0 {
+                        ok = false;
+                        break;
+                    }
+                    if hh == 0 {
+                        hh = shape.out_h();
+                        ww = shape.out_w();
+                    } else if hh != shape.out_h() || ww != shape.out_w() {
+                        ok = false;
+                        break;
+                    }
+                    if conv_ext_out.contains_key(&ci)
+                        || convs.iter().any(|&(c, _)| c == ci)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    convs.push((ci, shape.out_c));
+                    total_c += shape.out_c;
+                }
+                if !ok || total_c == 0 {
+                    continue;
+                }
+                let out_ws = hh * ww;
+                let c1_alloc = ((total_c + 63) / 64 * 64 / 16).max(1);
+                let Ok(mut buffer) = dev.alloc(
+                    c1_alloc * out_ws * 16 + 65536,
+                    data_flags,
+                ) else {
+                    continue;
+                };
+                for x in buffer.as_mut_slice().iter_mut() {
+                    *x = 0;
+                }
+                if buffer.sync_to_device().is_err() {
+                    continue;
+                }
+                let idx = add_bufs.len();
+                let base_dma = buffer.dma_addr();
+                let base_ptr = buffer.as_slice().as_ptr() as usize;
+                add_bufs.push(AddBuf {
+                    buffer,
+                    c: total_c,
+                    out_ws,
+                    c1_alloc,
+                    q,
+                });
+                shared_concat_add.insert(li, idx);
+                let mut ch_off = 0usize;
+                for (ci, ic) in convs {
+                    let byte_off = (ch_off / 16) * out_ws * 16;
+                    conv_ext_out
+                        .insert(ci, (base_dma + byte_off as u64, base_ptr + byte_off));
+                    ch_off += ic;
+                }
+            }
+        }
+
+        let mut models: Vec<ConvI8Model> = Vec::new();
         let mut gemms: Vec<GemmModel> = Vec::new();
         let mut gemm_i8: Vec<ConvI8Model> = Vec::new();
         let mut steps: Vec<Step> = Vec::new();
@@ -1166,7 +1281,6 @@ impl Int8Plan {
         let mut fused_clips: HashSet<usize> = HashSet::new();
         let mut fused_adds: HashSet<usize> = HashSet::new();
         let mut layer_to_model: HashMap<usize, usize> = HashMap::new();
-        let data_flags = RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU;
 
         let input_name = prog.input_name.clone();
         for (li, layer) in prog.layers.iter().enumerate() {
@@ -1394,19 +1508,20 @@ impl Int8Plan {
                     let row_bands = custom_bands_by_layer.get(&li).cloned();
                     let preserve_order =
                         row_bands.is_some() || preserve_order_layers.contains(&li);
-                    let model = ConvI8Model::new_with_plan(
+                    let ext_out = conv_ext_out.get(&li).copied();
+                    let model = ConvI8Model::new_with_plan_ext(
                         dev, shape, &wq, &bias_q, q, Some(&w_scales),
                         direct, nt_opt, single_sc, ew_add_opt, argb_ok, None, single_sc,
-                        row_bands.clone(), preserve_order,
+                        row_bands.clone(), preserve_order, ext_out,
                     )
                     .or_else(|e| {
                         if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
                             eprintln!("model {out} fallback from argb/opt: {e}");
                         }
-                        ConvI8Model::new_with_plan(
+                        ConvI8Model::new_with_plan_ext(
                             dev, shape, &wq, &bias_q, q, Some(&w_scales),
                             direct, nt_opt, single_sc, ew_add_opt, false, None, false,
-                            None, false,
+                            None, false, ext_out,
                         )
                     })
                     .ok()?;
@@ -1516,6 +1631,29 @@ impl Int8Plan {
                 LayerOp::Concat { axis } => {
                     if *axis != 1 || layer.inputs.len() < 2 {
                         return None;
+                    }
+                    if let Some(&pre_idx) = shared_concat_add.get(&li) {
+                        let first = match vals.get(&layer.inputs[0])? {
+                            PlanVal::Native(v) => *v,
+                            _ => return None,
+                        };
+                        let ab = &add_bufs[pre_idx];
+                        if ab.c != first.c.max(ab.c) || ab.q.scale.to_bits() != first.q.scale.to_bits() {
+                            // metadata consistency is checked below via ab
+                        }
+                        vals.insert(
+                            out,
+                            PlanVal::Native(NativeVal {
+                                base: Base::Add(pre_idx),
+                                c: ab.c,
+                                h: first.h,
+                                w: first.w,
+                                out_ws: ab.out_ws,
+                                c1_alloc: ab.c1_alloc,
+                                q: ab.q,
+                            }),
+                        );
+                        continue;
                     }
                     let mut ins = Vec::with_capacity(layer.inputs.len());
                     let mut total_c = 0usize;

@@ -1662,6 +1662,8 @@ pub struct ConvI8Model {
     argb: bool,
     input_buf: Option<Buffer>,
     out_buf: Buffer,
+    out_dma: u64,
+    out_ext_ptr: Option<usize>,
     weight_buf: Buffer,
     bias_buf: Buffer,
     regcmd: Buffer,
@@ -1726,6 +1728,33 @@ impl ConvI8Model {
         Self::new_with_scales_opts(
             dev, s, weight, bias, q, w_scales, direct, forced_nt, single_core, ew_add,
             argb, target_tasks, stream_weights, row_bands, preserve_job_order,
+        )
+    }
+
+    /// Like `new_with_plan`, but optionally redirects the conv output writes
+    /// to an external shared buffer slice at `(dma_addr, host_ptr)` (used to
+    /// write concat branches directly into a combined feature buffer).
+    pub fn new_with_plan_ext(
+        dev: &Device,
+        s: &Conv2dShape,
+        weight: &[i8],
+        bias: &[i32],
+        q: I8Quant,
+        w_scales: Option<&[f32]>,
+        direct: Option<DirectInputI8>,
+        forced_nt: Option<usize>,
+        single_core: bool,
+        ew_add: Option<I8EwAdd>,
+        argb: bool,
+        target_tasks: Option<usize>,
+        stream_weights: bool,
+        row_bands: Option<Vec<(usize, usize)>>,
+        preserve_job_order: bool,
+        external_out: Option<(u64, usize)>,
+    ) -> io::Result<ConvI8Model> {
+        Self::new_with_scales_opts_ex(
+            dev, s, weight, bias, q, w_scales, direct, forced_nt, single_core, ew_add,
+            argb, target_tasks, stream_weights, row_bands, preserve_job_order, external_out,
         )
     }
 
@@ -1930,6 +1959,30 @@ impl ConvI8Model {
         stream_weights: bool,
         row_bands: Option<Vec<(usize, usize)>>,
         preserve_job_order: bool,
+    ) -> io::Result<ConvI8Model> {
+        Self::new_with_scales_opts_ex(
+            dev, s, weight, bias, q, w_scales, direct, forced_nt, single_core, ew_add,
+            argb, target_tasks_override, stream_weights, row_bands, preserve_job_order, None,
+        )
+    }
+
+    fn new_with_scales_opts_ex(
+        dev: &Device,
+        s: &Conv2dShape,
+        weight: &[i8],
+        bias: &[i32],
+        q: I8Quant,
+        w_scales: Option<&[f32]>,
+        direct: Option<DirectInputI8>,
+        forced_nt: Option<usize>,
+        single_core: bool,
+        ew_add: Option<I8EwAdd>,
+        argb: bool,
+        target_tasks_override: Option<usize>,
+        stream_weights: bool,
+        row_bands: Option<Vec<(usize, usize)>>,
+        preserve_job_order: bool,
+        external_out: Option<(u64, usize)>,
     ) -> io::Result<ConvI8Model> {
         if !s.is_depthwise() {
             check_shape(s)?;
@@ -2348,10 +2401,16 @@ impl ConvI8Model {
         let cacheable = true;
         let out_bytes = out_c1_alloc * out_ws * 16;
         let mut out_buf = dev.alloc(out_bytes + 65536, data_flags)?;
-        for b in out_buf.as_mut_slice().iter_mut() {
-            *b = 0;
+        if external_out.is_none() {
+            for b in out_buf.as_mut_slice().iter_mut() {
+                *b = 0;
+            }
+            out_buf.sync_to_device()?;
         }
-        out_buf.sync_to_device()?;
+        let out_dma = external_out
+            .map(|(d, _)| d)
+            .unwrap_or_else(|| out_buf.dma_addr());
+        let out_ext_ptr = external_out.map(|(_, p)| p);
 
         let input_buf; let input_dma; let input_plane_stride;
         if let Some(d) = direct {
@@ -2581,7 +2640,7 @@ impl ConvI8Model {
                 surf_stride,
                 input_dma + in_bytes,
                 weight_buf.dma_addr() + w_offs[j.bi] as u64,
-                out_buf.dma_addr() + out_bytes_off,
+                out_dma + out_bytes_off,
                 bias_buf.dma_addr() + b_offs[j.bi] as u64,
                 &q,
                 cvt_mul_shift,
@@ -2677,6 +2736,8 @@ impl ConvI8Model {
             argb: use_argb,
             input_buf,
             out_buf,
+            out_dma,
+            out_ext_ptr,
             weight_buf,
             bias_buf,
             regcmd,
@@ -2719,7 +2780,7 @@ impl ConvI8Model {
         self.n_tasks
     }
     pub fn out_dma(&self) -> u64 {
-        self.out_buf.dma_addr()
+        self.out_dma
     }
     pub fn out_c1_alloc(&self) -> usize {
         self.out_c1_alloc
@@ -2798,7 +2859,7 @@ impl ConvI8Model {
         super::ensure_family(dev, super::FAMILY_CNA)?;
         let mut submit = self.make_submit(block);
         dev.submit(&mut submit)?;
-        if sync_out && self.cacheable {
+        if sync_out && self.cacheable && self.out_ext_ptr.is_none() {
             let bytes = ((self.out_c + 15) / 16) * self.out_ws * 16;
             self.out_buf.sync_from_device_range(0, bytes)?;
         }
@@ -3192,7 +3253,7 @@ impl ConvI8Model {
     }
 
     pub fn sync_out_cache(&self) -> io::Result<()> {
-        if self.cacheable {
+        if self.cacheable && self.out_ext_ptr.is_none() {
             let bytes = ((self.out_c + 15) / 16) * self.out_ws * 16;
             self.out_buf.sync_from_device_range(0, bytes)?;
         }
@@ -3201,12 +3262,17 @@ impl ConvI8Model {
 
     /// Raw native cube bytes `[c1][H*W][16]` (sync first via submit/sync_out_cache).
     pub fn out_raw(&self) -> &[u8] {
-        self.out_buf.as_slice()
+        if let Some(p) = self.out_ext_ptr {
+            let len = self.out_c1_alloc * self.out_ws * 16;
+            unsafe { std::slice::from_raw_parts(p as *const u8, len) }
+        } else {
+            self.out_buf.as_slice()
+        }
     }
 
     /// Read real channels out of the native cube into NCHW i8.
     pub fn read_out_nchw_i8(&self) -> Vec<i8> {
-        let raw = self.out_buf.as_slice();
+        let raw = self.out_raw();
         let plane = self.out_h * self.out_w;
         let mut out = vec![0i8; self.out_c * plane];
         for c in 0..self.out_c {
