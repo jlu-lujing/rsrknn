@@ -778,7 +778,7 @@ pub fn make_conv2d_regs_fused(
             CNA_PAD_CON0,
             if hw_pad {
                 // bits 7:4 = pad_left, bits 3:0 = pad_top
-                (((s.pad_top as u32) & 0xf) | (((s.pad_left as u32) & 0xf) << 4))
+                ((s.pad_top as u32) & 0xf) | (((s.pad_left as u32) & 0xf) << 4)
             } else {
                 0
             },
@@ -1379,42 +1379,55 @@ fn max_width_tile_out(s: &Conv2dShape) -> usize {
     }
 }
 
-/// CPU reference/fp16 convolution fallback for shapes the CNA cannot encode.
-/// The hardware stride fields in CNA_CONV_CON3 are 3 bits wide (1..=7), so
-/// larger strides wrap and produce wrong outputs or hang the job.
-fn conv2d_cpu_fallback(s: &Conv2dShape, input: &[u16], weight: &[u16]) -> Vec<f32> {
+/// CPU fallback for convolutions whose stride cannot be represented by the
+/// CNA_CONV_CON3 register (stride fields are 3 bits wide, so the NPU only
+/// supports strides 0..=7; larger strides truncate in hardware and hang or
+/// produce wrong results). Handles groups, depthwise, and padding.
+fn conv2d_f16_cpu_stride(s: &Conv2dShape, input: &[u16], weight: &[u16]) -> Vec<f32> {
     let out_h = s.out_h();
     let out_w = s.out_w();
+    let out_plane = out_h * out_w;
     let in_per = s.in_c / s.groups;
     let out_per = s.out_c / s.groups;
+    let in_plane = s.in_h * s.in_w;
+    let w_per_oc = in_per * s.kh * s.kw;
     let in_f: Vec<f32> = input.iter().map(|&v| half::to_f32(v)).collect();
     let w_f: Vec<f32> = weight.iter().map(|&v| half::to_f32(v)).collect();
-    let mut out = vec![0f32; s.out_c * out_h * out_w];
-    for oc in 0..s.out_c {
-        let g = oc / out_per;
-        for oy in 0..out_h {
-            for ox in 0..out_w {
-                let mut acc = 0f32;
-                for ic in 0..in_per {
-                    let ic_full = g * in_per + ic;
-                    let in_plane = (ic_full * s.in_h) * s.in_w;
-                    let w_base = ((oc * in_per + ic) * s.kh) * s.kw;
-                    for ky in 0..s.kh {
-                        let iy = oy * s.stride_h + ky;
-                        if iy < s.pad_top || iy >= s.pad_top + s.in_h {
-                            continue;
-                        }
-                        let row = in_plane + (iy - s.pad_top) * s.in_w;
-                        for kx in 0..s.kw {
-                            let ix = ox * s.stride_w + kx;
-                            if ix < s.pad_left || ix >= s.pad_left + s.in_w {
-                                continue;
+    let mut out = vec![0f32; s.out_c * out_plane];
+    for g in 0..s.groups {
+        let oc_base = g * out_per;
+        let ic_base = g * in_per;
+        for oc in 0..out_per {
+            let w_oc = &w_f[(oc_base + oc) * w_per_oc..(oc_base + oc + 1) * w_per_oc];
+            for oy in 0..out_h {
+                let iy0 = oy as isize * s.stride_h as isize - s.pad_top as isize;
+                let ky_lo = (-iy0).max(0) as usize;
+                let ky_hi = (s.in_h as isize - iy0).clamp(0, s.kh as isize) as usize;
+                if ky_lo >= ky_hi {
+                    continue;
+                }
+                for ox in 0..out_w {
+                    let ix0 = ox as isize * s.stride_w as isize - s.pad_left as isize;
+                    let kx_lo = (-ix0).max(0) as usize;
+                    let kx_hi = (s.in_w as isize - ix0).clamp(0, s.kw as isize) as usize;
+                    if kx_lo >= kx_hi {
+                        continue;
+                    }
+                    let mut acc = 0f32;
+                    for ic in 0..in_per {
+                        let in_c_off = (ic_base + ic) * in_plane;
+                        let w_ic_off = ic * s.kh * s.kw;
+                        for ky in ky_lo..ky_hi {
+                            let row = in_c_off + (iy0 + ky as isize) as usize * s.in_w;
+                            let w_row = w_ic_off + ky * s.kw;
+                            for kx in kx_lo..kx_hi {
+                                let ix = (ix0 + kx as isize) as usize;
+                                acc += in_f[row + ix] * w_oc[w_row + kx];
                             }
-                            acc += in_f[row + (ix - s.pad_left)] * w_f[w_base + ky * s.kw + kx];
                         }
                     }
+                    out[(oc_base + oc) * out_plane + oy * out_w + ox] = acc;
                 }
-                out[(oc * out_h + oy) * out_w + ox] = acc;
             }
         }
     }
@@ -1455,10 +1468,11 @@ pub fn conv2d_f16(
             format!("conv2d_f16: invalid groups {} for {:?}", s.groups, s),
         ));
     }
-    // CNA stride_x/stride_y registers are 3-bit fields (1..=7); larger
-    // strides wrap and yield wrong outputs or a hung job.
+    // The CNA_CONV_CON3 stride fields are 3 bits wide (max stride 7); larger
+    // strides such as CLIP's 32x32 patch embedding truncate in hardware.
+    // Fall back to a CPU implementation for those rare shapes.
     if s.stride_h > 7 || s.stride_w > 7 {
-        return Ok(conv2d_cpu_fallback(&s, input, weight));
+        return Ok(conv2d_f16_cpu_stride(&s, input, weight));
     }
     // Grouped (non-depthwise) convs are executed as independent per-group
     // dense convs; the NPU weight/feature layout only models groups == 1 or
@@ -2365,6 +2379,15 @@ impl ConvModel {
         add: Option<DpuAdd>,
     ) -> io::Result<ConvModel> {
         assert_eq!(weight.len(), s.weight_len());
+        if s.stride_h > 7 || s.stride_w > 7 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ConvModel: stride {}x{} exceeds CNA 3-bit stride field (max 7); use conv2d_f16 CPU fallback",
+                    s.stride_h, s.stride_w
+                ),
+            ));
+        }
         let pg = conv_params(&s);
         // Hardware padding (CNA_PAD_CON0) is used for direct-input spatial
         // convs: the input stays in the producer's unpadded layout.
