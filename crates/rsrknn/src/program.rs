@@ -696,35 +696,62 @@ impl<'a> Compiler<'a> {
                     let inner: usize = data_dims[axis + 1..].iter().product();
                     let idx_total: usize = idx.dims.iter().product();
                     let axis_len = data_dims[axis];
-                    let build = |data: &[i64]| -> io::Result<Vec<i64>> {
-                        let mut out = Vec::with_capacity(outer * idx_total * inner);
-                        for o in 0..outer {
-                            for j in 0..idx_total {
-                                let mut ii = idx.vals[j];
-                                if ii < 0 {
-                                    ii += axis_len as i64;
-                                }
-                                if ii < 0 || ii >= axis_len as i64 {
-                                    return Err(err("Gather index out of range"));
-                                }
-                                let ii = ii as usize;
-                                for k in 0..inner {
-                                    out.push(data[(o * axis_len + ii) * inner + k]);
+                    let map_index = |j: usize| -> io::Result<usize> {
+                        let mut ii = idx.vals[j];
+                        if ii < 0 {
+                            ii += axis_len as i64;
+                        }
+                        if ii < 0 || ii >= axis_len as i64 {
+                            return Err(err("Gather index out of range"));
+                        }
+                        Ok(ii as usize)
+                    };
+                    let data_name = &node.inputs[0];
+                    let data_is_const = self.graph.initializers.contains_key(data_name)
+                        || self.consts.contains_key(data_name)
+                        || self.fconsts.contains_key(data_name);
+                    let mut folded = false;
+                    if data_is_const {
+                        if let Ok(data) = self.const_val(data_name) {
+                            let mut out = Vec::with_capacity(outer * idx_total * inner);
+                            for o in 0..outer {
+                                for j in 0..idx_total {
+                                    let ii = map_index(j)?;
+                                    for k in 0..inner {
+                                        out.push(data.vals[(o * axis_len + ii) * inner + k]);
+                                    }
                                 }
                             }
+                            self.consts.insert(
+                                out0.clone(),
+                                ConstVal {
+                                    dims: dims.clone(),
+                                    vals: out,
+                                },
+                            );
+                            folded = true;
                         }
-                        Ok(out)
-                    };
-                    if let Ok(data) = self.const_val(&node.inputs[0]) {
-                        let out = build(&data.vals)?;
-                        self.consts.insert(
-                            out0.clone(),
-                            ConstVal {
-                                dims: dims.clone(),
-                                vals: out,
-                            },
-                        );
-                    } else {
+                        if let Ok(fsrc) = self.const_f32(data_name) {
+                            let mut fout = Vec::with_capacity(outer * idx_total * inner);
+                            for o in 0..outer {
+                                for j in 0..idx_total {
+                                    let ii = map_index(j)?;
+                                    for k in 0..inner {
+                                        fout.push(fsrc[(o * axis_len + ii) * inner + k]);
+                                    }
+                                }
+                            }
+                            self.fconsts.insert(
+                                out0.clone(),
+                                Tensor {
+                                    dims: dims.clone(),
+                                    data: fout,
+                                },
+                            );
+                            folded = true;
+                        }
+                    }
+                    if !folded {
                         self.emit(
                             LayerOp::Cpu {
                                 kind: CpuOp::Gather {
