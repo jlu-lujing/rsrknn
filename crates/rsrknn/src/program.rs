@@ -1081,17 +1081,6 @@ fn build_native_groups(
     groups
 }
 
-fn apply_native_act(data: &mut [f32], act: NativeAct) {
-    match act {
-        NativeAct::Leaky(a) => cpu_kernels::leaky_relu_inplace(data, a),
-        NativeAct::Clip { min, max } => {
-            for v in data {
-                *v = v.clamp(min, max);
-            }
-        }
-    }
-}
-
 fn emit_materialize_for_op(
     group: &NativeGroup,
     entries: &[(usize, Option<usize>, Box<ConvModel>)],
@@ -1100,10 +1089,12 @@ fn emit_materialize_for_op(
 ) {
     for mr in &group.materialize {
         if mr.from_op == k {
-            let mut d = entries[k].2.read_out_f32();
-            if let Some(act) = mr.act {
-                apply_native_act(&mut d, act);
-            }
+            let (leaky, clamp) = match mr.act {
+                Some(NativeAct::Leaky(a)) => (Some(a), None),
+                Some(NativeAct::Clip { min, max }) => (None, Some((min, max))),
+                None => (None, None),
+            };
+            let d = entries[k].2.read_out_f32_act(leaky, clamp);
             slots[mr.slot] = Some(Tensor {
                 dims: mr.dims.clone(),
                 data: d,
@@ -1163,7 +1154,8 @@ fn run_native_group(
             m.fill_from_nchw_f32(&x.data, m.in_h, m.in_w, None)?;
         }
         let n_ops = entries.len();
-        for k in 0..n_ops {
+        let mut k = 0usize;
+        while k < n_ops {
             if k > 0 && !group.ops[k].direct {
                 let pre = group.ops[k].pre_act;
                 let (clamp, leaky) = match pre {
@@ -1185,19 +1177,69 @@ fn run_native_group(
                     leaky,
                 )?;
             }
-            let is_last = k + 1 == n_ops;
-            let has_mat = group.materialize.iter().any(|m| m.from_op == k);
-            let need_sync = is_last
-                || has_mat
-                || (!is_last && !group.ops[k + 1].direct);
-            entries[k].2.submit_with_sync(dev, need_sync)?;
-            emit_materialize_for_op(group, &entries, slots, k);
+            // Batch a run of directly-chained conv phases into one driver
+            // submit_batch call (no CPU fill or materialization in between).
+            let mut e = k + 1;
+            while e < n_ops {
+                let prev_has_mat = group.materialize.iter().any(|m| m.from_op == e - 1);
+                if prev_has_mat || !group.ops[e].direct {
+                    break;
+                }
+                e += 1;
+            }
+            let last_has_mat = group.materialize.iter().any(|m| m.from_op == e - 1);
+            let last_is_last = e == n_ops;
+            let last_need_sync = last_is_last
+                || last_has_mat
+                || (e < n_ops && !group.ops[e].direct);
+            if e > k + 1 && std::env::var("RSRCNN_NO_CONV_BATCH").as_deref() != Ok("1") {
+                crate::ops::ensure_family(dev, crate::ops::FAMILY_CNA)?;
+                let mut phases = Vec::with_capacity(e - k);
+                for j in k..e {
+                    phases.push(entries[j].2.make_submit(true));
+                }
+                let batch_res = dev.submit_batch(&mut phases, 6000);
+                match batch_res {
+                    Ok(_) => {
+                        if last_need_sync {
+                            entries[e - 1].2.sync_out_range()?;
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(1) | Some(13) | Some(16) | Some(22) | Some(25) | Some(38)
+                        ) =>
+                    {
+                        for j in k..e {
+                            let sync = j + 1 == e && last_need_sync;
+                            entries[j].2.submit_with_sync(dev, sync)?;
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                for j in k..e {
+                    let is_last = j + 1 == n_ops;
+                    let has_mat = group.materialize.iter().any(|m| m.from_op == j);
+                    let need_sync = is_last
+                        || has_mat
+                        || (!is_last && !group.ops[j + 1].direct);
+                    entries[j].2.submit_with_sync(dev, need_sync)?;
+                }
+            }
+            for j in k..e {
+                emit_materialize_for_op(group, &entries, slots, j);
+            }
+            k = e;
         }
         let last = &entries.last().unwrap().2;
-        let mut data = last.read_out_f32();
-        if let Some(act) = group.final_act {
-            apply_native_act(&mut data, act);
-        }
+        let (leaky, clamp) = match group.final_act {
+            Some(NativeAct::Leaky(a)) => (Some(a), None),
+            Some(NativeAct::Clip { min, max }) => (None, Some((min, max))),
+            None => (None, None),
+        };
+        let data = last.read_out_f32_act(leaky, clamp);
         Ok(Tensor {
             dims: group.out_dims.clone(),
             data,
@@ -3925,6 +3967,219 @@ fn scalar_f32_vec(graph: &crate::onnx::Graph, name: &str) -> io::Result<Vec<f32>
     t.as_f32().map_err(err)
 }
 
+/// Eliminate adjacent inverse Transpose pairs (`P` followed by `P^-1`) when
+/// the intermediate tensor has no other consumers and is not a graph output.
+/// Both layers become same-shape Identity layers and are removed by the
+/// following identity-fold pass (e.g. LPRNet's two consecutive [0,3,2,1]
+/// transposes around a MaxPool are exact inverse layout round-trips only when
+/// directly adjacent; here we only fold direct producer/consumer pairs).
+fn fold_inverse_transposes(
+    layers: &mut Vec<Layer>,
+    shapes: &mut HashMap<String, Vec<usize>>,
+    graph_outputs: &[ValueInfo],
+) {
+    let outs: HashSet<&str> = graph_outputs.iter().map(|o| o.name.as_str()).collect();
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for l in layers.iter() {
+        for inp in &l.inputs {
+            *uses.entry(inp.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut producer: HashMap<String, usize> = HashMap::new();
+    for (i, l) in layers.iter().enumerate() {
+        producer.insert(l.output.clone(), i);
+    }
+    let mut dead = vec![false; layers.len()];
+    for i in 0..layers.len() {
+        let (p, out_i) = match &layers[i].op {
+            LayerOp::Cpu {
+                kind: CpuOp::Transpose { perm },
+            } => (perm.clone(), layers[i].output.clone()),
+            _ => continue,
+        };
+        if layers[i].inputs.len() != 1 {
+            continue;
+        }
+        // Walk back through same-shape Identity layers that the later
+        // compile pass would otherwise remove, so `Transpose -> Identity ->
+        // Transpose` pairs are found as well as directly adjacent ones.
+        let mut cur_inp = layers[i].inputs[0].clone();
+        let mut chain: Vec<usize> = Vec::new();
+        let mut transp: Option<(usize, Vec<usize>)> = None;
+        loop {
+            let Some(&j) = producer.get(&cur_inp) else {
+                break;
+            };
+            if j >= i || dead[j] || outs.contains(cur_inp.as_str()) {
+                break;
+            }
+            if uses.get(&cur_inp).copied().unwrap_or(0) != 1 {
+                break;
+            }
+            match &layers[j].op {
+                LayerOp::Cpu {
+                    kind: CpuOp::Identity,
+                } if layers[j].inputs.len() == 1 => {
+                    let same_shape = shapes.get(&layers[j].inputs[0])
+                        == shapes.get(&layers[j].output);
+                    if !same_shape {
+                        break;
+                    }
+                    chain.push(j);
+                    cur_inp = layers[j].inputs[0].clone();
+                }
+                LayerOp::Cpu {
+                    kind: CpuOp::Transpose { perm },
+                } => {
+                    transp = Some((j, perm.clone()));
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let Some((j, q)) = transp else {
+            continue;
+        };
+        if layers[j].inputs.len() != 1 || p.is_empty() || p.len() != q.len() {
+            continue;
+        }
+        if !(0..p.len()).all(|k| p[k] < q.len() && q[p[k]] == k) {
+            continue;
+        }
+        let src = layers[j].inputs[0].clone();
+        let Some(src_dims) = shapes.get(&src).cloned() else {
+            continue;
+        };
+        if src_dims.len() != p.len() {
+            continue;
+        }
+        let Some(j_out_dims) = shapes.get(&layers[j].output).cloned() else {
+            continue;
+        };
+        let Some(i_out_dims) = shapes.get(&out_i).cloned() else {
+            continue;
+        };
+        let after_q: Vec<usize> = (0..q.len()).map(|k| src_dims[q[k]]).collect();
+        let after_p: Vec<usize> = (0..p.len()).map(|k| after_q[p[k]]).collect();
+        if after_q != j_out_dims || after_p != src_dims || i_out_dims != src_dims {
+            continue;
+        }
+        layers[i].inputs = vec![src.clone()];
+        layers[i].op = LayerOp::Cpu {
+            kind: CpuOp::Identity,
+        };
+        shapes.insert(out_i, src_dims);
+        dead[j] = true;
+        for &d in &chain {
+            dead[d] = true;
+        }
+    }
+    if dead.iter().any(|&d| d) {
+        let mut kept = Vec::with_capacity(layers.len());
+        for (i, layer) in layers.drain(..).enumerate() {
+            if !dead[i] {
+                kept.push(layer);
+            }
+        }
+        *layers = kept;
+    }
+}
+
+/// Fold `Transpose[0,3,2,1] -> MaxPool(1x1 stride (1,s)) -> Transpose[0,3,2,1]`
+/// into a channel slice `x[:, ::s, :, :]` (`CpuOp::Slice` step s on axis 1).
+/// The transpose pair puts the channel axis last, the 1x1 strided MaxPool
+/// subsamples it, and the inverse transpose restores NCHW.
+fn fuse_transpose_stride_pool(
+    layers: &mut Vec<Layer>,
+    shapes: &HashMap<String, Vec<usize>>,
+    graph_outputs: &[ValueInfo],
+) {
+    let outs: HashSet<&str> = graph_outputs.iter().map(|o| o.name.as_str()).collect();
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for l in layers.iter() {
+        for inp in &l.inputs {
+            *uses.entry(inp.clone()).or_insert(0) += 1;
+        }
+    }
+    let is_t321 = |l: &Layer| -> bool {
+        l.inputs.len() == 1
+            && matches!(
+                &l.op,
+                LayerOp::Cpu {
+                    kind: CpuOp::Transpose { perm },
+                } if perm == &[0, 3, 2, 1]
+            )
+    };
+    let mut i = 0usize;
+    while i + 2 < layers.len() {
+        if !is_t321(&layers[i]) || !is_t321(&layers[i + 2]) {
+            i += 1;
+            continue;
+        }
+        let (m_shape, sw) = match &layers[i + 1].op {
+            LayerOp::MaxPool { shape }
+                if layers[i + 1].inputs.len() == 1
+                    && shape.kernel_h == 1
+                    && shape.kernel_w == 1
+                    && shape.stride_h == 1
+                    && shape.stride_w > 0
+                    && shape.padding == (0, 0, 0, 0) =>
+            {
+                (shape.clone(), shape.stride_w)
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let a = layers[i].output.clone();
+        let b = layers[i + 1].output.clone();
+        if layers[i + 1].inputs[0] != a
+            || layers[i + 2].inputs[0] != b
+            || outs.contains(a.as_str())
+            || outs.contains(b.as_str())
+            || uses.get(&a).copied().unwrap_or(0) != 1
+            || uses.get(&b).copied().unwrap_or(0) != 1
+        {
+            i += 1;
+            continue;
+        }
+        let src = layers[i].inputs[0].clone();
+        let Some(dims) = shapes.get(&src) else {
+            i += 1;
+            continue;
+        };
+        if dims.len() != 4 || dims[1] == 0 {
+            i += 1;
+            continue;
+        }
+        let c_out = (dims[1] - 1) / sw + 1;
+        let expect_l0 = vec![dims[0], dims[3], dims[2], dims[1]];
+        let expect_l1 = vec![dims[0], dims[3], dims[2], c_out];
+        let expect_l2 = vec![dims[0], c_out, dims[2], dims[3]];
+        if shapes.get(&a) != Some(&expect_l0)
+            || shapes.get(&b) != Some(&expect_l1)
+            || shapes.get(&layers[i + 2].output) != Some(&expect_l2)
+            || m_shape.out_h != dims[2]
+            || m_shape.out_w != c_out
+        {
+            i += 1;
+            continue;
+        }
+        layers[i + 2].op = LayerOp::Cpu {
+            kind: CpuOp::Slice {
+                starts: vec![0, 0, 0, 0],
+                steps: vec![1, sw, 1, 1],
+                rev: vec![false; 4],
+            },
+        };
+        layers[i + 2].inputs = vec![src];
+        layers.remove(i + 1);
+        layers.remove(i);
+    }
+}
+
+
 fn fuse_conv_clip(
     layers: &mut Vec<Layer>,
     graph_outs: &HashSet<String>,
@@ -4358,6 +4613,11 @@ pub fn compile_with_input_values(
             kind: CpuOp::Identity,
         };
     }
+    if std::env::var("RSRCNN_INT8").as_deref() != Ok("1")
+        && std::env::var("RSRCNN_NO_TRANSPOSE_FOLD").as_deref() != Ok("1")
+    {
+        fold_inverse_transposes(&mut c.layers, &mut c.shapes, &g.outputs);
+    }
     // Drop same-shape Identity layers (folded BatchNorm, Dropout, ...) and
     // rewrite consumers to the original tensor name.
     let mut rename: HashMap<String, String> = HashMap::new();
@@ -4389,6 +4649,11 @@ pub fn compile_with_input_values(
         kept_layers.push(layer);
     }
     c.layers = kept_layers;
+    if std::env::var("RSRCNN_INT8").as_deref() != Ok("1")
+        && std::env::var("RSRCNN_NO_TRANSPOSE_FOLD").as_deref() != Ok("1")
+    {
+        fuse_transpose_stride_pool(&mut c.layers, &c.shapes, &g.outputs);
+    }
     if g.outputs.is_empty() {
         return Err(err("graph has no output"));
     }
@@ -5926,6 +6191,7 @@ impl Program {
                         out
                     }
                     CpuOp::ResizeNearest { fy, fx } => {
+                        let (fy, fx) = (*fy, *fx);
                         let x = tget!(0);
                         let n = x.dims[0];
                         let c = x.dims[1];
@@ -5933,15 +6199,32 @@ impl Program {
                         let w = x.dims[3];
                         let (nh, nw) = (h * fy, w * fx);
                         let mut out = vec![0f32; n * c * nh * nw];
-                        for ni in 0..n {
-                            for ch in 0..c {
-                                let ib = (ni * c + ch) * h * w;
-                                let ob = (ni * c + ch) * nh * nw;
-                                for y in 0..nh {
-                                    for xx in 0..nw {
-                                        out[ob + y * nw + xx] =
-                                            x.data[ib + (y / fy) * w + (xx / fx)];
+                        let planes = n * c;
+                        for plane in 0..planes {
+                            let ib = plane * h * w;
+                            let ob = plane * nh * nw;
+                            for y in 0..h {
+                                let srow = &x.data[ib + y * w..ib + (y + 1) * w];
+                                let row0 = y * fy;
+                                let dbase = ob + row0 * nw;
+                                if fx == 1 && nw == w {
+                                    out[dbase..dbase + nw].copy_from_slice(srow);
+                                } else if fx == 2 && nw == 2 * w {
+                                    for i in 0..w {
+                                        let v = srow[i];
+                                        out[dbase + 2 * i] = v;
+                                        out[dbase + 2 * i + 1] = v;
                                     }
+                                } else {
+                                    for xx in 0..nw {
+                                        out[dbase + xx] = srow[xx / fx];
+                                    }
+                                }
+                                for ky in 1..fy {
+                                    let src = dbase;
+                                    let dst = ob + (row0 + ky) * nw;
+                                    let (left, right) = out.split_at_mut(dst);
+                                    right[..nw].copy_from_slice(&left[src..src + nw]);
                                 }
                             }
                         }
@@ -6296,6 +6579,15 @@ impl Program {
                             }
                             return Ok(out);
                         }
+                        if rank == 4 && perm == &[0, 3, 2, 1] {
+                            let (n, c, h, w) =
+                                (x.dims[0], x.dims[1], x.dims[2], x.dims[3]);
+                            let mut out = vec![0f32; total];
+                            cpu_kernels::transpose_nchw_to_whc(
+                                &x.data, &mut out, n, c, h, w,
+                            );
+                            return Ok(out);
+                        }
                         if rank == 4 && perm == &[0, 2, 3, 1] {
                             let (d0, d1, d2, d3) =
                                 (x.dims[0], x.dims[1], x.dims[2], x.dims[3]);
@@ -6480,6 +6772,26 @@ impl Program {
                                 };
                                 return Ok(cpu_kernels::reduce_last(&x.data, outer, n, mode));
                             }
+                        }
+                        if !*keepdims
+                            && axes_norm.len() == x.dims.len()
+                            && axes_norm.iter().enumerate().all(|(i, &a)| i == a)
+                        {
+                            let mode = if is_max {
+                                2
+                            } else if is_l2 {
+                                3
+                            } else if mean {
+                                0
+                            } else {
+                                1
+                            };
+                            return Ok(cpu_kernels::reduce_last(
+                                &x.data,
+                                1,
+                                x.data.len(),
+                                mode,
+                            ));
                         }
                         let mut cur = if is_l2 {
                             x.data.iter().map(|&v| v * v).collect()

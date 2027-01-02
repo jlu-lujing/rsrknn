@@ -525,26 +525,6 @@ pub(crate) fn leaky_relu(x: &[f32], alpha: f32) -> Vec<f32> {
     out
 }
 
-pub(crate) fn leaky_relu_inplace(x: &mut [f32], alpha: f32) {
-    let mut i = 0usize;
-    let n = x.len();
-    while i + 8 <= n {
-        for k in 0..8 {
-            let v = x[i + k];
-            if v < 0.0 {
-                x[i + k] = v * alpha;
-            }
-        }
-        i += 8;
-    }
-    while i < n {
-        let v = x[i];
-        if v < 0.0 {
-            x[i] = v * alpha;
-        }
-        i += 1;
-    }
-}
 
 /// Add `A (m x k) * B (k x n)` into `C (m x n)`.
 pub(crate) fn matmul_f32_add(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
@@ -1425,6 +1405,94 @@ pub(crate) fn transpose_2d_tiled(src: &[f32], dst: &mut [f32], r: usize, c: usiz
     }
 }
 
+/// Batched NCHW -> WHC transpose for rank-4 `Transpose { perm: [0, 3, 2, 1] }`.
+/// For each (batch, h) slice this transposes the `[c][w]` matrix (source row
+/// stride `h*w`, contiguous in `w`) into `[w][c]` (destination row stride
+/// `h*c`, contiguous in `c`) with a 32x32 tile and 4x4 NEON transpose core.
+pub(crate) fn transpose_nchw_to_whc(
+    src: &[f32],
+    dst: &mut [f32],
+    n: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+) {
+    if n == 0 || c == 0 || h == 0 || w == 0 {
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        const BLK: usize = 32;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let hw = h * w;
+        let hc = h * c;
+        for ni in 0..n {
+            let sn = sp.add(ni * c * hw);
+            let dn = dp.add(ni * w * hc);
+            for y in 0..h {
+                let mut c0 = 0usize;
+                while c0 < c {
+                    let cmax = (c0 + BLK).min(c);
+                    let c4end = c0 + (cmax - c0) / 4 * 4;
+                    let mut w0 = 0usize;
+                    while w0 < w {
+                        let wmax = (w0 + BLK).min(w);
+                        let w4end = w0 + (wmax - w0) / 4 * 4;
+                        let mut cb = c0;
+                        while cb < c4end {
+                            let mut wb = w0;
+                            while wb < w4end {
+                                let r0 = vld1q_f32(sn.add(cb * hw + y * w + wb));
+                                let r1 = vld1q_f32(sn.add((cb + 1) * hw + y * w + wb));
+                                let r2 = vld1q_f32(sn.add((cb + 2) * hw + y * w + wb));
+                                let r3 = vld1q_f32(sn.add((cb + 3) * hw + y * w + wb));
+                                let (o0, o1, o2, o3) = transpose4x4_f32(r0, r1, r2, r3);
+                                let db = dn.add(wb * hc + y * c + cb);
+                                vst1q_f32(db, o0);
+                                vst1q_f32(db.add(hc), o1);
+                                vst1q_f32(db.add(2 * hc), o2);
+                                vst1q_f32(db.add(3 * hc), o3);
+                                wb += 4;
+                            }
+                            for wj in wb..wmax {
+                                let db = dn.add(wj * hc + y * c + cb);
+                                for i in 0..4 {
+                                    *db.add(i) = *sn.add((cb + i) * hw + y * w + wj);
+                                }
+                            }
+                            cb += 4;
+                        }
+                        for ci in c4end..cmax {
+                            for wj in w0..wmax {
+                                *dn.add(wj * hc + y * c + ci) =
+                                    *sn.add(ci * hw + y * w + wj);
+                            }
+                        }
+                        w0 += BLK;
+                    }
+                    c0 += BLK;
+                }
+            }
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        for ni in 0..n {
+            for ci in 0..c {
+                for y in 0..h {
+                    for wj in 0..w {
+                        dst[(ni * w + wj) * h * c + y * c + ci] =
+                            src[((ni * c + ci) * h + y) * w + wj];
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Bilinear resize NCHW f32 (matches ONNX Resize linear half_pixel / align_corners=0).
 pub(crate) fn resize_bilinear(
     x: &[f32],
@@ -1668,6 +1736,122 @@ pub(crate) fn maxpool_f32(
     pt: usize,
     pl: usize,
 ) -> Vec<f32> {
+    // 1x1 stride-only sampling (e.g. channel subsampling after a transpose).
+    if kh == 1
+        && kw == 1
+        && pt == 0
+        && pl == 0
+        && (oh == 0 || (oh - 1) * sh < h)
+        && (ow == 0 || (ow - 1) * sw < w)
+    {
+        let mut out = vec![f32::NEG_INFINITY; c * oh * ow];
+        for ch in 0..c {
+            for oy in 0..oh {
+                let srow = &x[(ch * h + oy * sh) * w..(ch * h + oy * sh + 1) * w];
+                let orow = &mut out[(ch * oh + oy) * ow..(ch * oh + oy + 1) * ow];
+                if sw == 1 && w >= ow {
+                    orow.copy_from_slice(&srow[..ow]);
+                    continue;
+                }
+                if sw == 2 {
+                    let mut ox = 0usize;
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        while ox + 4 <= ow && 2 * ox + 8 <= w {
+                            let v = vld2q_f32(srow.as_ptr().add(2 * ox)).0;
+                            vst1q_f32(orow.as_mut_ptr().add(ox), v);
+                            ox += 4;
+                        }
+                    }
+                    while ox < ow {
+                        orow[ox] = srow[2 * ox];
+                        ox += 1;
+                    }
+                    continue;
+                }
+                if sw == 4 {
+                    let mut ox = 0usize;
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        while ox + 4 <= ow && 4 * ox + 16 <= w {
+                            let v = vld4q_f32(srow.as_ptr().add(4 * ox)).0;
+                            vst1q_f32(orow.as_mut_ptr().add(ox), v);
+                            ox += 4;
+                        }
+                    }
+                    while ox < ow {
+                        orow[ox] = srow[4 * ox];
+                        ox += 1;
+                    }
+                    continue;
+                }
+                for ox in 0..ow {
+                    orow[ox] = srow[ox * sw];
+                }
+            }
+        }
+        return out;
+    }
+    // 3x3 kernel with vertical stride 1 and horizontal stride 2, unpadded
+    // (e.g. LPRNet's pooling stages). Separable horizontal max3/stride2 then
+    // vertical max3/stride1.
+    if kh == 3 && kw == 3 && sh == 1 && sw == 2 && pt == 0 && pl == 0 && h >= 3 && w >= 3 {
+        let mut out = vec![f32::NEG_INFINITY; c * oh * ow];
+        let mut hbuf = vec![f32::NEG_INFINITY; h * ow];
+        for ch in 0..c {
+            for y in 0..h {
+                let row = &x[(ch * h + y) * w..(ch * h + y + 1) * w];
+                let hr = &mut hbuf[y * ow..(y + 1) * ow];
+                let mut ox = 0usize;
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    while ox + 4 <= ow && 2 * ox + 10 <= w {
+                        let p = row.as_ptr().add(2 * ox);
+                        let e = vld2q_f32(p).0;
+                        let o = vld2q_f32(p).1;
+                        let e2 = vld2q_f32(p.add(2)).0;
+                        let m = vmaxq_f32(vmaxq_f32(e, o), e2);
+                        vst1q_f32(hr.as_mut_ptr().add(ox), m);
+                        ox += 4;
+                    }
+                }
+                while ox < ow {
+                    let i = 2 * ox;
+                    hr[ox] = row[i].max(row[i + 1]).max(row[i + 2]);
+                    ox += 1;
+                }
+            }
+            for oy in 0..oh {
+                let orow = &mut out[(ch * oh + oy) * ow..(ch * oh + oy + 1) * ow];
+                let r0 = &hbuf[oy * ow..(oy + 1) * ow];
+                let r1 = &hbuf[(oy + 1) * ow..(oy + 2) * ow];
+                let r2 = &hbuf[(oy + 2) * ow..(oy + 3) * ow];
+                let mut i = 0usize;
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    while i + 4 <= ow {
+                        let a = vld1q_f32(r0.as_ptr().add(i));
+                        let b = vld1q_f32(r1.as_ptr().add(i));
+                        let cc = vld1q_f32(r2.as_ptr().add(i));
+                        vst1q_f32(
+                            orow.as_mut_ptr().add(i),
+                            vmaxq_f32(vmaxq_f32(a, b), cc),
+                        );
+                        i += 4;
+                    }
+                }
+                while i < ow {
+                    orow[i] = r0[i].max(r1[i]).max(r2[i]);
+                    i += 1;
+                }
+            }
+        }
+        return out;
+    }
     if kh == 3 && kw == 3 && sh == 1 && sw == 1 && pt == 0 && pl == 0 && h >= 3 && w >= 3 {
         let mut out = vec![f32::NEG_INFINITY; c * oh * ow];
         let mut hbuf = vec![f32::NEG_INFINITY; h * ow];
@@ -1785,6 +1969,112 @@ pub(crate) fn avgpool_f32(
     pt: usize,
     pl: usize,
 ) -> Vec<f32> {
+    // General unpadded separable average pool (valid windows, no edge
+    // padding): vertical sum first across the full row width (NEON), then
+    // horizontal window sum (NEON across 4 outputs for stride 2). Counts are
+    // constant kh*kw because every window lies inside the input.
+    if pt == 0
+        && pl == 0
+        && oh > 0
+        && ow > 0
+        && (oh - 1) * sh + kh <= h
+        && (ow - 1) * sw + kw <= w
+    {
+        let mut out = vec![0f32; c * oh * ow];
+        let inv = 1.0f32 / (kh * kw) as f32;
+        let mut vrow = vec![0f32; w];
+        for ch in 0..c {
+            let xch = &x[ch * h * w..(ch + 1) * h * w];
+            for oy in 0..oh {
+                let y0 = oy * sh;
+                vrow.copy_from_slice(&xch[y0 * w..(y0 + 1) * w]);
+                for ky in 1..kh {
+                    let row = &xch[(y0 + ky) * w..(y0 + ky + 1) * w];
+                    let mut i = 0usize;
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        while i + 4 <= w {
+                            let a = vld1q_f32(vrow.as_ptr().add(i));
+                            let b = vld1q_f32(row.as_ptr().add(i));
+                            vst1q_f32(vrow.as_mut_ptr().add(i), vaddq_f32(a, b));
+                            i += 4;
+                        }
+                    }
+                    while i < w {
+                        vrow[i] += row[i];
+                        i += 1;
+                    }
+                }
+                let orow = &mut out[(ch * oh + oy) * ow..(ch * oh + oy + 1) * ow];
+                if sw == 2 && kw <= 16 {
+                    let mut ox = 0usize;
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        while ox + 4 <= ow && 2 * ox + kw + 7 <= w {
+                            let p = vrow.as_ptr().add(2 * ox);
+                            let mut acc = vdupq_n_f32(0.0);
+                            for k in 0..kw {
+                                acc = vaddq_f32(acc, vld2q_f32(p.add(k)).0);
+                            }
+                            vst1q_f32(
+                                orow.as_mut_ptr().add(ox),
+                                vmulq_f32(acc, vdupq_n_f32(inv)),
+                            );
+                            ox += 4;
+                        }
+                    }
+                    while ox < ow {
+                        let base = ox * 2;
+                        let mut s = 0f32;
+                        for k in 0..kw {
+                            s += vrow[base + k];
+                        }
+                        orow[ox] = s * inv;
+                        ox += 1;
+                    }
+                } else if sw == 1 && kw <= 16 {
+                    let mut ox = 0usize;
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        while ox + 4 <= ow && ox + kw + 3 <= w {
+                            let p = vrow.as_ptr().add(ox);
+                            let mut acc = vdupq_n_f32(0.0);
+                            for k in 0..kw {
+                                acc = vaddq_f32(acc, vld1q_f32(p.add(k)));
+                            }
+                            vst1q_f32(
+                                orow.as_mut_ptr().add(ox),
+                                vmulq_f32(acc, vdupq_n_f32(inv)),
+                            );
+                            ox += 4;
+                        }
+                    }
+                    while ox < ow {
+                        let base = ox * sw;
+                        let mut s = 0f32;
+                        for k in 0..kw {
+                            s += vrow[base + k];
+                        }
+                        orow[ox] = s * inv;
+                        ox += 1;
+                    }
+                } else {
+                    for ox in 0..ow {
+                        let base = ox * sw;
+                        let mut s = 0f32;
+                        for k in 0..kw {
+                            s += vrow[base + k];
+                        }
+                        orow[ox] = s * inv;
+                    }
+                }
+            }
+        }
+        return out;
+    }
     if kh == sh && kw == sw && pt == 0 && pl == 0 && h >= oh * kh && w >= ow * kw {
         // Non-overlapping block pooling (e.g. 8x8/s8, 4x4/s4).
         let mut out = vec![0f32; c * oh * ow];
