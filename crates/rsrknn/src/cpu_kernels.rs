@@ -1722,6 +1722,39 @@ pub(crate) fn avgpool_f32(
     pt: usize,
     pl: usize,
 ) -> Vec<f32> {
+    if kh == sh && kw == sw && pt == 0 && pl == 0 && h >= oh * kh && w >= ow * kw {
+        // Non-overlapping block pooling (e.g. 8x8/s8, 4x4/s4).
+        let mut out = vec![0f32; c * oh * ow];
+        let inv = 1.0f32 / (kh * kw) as f32;
+        for ch in 0..c {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let mut sum = 0f32;
+                    for ky in 0..kh {
+                        let row = &x[((ch * h + oy * kh + ky) * w) + ox * kw
+                            ..((ch * h + oy * kh + ky) * w) + (ox + 1) * kw];
+                        let mut i = 0usize;
+                        #[cfg(target_arch = "aarch64")]
+                        unsafe {
+                            use std::arch::aarch64::*;
+                            let mut v = vdupq_n_f32(0.0);
+                            while i + 4 <= row.len() {
+                                v = vaddq_f32(v, vld1q_f32(row.as_ptr().add(i)));
+                                i += 4;
+                            }
+                            sum += vaddvq_f32(v);
+                        }
+                        while i < row.len() {
+                            sum += row[i];
+                            i += 1;
+                        }
+                    }
+                    out[(ch * oh + oy) * ow + ox] = sum * inv;
+                }
+            }
+        }
+        return out;
+    }
     if kh == 3 && kw == 3 && sh == 2 && sw == 2 && pt == 1 && pl == 1 && w >= 2 && ow > 0 && oh > 0 {
         // Fast 3x3/stride2/pad1 path: horizontal sums per row, then
         // vectorised vertical sums with precomputed x-window counts.
@@ -1744,7 +1777,24 @@ pub(crate) fn avgpool_f32(
             for y in 0..h {
                 let row = &x[(ch * h + y) * w..(ch * h + y + 1) * w];
                 let hs = &mut hsum[y * ow..(y + 1) * ow];
-                for ox in 0..ow {
+                let mut ox = 0usize;
+                while ox < ow {
+                    if ox >= 1 && ox + 4 <= ox_end && 2 * ox + 7 < w {
+                        #[cfg(target_arch = "aarch64")]
+                        unsafe {
+                            use std::arch::aarch64::*;
+                            let e0 = ox * 2;
+                            let p = row.as_ptr().add(e0);
+                            let l4 = vld2q_f32(p.sub(1)).0;
+                            let cr = vld2q_f32(p);
+                            let c4 = cr.0;
+                            let r4 = cr.1;
+                            let s = vaddq_f32(vaddq_f32(l4, c4), r4);
+                            vst1q_f32(hs.as_mut_ptr().add(ox), s);
+                            ox += 4;
+                            continue;
+                        }
+                    }
                     if ox >= 1 && ox < ox_end {
                         let i = ox * 2 - 1;
                         hs[ox] = row[i] + row[i + 1] + row[i + 2];
@@ -1759,6 +1809,7 @@ pub(crate) fn avgpool_f32(
                         }
                         hs[ox] = s;
                     }
+                    ox += 1;
                 }
             }
             for oy in 0..oh {

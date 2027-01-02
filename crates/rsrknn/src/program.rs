@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::device::Device;
 use crate::half::{from_f32, to_f32};
 use crate::onnx::{Attr, DType, Model, Tensor as OnnxTensor, ValueInfo};
-use crate::ops::conv::{conv2d_f16, conv_model_eligible, Conv2dShape, ConvModel};
+use crate::ops::conv::{conv2d_f16, conv_model_eligible, direct_input_c1, Conv2dShape, ConvModel, DirectInput};
 use crate::ops::eltwise::EltwiseOp;
 use crate::ops::pool::{pool_f16, PoolMethod};
 use crate::ops::gemm::gemm_f16;
@@ -374,6 +374,7 @@ enum NativeAct {
 struct NativeChainOp {
     layer: usize,
     pre_act: Option<NativeAct>,
+    direct: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -394,8 +395,19 @@ struct NativeGroup {
     materialize: Vec<NativeMaterialize>,
 }
 
+struct GenericConvChunkCache {
+    models: Vec<ConvModel>,
+    out_c: usize,
+    out_h: usize,
+    out_w: usize,
+    bias: Vec<f32>,
+    relux: Option<f32>,
+}
+
 struct GenericPlan {
     convs: Vec<Option<Box<ConvModel>>>,
+    conv_chunks: Vec<Option<Box<GenericConvChunkCache>>>,
+    direct_models: Vec<Option<Vec<Option<Box<ConvModel>>>>>,
     cvts: Vec<Option<CvtPlan>>,
     npu_mm: Vec<Option<NpuMatMul>>,
     small_gems: Vec<Option<Vec<f32>>>,
@@ -423,6 +435,67 @@ impl GenericPlan {
                         .map(Box::new)
                 }
                 _ => None,
+            })
+            .collect();
+        let conv_chunks: Vec<Option<Box<GenericConvChunkCache>>> = layers
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| {
+                if convs[i].is_some() {
+                    return None;
+                }
+                let LayerOp::Conv { shape, weight, bias } = &layer.op else {
+                    return None;
+                };
+                if shape.groups != 1 || shape.in_c == 0 || shape.out_c == 0 {
+                    return None;
+                }
+                let taps = shape.kh * shape.kw;
+                let total_ic = shape.in_c;
+                let relux = prog.conv_relux.get(&layer.output).copied();
+                let mut chunk = total_ic;
+                loop {
+                    let mut models = Vec::new();
+                    let mut ok = true;
+                    let mut ic0 = 0usize;
+                    while ic0 < total_ic {
+                        let c = chunk.min(total_ic - ic0);
+                        let sub = Conv2dShape { in_c: c, ..*shape };
+                        if !conv_model_eligible(&sub) {
+                            ok = false;
+                            break;
+                        }
+                        let mut ws = vec![0u16; shape.out_c * c * taps];
+                        for oc in 0..shape.out_c {
+                            let src = (oc * total_ic + ic0) * taps;
+                            let dst = oc * c * taps;
+                            ws[dst..dst + c * taps]
+                                .copy_from_slice(&weight[src..src + c * taps]);
+                        }
+                        match ConvModel::new_fused(dev, sub, &ws, None, None) {
+                            Ok(m) => models.push(m),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ic0 += c;
+                    }
+                    if ok && !models.is_empty() {
+                        return Some(Box::new(GenericConvChunkCache {
+                            models,
+                            out_c: shape.out_c,
+                            out_h: shape.out_h(),
+                            out_w: shape.out_w(),
+                            bias: bias.clone().unwrap_or_default(),
+                            relux,
+                        }));
+                    }
+                    if chunk <= 1 {
+                        return None;
+                    }
+                    chunk = chunk.div_ceil(2);
+                }
             })
             .collect();
         let mut used: HashSet<&str> = HashSet::new();
@@ -726,11 +799,82 @@ impl GenericPlan {
                 _ => None,
             })
             .collect();
-        let groups = if std::env::var("RSRCNN_NO_NATIVE_CHAIN").as_deref() == Ok("1") {
+        let mut groups = if std::env::var("RSRCNN_NO_NATIVE_CHAIN").as_deref() == Ok("1") {
             vec![None; layers.len()]
         } else {
             build_native_groups(prog, &convs, layers, &uses, &graph_outs)
         };
+        let convs = convs;
+        let mut direct_models: Vec<Option<Vec<Option<Box<ConvModel>>>>> =
+            (0..layers.len()).map(|_| None).collect();
+        if std::env::var("RSRCNN_NO_DIRECT_CHAIN").as_deref() != Ok("1") {
+            for g in groups.iter_mut().flatten() {
+                let mut ov: Vec<Option<Box<ConvModel>>> =
+                    (0..g.ops.len()).map(|_| None).collect();
+                let mut prev_info = convs
+                    .get(g.ops[0].layer)
+                    .and_then(|m| m.as_ref())
+                    .map(|m| (m.out_dma(), m.out_ws(), m.out_c1_alloc(), m.out_h, m.out_w));
+                for k in 1..g.ops.len() {
+                    if g.ops[k].pre_act.is_some() {
+                        g.ops[k].direct = false;
+                        prev_info = convs
+                            .get(g.ops[k].layer)
+                            .and_then(|m| m.as_ref())
+                            .map(|m| (m.out_dma(), m.out_ws(), m.out_c1_alloc(), m.out_h, m.out_w));
+                        continue;
+                    }
+                    let cur_layer = g.ops[k].layer;
+                    let LayerOp::Conv { shape: cur_shape, weight, bias } = &layers[cur_layer].op
+                    else {
+                        prev_info = None;
+                        continue;
+                    };
+                    let mut built_ok = false;
+                    if let Some((dma, ws, alloc_c1, ph, pw)) = prev_info {
+                        if cur_shape.in_h == ph && cur_shape.in_w == pw {
+                            if let Some(c1) = direct_input_c1(cur_shape) {
+                                if c1 <= alloc_c1 {
+                                    let relux =
+                                        prog.conv_relux.get(&layers[cur_layer].output).copied();
+                                    let direct = Some(DirectInput {
+                                        dma,
+                                        plane_stride_atoms: ws,
+                                    });
+                                    if let Ok(m) = ConvModel::new_fused_direct(
+                                        dev,
+                                        *cur_shape,
+                                        weight,
+                                        bias.as_deref(),
+                                        relux,
+                                        direct,
+                                    ) {
+                                        prev_info = Some((
+                                            m.out_dma(),
+                                            m.out_ws(),
+                                            m.out_c1_alloc(),
+                                            m.out_h,
+                                            m.out_w,
+                                        ));
+                                        ov[k] = Some(Box::new(m));
+                                        g.ops[k].direct = true;
+                                        built_ok = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !built_ok {
+                        g.ops[k].direct = false;
+                        prev_info = convs
+                            .get(cur_layer)
+                            .and_then(|m| m.as_ref())
+                            .map(|m| (m.out_dma(), m.out_ws(), m.out_c1_alloc(), m.out_h, m.out_w));
+                    }
+                }
+                direct_models[g.start] = Some(ov);
+            }
+        }
         if std::env::var("RSRCNN_GENERIC_DEBUG").is_ok() {
             let n_conv = convs.iter().filter(|c| c.is_some()).count();
             let n_cvt = cvts.iter().filter(|c| c.is_some()).count();
@@ -753,6 +897,8 @@ impl GenericPlan {
         }
         GenericPlan {
             convs,
+            conv_chunks,
+            direct_models,
             cvts,
             npu_mm,
             small_gems,
@@ -810,6 +956,7 @@ fn build_native_groups(
         let mut ops = vec![NativeChainOp {
             layer: i,
             pre_act: None,
+            direct: false,
         }];
         let mut materialize: Vec<NativeMaterialize> = Vec::new();
         let mut cur = i;
@@ -867,6 +1014,7 @@ fn build_native_groups(
                         ops.push(NativeChainOp {
                             layer: follow,
                             pre_act: Some(act),
+                            direct: false,
                         });
                         cur = follow;
                         cur_shape = next_shape.unwrap();
@@ -897,6 +1045,7 @@ fn build_native_groups(
                         ops.push(NativeChainOp {
                             layer: next,
                             pre_act: None,
+                            direct: false,
                         });
                         cur = next;
                         cur_shape = *ns;
@@ -945,13 +1094,13 @@ fn apply_native_act(data: &mut [f32], act: NativeAct) {
 
 fn emit_materialize_for_op(
     group: &NativeGroup,
-    entries: &[(usize, Box<ConvModel>)],
+    entries: &[(usize, Option<usize>, Box<ConvModel>)],
     slots: &mut [Option<Tensor>],
     k: usize,
 ) {
     for mr in &group.materialize {
         if mr.from_op == k {
-            let mut d = entries[k].1.read_out_f32();
+            let mut d = entries[k].2.read_out_f32();
             if let Some(act) = mr.act {
                 apply_native_act(&mut d, act);
             }
@@ -970,21 +1119,37 @@ fn run_native_group(
     input_slot: usize,
     slots: &mut [Option<Tensor>],
 ) -> io::Result<Tensor> {
-    let mut entries: Vec<(usize, Box<ConvModel>)> = Vec::with_capacity(group.ops.len());
-    for op in &group.ops {
-        let Some(m) = plan
-            .convs
-            .get_mut(op.layer)
-            .and_then(|c| c.take())
-        else {
-            for (idx, m) in entries {
-                if let Some(slot) = plan.convs.get_mut(idx) {
-                    *slot = Some(m);
+    let mut entries: Vec<(usize, Option<usize>, Box<ConvModel>)> =
+        Vec::with_capacity(group.ops.len());
+    for (k, op) in group.ops.iter().enumerate() {
+        let from_direct = plan
+            .direct_models
+            .get_mut(group.start)
+            .and_then(|v| v.as_mut())
+            .and_then(|v| v.get_mut(k))
+            .and_then(|o| o.take());
+        let (slot_idx, m) = if let Some(m) = from_direct {
+            (Some(k), m)
+        } else {
+            let Some(m) = plan.convs.get_mut(op.layer).and_then(|c| c.take()) else {
+                for (idx, dslot, m) in entries {
+                    if let Some(ds) = dslot {
+                        if let Some(v) = plan
+                            .direct_models
+                            .get_mut(group.start)
+                            .and_then(|v| v.as_mut())
+                        {
+                            v[ds] = Some(m);
+                        }
+                    } else if let Some(slot) = plan.convs.get_mut(idx) {
+                        *slot = Some(m);
+                    }
                 }
-            }
-            return Err(err("native chain model missing"));
+                return Err(err("native chain model missing"));
+            };
+            (None, m)
         };
-        entries.push((op.layer, m));
+        entries.push((op.layer, slot_idx, m));
     }
     let res = (|| -> io::Result<Tensor> {
         {
@@ -994,35 +1159,41 @@ fn run_native_group(
             if x.dims.is_empty() || x.dims[0] != 1 {
                 return Err(err("native chain requires batch 1"));
             }
-            let m = &mut entries[0].1;
+            let m = &mut entries[0].2;
             m.fill_from_nchw_f32(&x.data, m.in_h, m.in_w, None)?;
         }
-        entries[0].1.submit_with_sync(dev, true)?;
-        emit_materialize_for_op(group, &entries, slots, 0);
-        for k in 1..entries.len() {
-            let pre = group.ops[k].pre_act;
-            let (clamp, leaky) = match pre {
-                Some(NativeAct::Clip { min, max }) => (Some((min, max)), None),
-                Some(NativeAct::Leaky(a)) => (None, Some(a)),
-                None => (None, None),
-            };
-            let (left, right) = entries.split_at_mut(k);
-            let prev = &left[k - 1].1;
-            let cur = &mut right[0].1;
-            let src = prev.out_native();
-            cur.fill_from_native(
-                src,
-                prev.out_h,
-                prev.out_w,
-                prev.out_ws,
-                None,
-                clamp,
-                leaky,
-            )?;
-            cur.submit_with_sync(dev, true)?;
+        let n_ops = entries.len();
+        for k in 0..n_ops {
+            if k > 0 && !group.ops[k].direct {
+                let pre = group.ops[k].pre_act;
+                let (clamp, leaky) = match pre {
+                    Some(NativeAct::Clip { min, max }) => (Some((min, max)), None),
+                    Some(NativeAct::Leaky(a)) => (None, Some(a)),
+                    None => (None, None),
+                };
+                let (left, right) = entries.split_at_mut(k);
+                let prev = &left[k - 1].2;
+                let cur = &mut right[0].2;
+                let src = prev.out_native();
+                cur.fill_from_native(
+                    src,
+                    prev.out_h,
+                    prev.out_w,
+                    prev.out_ws,
+                    None,
+                    clamp,
+                    leaky,
+                )?;
+            }
+            let is_last = k + 1 == n_ops;
+            let has_mat = group.materialize.iter().any(|m| m.from_op == k);
+            let need_sync = is_last
+                || has_mat
+                || (!is_last && !group.ops[k + 1].direct);
+            entries[k].2.submit_with_sync(dev, need_sync)?;
             emit_materialize_for_op(group, &entries, slots, k);
         }
-        let last = &entries.last().unwrap().1;
+        let last = &entries.last().unwrap().2;
         let mut data = last.read_out_f32();
         if let Some(act) = group.final_act {
             apply_native_act(&mut data, act);
@@ -1032,8 +1203,16 @@ fn run_native_group(
             data,
         })
     })();
-    for (idx, m) in entries {
-        if let Some(slot) = plan.convs.get_mut(idx) {
+    for (idx, dslot, m) in entries {
+        if let Some(ds) = dslot {
+            if let Some(v) = plan
+                .direct_models
+                .get_mut(group.start)
+                .and_then(|v| v.as_mut())
+            {
+                v[ds] = Some(m);
+            }
+        } else if let Some(slot) = plan.convs.get_mut(idx) {
             *slot = Some(m);
         }
     }
@@ -4742,6 +4921,49 @@ impl Program {
                             }
                             out
                         }
+                    } else if let Some(cc) = generic_guard
+                        .as_mut()
+                        .and_then(|p| p.conv_chunks.get_mut(layer_idx))
+                        .and_then(|c| c.as_mut())
+                    {
+                        let out_c = cc.out_c;
+                        let out_sp = cc.out_h * cc.out_w;
+                        let mut out = vec![0f32; batch * out_c * out_sp];
+                        for bi in 0..batch {
+                            let obase = bi * out_c * out_sp;
+                            let mut ch0 = 0usize;
+                            for m in cc.models.iter_mut() {
+                                let c_in = m.shape.in_c;
+                                let ibase = bi * in_plane + ch0 * shape.in_h * shape.in_w;
+                                let src = &x.data[ibase..ibase + c_in * shape.in_h * shape.in_w];
+                                m.fill_from_nchw_f32(src, shape.in_h, shape.in_w, None)?;
+                                m.submit_with_sync(dev, true)?;
+                                let part = m.read_out_f32();
+                                for (d, v) in out[obase..obase + out_c * out_sp]
+                                    .iter_mut()
+                                    .zip(part.iter())
+                                {
+                                    *d += *v;
+                                }
+                                ch0 += c_in;
+                            }
+                            if !cc.bias.is_empty() {
+                                for c in 0..out_c {
+                                    let bv = cc.bias.get(c).copied().unwrap_or(0.0);
+                                    let row = &mut out[obase + c * out_sp..obase + (c + 1) * out_sp];
+                                    for v in row {
+                                        *v += bv;
+                                    }
+                                }
+                            }
+                            if let Some(max) = cc.relux {
+                                let row = &mut out[obase..obase + out_c * out_sp];
+                                for v in row {
+                                    *v = v.clamp(0.0, max);
+                                }
+                            }
+                        }
+                        out
                     } else {
                         let mut out = Vec::with_capacity(batch * out_plane);
                         for bi in 0..batch {
@@ -6162,6 +6384,85 @@ impl Program {
                         let is_l2 = matches!(kind, CpuOp::ReduceL2 { .. });
                         let mut axes_norm = axes.clone();
                         axes_norm.sort();
+                        if axes_norm.len() == 1
+                            && axes_norm[0] == 1
+                            && *keepdims
+                            && x.dims.len() >= 2
+                            && x.dims[0] == 1
+                            && !is_l2
+                        {
+                            let n = x.dims[1];
+                            let inner: usize = x.dims[2..].iter().product();
+                            let mut out = vec![
+                                if is_max { f32::NEG_INFINITY } else { 0.0 };
+                                inner
+                            ];
+                            #[cfg(target_arch = "aarch64")]
+                            unsafe {
+                                use std::arch::aarch64::*;
+                                let mut p = 0usize;
+                                while p + 4 <= inner {
+                                    let mut acc = if is_max {
+                                        vdupq_n_f32(f32::NEG_INFINITY)
+                                    } else {
+                                        vdupq_n_f32(0.0)
+                                    };
+                                    for j in 0..n {
+                                        let v = vld1q_f32(
+                                            x.data.as_ptr().add(j * inner + p),
+                                        );
+                                        acc = if is_max {
+                                            vmaxq_f32(acc, v)
+                                        } else {
+                                            vaddq_f32(acc, v)
+                                        };
+                                    }
+                                    if mean && n > 0 {
+                                        acc = vmulq_f32(
+                                            acc,
+                                            vdupq_n_f32(1.0 / n as f32),
+                                        );
+                                    }
+                                    vst1q_f32(out.as_mut_ptr().add(p), acc);
+                                    p += 4;
+                                }
+                                while p < inner {
+                                    let mut acc = if is_max {
+                                        f32::NEG_INFINITY
+                                    } else {
+                                        0.0
+                                    };
+                                    for j in 0..n {
+                                        let v = x.data[j * inner + p];
+                                        acc = if is_max { acc.max(v) } else { acc + v };
+                                    }
+                                    if mean && n > 0 {
+                                        acc /= n as f32;
+                                    }
+                                    out[p] = acc;
+                                    p += 1;
+                                }
+                            }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            {
+                                for p in 0..inner {
+                                    let mut acc = if is_max {
+                                        f32::NEG_INFINITY
+                                    } else {
+                                        0.0
+                                    };
+                                    for j in 0..n {
+                                        let v = x.data[j * inner + p];
+                                        acc = if is_max { acc.max(v) } else { acc + v };
+                                    }
+                                    if mean && n > 0 {
+                                        acc /= n as f32;
+                                    }
+                                    out[p] = acc;
+                                }
+                            }
+                            return Ok(out);
+                        }
                         if axes_norm.len() == 1 {
                             let a = axes_norm[0];
                             let outer: usize = x.dims[..a].iter().product();

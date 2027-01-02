@@ -3927,99 +3927,67 @@ impl ConvModel {
             out.set_len(self.out_c * plane);
         }
         let raw_ptr = raw.as_ptr();
-        let out_ptr = out.as_mut_ptr();
+        const TILE: usize = 512;
+        const STR: usize = TILE + 8;
+        let mut tmp = vec![0f32; 8 * STR];
         for c1 in 0..c1n {
             let lanes = c2.min(self.out_c - c1 * c2);
             let cbase = c1 * c2;
             let cstate = c1 * self.out_ws * c2;
-            for y in 0..self.out_h {
-                let atom_row = cstate + y * self.out_w * c2;
-                let pos_row = y * self.out_w;
-                #[cfg(target_arch = "aarch64")]
+            let mut p0 = 0usize;
+            while p0 < plane {
+                let cnt = (plane - p0).min(TILE);
+                let mut lp = 0usize;
                 if self.hw_out_fp16 && lanes == 8 {
+                    #[cfg(target_arch = "aarch64")]
                     unsafe {
                         use std::arch::aarch64::*;
-                        let mut x = 0usize;
-                        while x + 4 <= self.out_w {
-                            let row = (raw_ptr as *const u16).add(atom_row + x * 8);
+                        while lp + 4 <= cnt {
+                            let row = (raw_ptr as *const u16)
+                                .add(cstate + (p0 + lp) * 8);
                             let (l0, h0) = load_f16x8_as_f32x2(row);
                             let (l1, h1) = load_f16x8_as_f32x2(row.add(8));
                             let (l2, h2) = load_f16x8_as_f32x2(row.add(16));
                             let (l3, h3) = load_f16x8_as_f32x2(row.add(24));
-                            let (c0, c1v, c2v, c3v) = transpose4x4_conv(l0, l1, l2, l3);
-                            let (c4, c5, c6, c7) = transpose4x4_conv(h0, h1, h2, h3);
-                            let b = out_ptr.add(cbase * plane + pos_row + x);
-                            vst1q_f32(b, c0);
-                            vst1q_f32(b.add(plane), c1v);
-                            vst1q_f32(b.add(2 * plane), c2v);
-                            vst1q_f32(b.add(3 * plane), c3v);
-                            vst1q_f32(b.add(4 * plane), c4);
-                            vst1q_f32(b.add(5 * plane), c5);
-                            vst1q_f32(b.add(6 * plane), c6);
-                            vst1q_f32(b.add(7 * plane), c7);
-                            x += 4;
-                        }
-                        while x < self.out_w {
-                            let src = (raw_ptr as *const u16).add(atom_row + x * 8);
-                            let (lo, hi) = load_f16x8_as_f32x2(src);
-                            let pos = pos_row + x;
-                            *out_ptr.add(cbase * plane + pos) = vgetq_lane_f32(lo, 0);
-                            *out_ptr.add((cbase + 1) * plane + pos) = vgetq_lane_f32(lo, 1);
-                            *out_ptr.add((cbase + 2) * plane + pos) = vgetq_lane_f32(lo, 2);
-                            *out_ptr.add((cbase + 3) * plane + pos) = vgetq_lane_f32(lo, 3);
-                            *out_ptr.add((cbase + 4) * plane + pos) = vgetq_lane_f32(hi, 0);
-                            *out_ptr.add((cbase + 5) * plane + pos) = vgetq_lane_f32(hi, 1);
-                            *out_ptr.add((cbase + 6) * plane + pos) = vgetq_lane_f32(hi, 2);
-                            *out_ptr.add((cbase + 7) * plane + pos) = vgetq_lane_f32(hi, 3);
-                            x += 1;
+                            let (c0, c1v, c2v, c3v) =
+                                transpose4x4_conv(l0, l1, l2, l3);
+                            let (c4, c5, c6, c7) =
+                                transpose4x4_conv(h0, h1, h2, h3);
+                            let tp = tmp.as_mut_ptr();
+                            vst1q_f32(tp.add(lp), c0);
+                            vst1q_f32(tp.add(STR + lp), c1v);
+                            vst1q_f32(tp.add(2 * STR + lp), c2v);
+                            vst1q_f32(tp.add(3 * STR + lp), c3v);
+                            vst1q_f32(tp.add(4 * STR + lp), c4);
+                            vst1q_f32(tp.add(5 * STR + lp), c5);
+                            vst1q_f32(tp.add(6 * STR + lp), c6);
+                            vst1q_f32(tp.add(7 * STR + lp), c7);
+                            lp += 4;
                         }
                     }
-                    continue;
                 }
-                for x in 0..self.out_w {
-                    let atom = atom_row + x * c2;
-                    let pos = pos_row + x;
-                    if self.hw_out_fp16 {
-                        let src = unsafe { (raw_ptr as *const u16).add(atom) };
-                        if lanes == 8 {
-                            #[cfg(target_arch = "aarch64")]
-                            unsafe {
-                                use std::arch::aarch64::*;
-                                let (lo, hi) = load_f16x8_as_f32x2(src);
-                                *out_ptr.add(cbase * plane + pos) = vgetq_lane_f32(lo, 0);
-                                *out_ptr.add((cbase + 1) * plane + pos) = vgetq_lane_f32(lo, 1);
-                                *out_ptr.add((cbase + 2) * plane + pos) = vgetq_lane_f32(lo, 2);
-                                *out_ptr.add((cbase + 3) * plane + pos) = vgetq_lane_f32(lo, 3);
-                                *out_ptr.add((cbase + 4) * plane + pos) = vgetq_lane_f32(hi, 0);
-                                *out_ptr.add((cbase + 5) * plane + pos) = vgetq_lane_f32(hi, 1);
-                                *out_ptr.add((cbase + 6) * plane + pos) = vgetq_lane_f32(hi, 2);
-                                *out_ptr.add((cbase + 7) * plane + pos) = vgetq_lane_f32(hi, 3);
-                            }
-                            #[cfg(not(target_arch = "aarch64"))]
-                            for l in 0..8 {
-                                unsafe {
-                                    *out_ptr.add((cbase + l) * plane + pos) =
-                                        half::to_f32(*src.add(l));
-                                }
+                if lp < cnt {
+                    for local in lp..cnt {
+                        let atom = cstate + (p0 + local) * c2;
+                        if self.hw_out_fp16 {
+                            let src = unsafe { (raw_ptr as *const u16).add(atom) };
+                            for l in 0..lanes {
+                                tmp[l * STR + local] = half::to_f32(unsafe { *src.add(l) });
                             }
                         } else {
+                            let src = unsafe { (raw_ptr as *const u32).add(atom) };
                             for l in 0..lanes {
-                                unsafe {
-                                    *out_ptr.add((cbase + l) * plane + pos) =
-                                        half::to_f32(*src.add(l));
-                                }
-                            }
-                        }
-                    } else {
-                        let src = unsafe { (raw_ptr as *const u32).add(atom) };
-                        for l in 0..lanes {
-                            unsafe {
-                                *out_ptr.add((cbase + l) * plane + pos) =
-                                    f32::from_bits(*src.add(l));
+                                tmp[l * STR + local] =
+                                    f32::from_bits(unsafe { *src.add(l) });
                             }
                         }
                     }
                 }
+                for l in 0..lanes {
+                    out[(cbase + l) * plane + p0..(cbase + l) * plane + p0 + cnt]
+                        .copy_from_slice(&tmp[l * STR..l * STR + cnt]);
+                }
+                p0 += cnt;
             }
         }
         out
