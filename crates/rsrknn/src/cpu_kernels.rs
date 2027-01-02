@@ -104,6 +104,7 @@ pub(crate) fn exp_slice(x: &[f32]) -> Vec<f32> {
 #[inline(always)]
 unsafe fn exp_vec(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
     use std::arch::aarch64::*;
+    unsafe {
     let x = vminq_f32(
         vmaxq_f32(x, vdupq_n_f32(-87.0)),
         vdupq_n_f32(88.0),
@@ -121,6 +122,7 @@ unsafe fn exp_vec(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::flo
     let bits = vshlq_n_s32(vaddq_s32(ni, vdupq_n_s32(127)), 23);
     let scale = vreinterpretq_f32_s32(bits);
     vmulq_f32(p, scale)
+    }
 }
 
 pub(crate) fn erf_slice(x: &[f32]) -> Vec<f32> {
@@ -335,6 +337,29 @@ pub(crate) fn binary_broadcast(
     b: &[f32],
     bd: &[usize],
 ) -> io::Result<Vec<f32>> {
+    if ad == bd {
+        let n = a.len();
+        let mut out = vec![0f32; n];
+        if a.len() == b.len() {
+            match op {
+                BinOp::Add => binary_same(op, a, b, &mut out),
+                _ => binary_same(op, a, b, &mut out),
+            }
+            return Ok(out);
+        }
+    }
+    if b.len() == 1 {
+        let total: usize = ad.iter().product();
+        let mut out = vec![0f32; total];
+        binary_scalar_right(op, a, b[0], &mut out);
+        return Ok(out);
+    }
+    if a.len() == 1 {
+        let total: usize = bd.iter().product();
+        let mut out = vec![0f32; total];
+        binary_scalar_left(op, a[0], b, &mut out);
+        return Ok(out);
+    }
     let rank = ad.len().max(bd.len());
     let mut ai = vec![1usize; rank];
     let mut bi = vec![1usize; rank];
@@ -397,6 +422,56 @@ pub(crate) fn binary_broadcast(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn square_slice(x: &[f32]) -> Vec<f32> {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = x.len();
+        let mut out = vec![0f32; n];
+        let p = x.as_ptr();
+        let q = out.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let v = vld1q_f32(p.add(i));
+            vst1q_f32(q.add(i), vmulq_f32(v, v));
+            i += 4;
+        }
+        while i < n {
+            *q.add(i) = *p.add(i) * *p.add(i);
+            i += 1;
+        }
+        return out;
+    }
+    #[allow(unreachable_code)]
+    x.iter().map(|&v| v * v).collect()
+}
+
+pub(crate) fn clip_slice(x: &[f32], lo: f32, hi: f32) -> Vec<f32> {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = x.len();
+        let mut out = vec![0f32; n];
+        let p = x.as_ptr();
+        let q = out.as_mut_ptr();
+        let lov = vdupq_n_f32(lo);
+        let hiv = vdupq_n_f32(hi);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let v = vminq_f32(vmaxq_f32(vld1q_f32(p.add(i)), lov), hiv);
+            vst1q_f32(q.add(i), v);
+            i += 4;
+        }
+        while i < n {
+            *q.add(i) = (*p.add(i)).clamp(lo, hi);
+            i += 1;
+        }
+        return out;
+    }
+    #[allow(unreachable_code)]
+    x.iter().map(|&v| v.clamp(lo, hi)).collect()
 }
 
 pub(crate) fn leaky_relu(x: &[f32], alpha: f32) -> Vec<f32> {
@@ -684,6 +759,442 @@ pub(crate) fn conv_transpose_f32(
     out
 }
 
+/// Quantize a row-major `[k][n]` f32 weight matrix to per-column symmetric
+/// int8 and pack it for the dotprod kernel: four output columns share a
+/// 16-byte vector (4 k-values x 4 columns), groups ordered `[jgroup][kgroup]`.
+pub(crate) fn q8_pack_weight(w: &[f32], k: usize, n: usize) -> (Vec<i8>, Vec<f32>) {
+    let ng = n.div_ceil(4);
+    let kg = k.div_ceil(4);
+    let mut bq = vec![0i8; ng * kg * 16];
+    let mut scales = vec![0f32; ng * 4];
+    for j in 0..n {
+        let mut mx = 0f32;
+        for i in 0..k {
+            let v = w[i * n + j].abs();
+            if v > mx {
+                mx = v;
+            }
+        }
+        let s = if mx > 0.0 { mx / 127.0 } else { 0.0 };
+        scales[j] = s;
+        let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+        let jg = j / 4;
+        let lane = j % 4;
+        for i in 0..k {
+            let q = (w[i * n + j] * inv).round().clamp(-127.0, 127.0) as i8;
+            let g = i / 4;
+            let t = i % 4;
+            bq[(jg * kg + g) * 16 + lane * 4 + t] = q;
+        }
+    }
+    (bq, scales)
+}
+
+/// int8-weight GEMM: `A (m x k, f32) * Bq (k x n, per-column int8)` -> f32.
+pub(crate) fn matmul_q8(
+    a: &[f32],
+    m: usize,
+    bq: &[i8],
+    scales: &[f32],
+    k: usize,
+    n: usize,
+    bias: &[f32],
+) -> Vec<f32> {
+    let ng = n.div_ceil(4);
+    let kg = k.div_ceil(4);
+    let mut out: Vec<f32> = Vec::with_capacity(m * n);
+    unsafe {
+        out.set_len(m * n);
+    }
+    let mut arep = vec![0i8; m * kg * 16];
+    let mut sas = vec![0f32; m];
+    let k4 = k / 4 * 4;
+    for r in 0..m {
+        let row = &a[r * k..(r + 1) * k];
+        let mx;
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            unsafe {
+                let rp = row.as_ptr();
+                let mut m = vdupq_n_f32(0.0);
+                let mut i = 0usize;
+                while i + 4 <= k {
+                    m = vmaxq_f32(m, vabsq_f32(vld1q_f32(rp.add(i))));
+                    i += 4;
+                }
+                let mut mm = vmaxvq_f32(m);
+                while i < k {
+                    let av = (*rp.add(i)).abs();
+                    if av > mm {
+                        mm = av;
+                    }
+                    i += 1;
+                }
+                mx = mm;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut mm = 0f32;
+            for &v in row {
+                let av = v.abs();
+                if av > mm {
+                    mm = av;
+                }
+            }
+            mx = mm;
+        }
+        let sa = if mx > 0.0 { mx / 127.0 } else { 0.0 };
+        sas[r] = sa;
+        if sa == 0.0 {
+            out[r * n..(r + 1) * n].fill(0.0);
+            continue;
+        }
+        let inv = 1.0 / sa;
+        let base = r * kg * 16;
+        let mut i;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let signmask = vdupq_n_u32(0x8000_0000);
+            let halfbits = vdupq_n_u32(0x3f00_0000);
+            let zero16 = vdup_n_s16(0);
+            let groups = k4 / 4;
+            let prow = row.as_ptr();
+            let dst = arep.as_mut_ptr().add(base);
+            for g in 0..groups {
+                let v = vmulq_n_f32(vld1q_f32(prow.add(g * 4)), inv);
+                let sign = vandq_u32(vreinterpretq_u32_f32(v), signmask);
+                let bias = vreinterpretq_f32_u32(vorrq_u32(sign, halfbits));
+                let vi = vcvtq_s32_f32(vaddq_f32(v, bias));
+                let low = vqmovn_s32(vi);
+                let b8 = vqmovn_s16(vcombine_s16(low, zero16));
+                let q = vget_lane_u32(vreinterpret_u32_s8(b8), 0);
+                vst1q_u8(dst.add(g * 16) as *mut u8, vreinterpretq_u8_u32(vdupq_n_u32(q)));
+            }
+            i = k4;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            i = 0;
+        }
+        while i < k {
+            let v = row[i] * inv;
+            let q = (if v >= 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 }) as i8;
+            let off = base + (i / 4) * 16 + (i % 4);
+            arep[off] = q;
+            arep[off + 4] = q;
+            arep[off + 8] = q;
+            arep[off + 12] = q;
+            i += 1;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if n % 4 == 0 && std::arch::is_aarch64_feature_detected!("dotprod") {
+        unsafe {
+            q8_rows_dotprod(&arep, &sas, m, bq, scales, bias, &mut out, kg, ng, n);
+        }
+        return out;
+    }
+    for r in 0..m {
+        let sa = sas[r];
+        if sa == 0.0 {
+            continue;
+        }
+        let base = r * kg * 16;
+        for j in 0..n {
+            let jg = j / 4;
+            let lane = j % 4;
+            let mut acc = 0i32;
+            for g in 0..kg {
+                let b = (jg * kg + g) * 16 + lane * 4;
+                for t in 0..4 {
+                    if g * 4 + t < k {
+                        acc += bq[b + t] as i32
+                            * arep[base + g * 16 + t] as i32;
+                    }
+                }
+            }
+            let mut v = acc as f32 * (sa * scales[j]);
+            if j < bias.len() {
+                v += bias[j];
+            }
+            out[r * n + j] = v;
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn q8_rows_dotprod(
+    arep: &[i8],
+    sas: &[f32],
+    m: usize,
+    bq: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    out: &mut [f32],
+    kg: usize,
+    ng: usize,
+    n: usize,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+    macro_rules! vdot_s8 {
+        ($acc:expr, $w:expr, $a:expr) => {{
+            let mut o = $acc;
+            std::arch::asm!(
+                "sdot {0:v}.4s, {1:v}.16b, {2:v}.16b",
+                inout(vreg) o,
+                in(vreg) $w,
+                in(vreg) $a,
+                options(pure, nomem, nostack),
+            );
+            o
+        }};
+    }
+    let stride = kg * 16;
+    let arstride = kg * 16;
+    let mut r0 = 0usize;
+    while r0 + 4 <= m {
+        let p0 = arep.as_ptr().add(r0 * arstride);
+        let p1 = p0.add(arstride);
+        let p2 = p0.add(2 * arstride);
+        let p3 = p0.add(3 * arstride);
+        let s0 = sas[r0];
+        let s1 = sas[r0 + 1];
+        let s2 = sas[r0 + 2];
+        let s3 = sas[r0 + 3];
+        let outp = out.as_mut_ptr();
+        let mut jg = 0usize;
+        while jg + 4 <= ng {
+            let b0 = bq.as_ptr().add(jg * stride);
+            let b1 = b0.add(stride);
+            let b2 = b0.add(2 * stride);
+            let b3 = b0.add(3 * stride);
+            let mut a00 = vdupq_n_s32(0);
+            let mut a01 = vdupq_n_s32(0);
+            let mut a02 = vdupq_n_s32(0);
+            let mut a03 = vdupq_n_s32(0);
+            let mut a10 = vdupq_n_s32(0);
+            let mut a11 = vdupq_n_s32(0);
+            let mut a12 = vdupq_n_s32(0);
+            let mut a13 = vdupq_n_s32(0);
+            let mut a20 = vdupq_n_s32(0);
+            let mut a21 = vdupq_n_s32(0);
+            let mut a22 = vdupq_n_s32(0);
+            let mut a23 = vdupq_n_s32(0);
+            let mut a30 = vdupq_n_s32(0);
+            let mut a31 = vdupq_n_s32(0);
+            let mut a32 = vdupq_n_s32(0);
+            let mut a33 = vdupq_n_s32(0);
+            for g in 0..kg {
+                let off = g * 16;
+                let w0 = vld1q_s8(b0.add(off));
+                let w1 = vld1q_s8(b1.add(off));
+                let w2 = vld1q_s8(b2.add(off));
+                let w3 = vld1q_s8(b3.add(off));
+                let v0 = vld1q_s8(p0.add(off));
+                a00 = vdot_s8!(a00, w0, v0);
+                a01 = vdot_s8!(a01, w1, v0);
+                a02 = vdot_s8!(a02, w2, v0);
+                a03 = vdot_s8!(a03, w3, v0);
+                let v1 = vld1q_s8(p1.add(off));
+                a10 = vdot_s8!(a10, w0, v1);
+                a11 = vdot_s8!(a11, w1, v1);
+                a12 = vdot_s8!(a12, w2, v1);
+                a13 = vdot_s8!(a13, w3, v1);
+                let v2 = vld1q_s8(p2.add(off));
+                a20 = vdot_s8!(a20, w0, v2);
+                a21 = vdot_s8!(a21, w1, v2);
+                a22 = vdot_s8!(a22, w2, v2);
+                a23 = vdot_s8!(a23, w3, v2);
+                let v3 = vld1q_s8(p3.add(off));
+                a30 = vdot_s8!(a30, w0, v3);
+                a31 = vdot_s8!(a31, w1, v3);
+                a32 = vdot_s8!(a32, w2, v3);
+                a33 = vdot_s8!(a33, w3, v3);
+            }
+            let j0 = jg * 4;
+            let sc0 = vld1q_f32(scales.as_ptr().add(j0));
+            let sc1 = vld1q_f32(scales.as_ptr().add(j0 + 4));
+            let sc2 = vld1q_f32(scales.as_ptr().add(j0 + 8));
+            let sc3 = vld1q_f32(scales.as_ptr().add(j0 + 12));
+            let bv0 = if bias.len() > j0 { vld1q_f32(bias.as_ptr().add(j0)) } else { vdupq_n_f32(0.0) };
+            let bv1 = if bias.len() > j0 + 4 { vld1q_f32(bias.as_ptr().add(j0 + 4)) } else { vdupq_n_f32(0.0) };
+            let bv2 = if bias.len() > j0 + 8 { vld1q_f32(bias.as_ptr().add(j0 + 8)) } else { vdupq_n_f32(0.0) };
+            let bv3 = if bias.len() > j0 + 12 { vld1q_f32(bias.as_ptr().add(j0 + 12)) } else { vdupq_n_f32(0.0) };
+            macro_rules! store_row4 {
+                ($b0:expr,$b1:expr,$b2:expr,$b3:expr,$r:expr,$sa:expr) => {{
+                    let q = outp.add(($r) * n + j0);
+                    vst1q_f32(q, vaddq_f32(vmulq_f32(vcvtq_f32_s32($b0), vmulq_n_f32(sc0, $sa)), bv0));
+                    vst1q_f32(q.add(4), vaddq_f32(vmulq_f32(vcvtq_f32_s32($b1), vmulq_n_f32(sc1, $sa)), bv1));
+                    vst1q_f32(q.add(8), vaddq_f32(vmulq_f32(vcvtq_f32_s32($b2), vmulq_n_f32(sc2, $sa)), bv2));
+                    vst1q_f32(q.add(12), vaddq_f32(vmulq_f32(vcvtq_f32_s32($b3), vmulq_n_f32(sc3, $sa)), bv3));
+                }};
+            }
+            store_row4!(a00, a01, a02, a03, r0, s0);
+            store_row4!(a10, a11, a12, a13, r0 + 1, s1);
+            store_row4!(a20, a21, a22, a23, r0 + 2, s2);
+            store_row4!(a30, a31, a32, a33, r0 + 3, s3);
+            jg += 4;
+        }
+        while jg < ng {
+            let b0 = bq.as_ptr().add(jg * stride);
+            let mut a00 = vdupq_n_s32(0);
+            let mut a10 = vdupq_n_s32(0);
+            let mut a20 = vdupq_n_s32(0);
+            let mut a30 = vdupq_n_s32(0);
+            for g in 0..kg {
+                let off = g * 16;
+                let w0 = vld1q_s8(b0.add(off));
+                a00 = vdot_s8!(a00, w0, vld1q_s8(p0.add(off)));
+                a10 = vdot_s8!(a10, w0, vld1q_s8(p1.add(off)));
+                a20 = vdot_s8!(a20, w0, vld1q_s8(p2.add(off)));
+                a30 = vdot_s8!(a30, w0, vld1q_s8(p3.add(off)));
+            }
+            let j0 = jg * 4;
+            let sc0 = vld1q_f32(scales.as_ptr().add(j0));
+            let bv = if bias.len() > j0 { vld1q_f32(bias.as_ptr().add(j0)) } else { vdupq_n_f32(0.0) };
+            macro_rules! store_row1 {
+                ($b0:expr, $r:expr, $sa:expr) => {{
+                    let v = vaddq_f32(vmulq_f32(vcvtq_f32_s32($b0), vmulq_n_f32(sc0, $sa)), bv);
+                    vst1q_f32(outp.add(($r) * n + j0), v);
+                }};
+            }
+            store_row1!(a00, r0, s0);
+            store_row1!(a10, r0 + 1, s1);
+            store_row1!(a20, r0 + 2, s2);
+            store_row1!(a30, r0 + 3, s3);
+            jg += 1;
+        }
+        r0 += 4;
+    }
+    while r0 < m {
+        let sa = sas[r0];
+        let pr = arep.as_ptr().add(r0 * arstride);
+        if sa == 0.0 {
+            r0 += 1;
+            continue;
+        }
+        let outp = out.as_mut_ptr().add(r0 * n);
+        let mut jg = 0usize;
+        while jg + 4 <= ng {
+            let mut acc0 = vdupq_n_s32(0);
+            let mut acc1 = vdupq_n_s32(0);
+            let mut acc2 = vdupq_n_s32(0);
+            let mut acc3 = vdupq_n_s32(0);
+            let b0 = bq.as_ptr().add(jg * stride);
+            for g in 0..kg {
+                let off = g * 16;
+                let av = vld1q_s8(pr.add(off));
+                acc0 = vdot_s8!(acc0, vld1q_s8(b0.add(off)), av);
+                acc1 = vdot_s8!(acc1, vld1q_s8(b0.add(stride + off)), av);
+                acc2 = vdot_s8!(acc2, vld1q_s8(b0.add(2 * stride + off)), av);
+                acc3 = vdot_s8!(acc3, vld1q_s8(b0.add(3 * stride + off)), av);
+            }
+            let j0 = jg * 4;
+            macro_rules! st1 {
+                ($acc:expr, $off:expr) => {{
+                    let jj = j0 + $off;
+                    let sc = vld1q_f32(scales.as_ptr().add(jj));
+                    let mut v = vmulq_f32(vcvtq_f32_s32($acc), vmulq_n_f32(sc, sa));
+                    if bias.len() > jj {
+                        v = vaddq_f32(v, vld1q_f32(bias.as_ptr().add(jj)));
+                    }
+                    vst1q_f32(outp.add(jj), v);
+                }};
+            }
+            st1!(acc0, 0);
+            st1!(acc1, 4);
+            st1!(acc2, 8);
+            st1!(acc3, 12);
+            jg += 4;
+        }
+        while jg < ng {
+            let mut acc = vdupq_n_s32(0);
+            let b0 = bq.as_ptr().add(jg * stride);
+            for g in 0..kg {
+                let off = g * 16;
+                acc = vdot_s8!(acc, vld1q_s8(b0.add(off)), vld1q_s8(pr.add(off)));
+            }
+            let j0 = jg * 4;
+            let sc = vld1q_f32(scales.as_ptr().add(j0));
+            let mut v = vmulq_f32(vcvtq_f32_s32(acc), vmulq_n_f32(sc, sa));
+            if bias.len() > j0 {
+                v = vaddq_f32(v, vld1q_f32(bias.as_ptr().add(j0)));
+            }
+            vst1q_f32(outp.add(j0), v);
+            jg += 1;
+        }
+        r0 += 1;
+    }
+    }
+}
+
+/// Last-axis contiguous reduction: mode 0=mean, 1=sum, 2=max, 3=l2.
+pub(crate) fn reduce_last(x: &[f32], outer: usize, n: usize, mode: u8) -> Vec<f32> {
+    let mut out = vec![0f32; outer];
+    if n == 0 {
+        return out;
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        for o in 0..outer {
+            let row = x.as_ptr().add(o * n);
+            if mode == 2 {
+                let mut m = vdupq_n_f32(f32::NEG_INFINITY);
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    m = vmaxq_f32(m, vld1q_f32(row.add(i)));
+                    i += 4;
+                }
+                let mut best = vmaxvq_f32(m);
+                while i < n {
+                    best = best.max(*row.add(i));
+                    i += 1;
+                }
+                out[o] = best;
+            } else {
+                let mut acc = vdupq_n_f32(0.0);
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    let v = vld1q_f32(row.add(i));
+                    let v = if mode == 3 { vmulq_f32(v, v) } else { v };
+                    acc = vaddq_f32(acc, v);
+                    i += 4;
+                }
+                let mut sum = vaddvq_f32(acc);
+                while i < n {
+                    let v = *row.add(i);
+                    sum += if mode == 3 { v * v } else { v };
+                    i += 1;
+                }
+                out[o] = match mode {
+                    0 => sum / n as f32,
+                    3 => sum.sqrt(),
+                    _ => sum,
+                };
+            }
+        }
+        return out;
+    }
+    #[allow(unreachable_code)]
+    for o in 0..outer {
+        let row = &x[o * n..(o + 1) * n];
+        out[o] = match mode {
+            0 => row.iter().sum::<f32>() / n as f32,
+            1 => row.iter().sum(),
+            2 => row.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            _ => row.iter().map(|&v| v * v).sum::<f32>().sqrt(),
+        };
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,6 +1237,27 @@ mod tests {
                 * t;
             let ref_erf = sign * (1.0 - poly * (-ax * ax).exp());
             assert!((erfv[i] - ref_erf).abs() < 5e-5, "erf {x}");
+        }
+    }
+
+    #[test]
+    fn q8_matmul_approx() {
+        let m = 2;
+        let k = 70;
+        let n = 67;
+        let a: Vec<f32> = (0..m * k).map(|i| ((i * 31 % 101) as f32 - 50.0) / 50.0).collect();
+        let w: Vec<f32> = (0..k * n).map(|i| ((i * 17 % 97) as f32 - 48.0) / 24.0).collect();
+        let (bq, scales) = q8_pack_weight(&w, k, n);
+        let got = matmul_q8(&a, m, &bq, &scales, k, n, &[]);
+        for r in 0..m {
+            for j in 0..n {
+                let mut s = 0.0f32;
+                for i in 0..k {
+                    s += a[r * k + i] * w[i * n + j];
+                }
+                let err = (got[r * n + j] - s).abs();
+                assert!(err < 3.0 + 0.03 * s.abs(), "q8 err {err} at {r},{j}");
+            }
         }
     }
 
