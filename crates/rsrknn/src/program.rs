@@ -69,6 +69,7 @@ fn make_matmul_weight_op(bf: Vec<f32>, k: usize, n: usize, bias: Option<Vec<f32>
             k,
             n,
             bias,
+            head_layout: None,
         }
     } else {
         CpuOp::MatMulW { b: bf, k, n, bias }
@@ -156,6 +157,16 @@ pub enum CpuOp {
         k: usize,
         n: usize,
         bias: Option<Vec<f32>>,
+        /// When set, the flat output is [heads][rows][head_dim] instead of
+        /// row-major [rows][n]; used by fused attention consumers.
+        head_layout: Option<(usize, usize)>,
+    },
+    Attention {
+        heads: usize,
+        head_dim: usize,
+        scale: f32,
+        /// K/V inputs are already in head-major [heads][seq][dim] layout.
+        head_major: bool,
     },
     MatMulBiasW {
         b: Vec<f32>,
@@ -295,6 +306,111 @@ struct NpuMatMul {
     k: usize,
     n: usize,
     tiles: Vec<NpuTile>,
+    head_layout: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct MergedMmRef {
+    group: usize,
+    first: bool,
+}
+
+struct MergedNpuPart {
+    layer: usize,
+    col_offset: usize,
+    n: usize,
+    head_layout: Option<(usize, usize)>,
+}
+
+/// Several 1xN weight MatMuls sharing the same graph-input activation are
+/// concatenated along the output-channel axis into one ConvModel tile set.
+/// This loads/packs the shared input once and submits one multi-channel job
+/// per row tile instead of one full submit sequence per MatMul.
+struct MergedNpuMatMul {
+    m: usize,
+    k: usize,
+    parts: Vec<MergedNpuPart>,
+    tiles: Vec<NpuTile>,
+}
+
+struct NpuMmInfo {
+    m: usize,
+    k: usize,
+    n: usize,
+    tile_w: usize,
+}
+
+fn npu_mm_probe_shape(k: usize, tile_w: usize, out_c: usize) -> Conv2dShape {
+    Conv2dShape {
+        in_c: k,
+        in_h: 1,
+        in_w: tile_w,
+        out_c,
+        kh: 1,
+        kw: 1,
+        groups: 1,
+        stride_h: 1,
+        stride_w: 1,
+        pad_top: 0,
+        pad_left: 0,
+        pad_bottom: 0,
+        pad_right: 0,
+    }
+}
+
+fn npu_mm_tile_width(k: usize, m: usize, out_c: usize) -> usize {
+    let cap: usize = std::env::var("RSRCNN_NPU_MM_TILE_W")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(128);
+    let mut tile_w = m.min(cap).max(1);
+    loop {
+        let probe = npu_mm_probe_shape(k, tile_w, 16.min(out_c).max(1));
+        if conv_model_eligible(&probe) || tile_w <= 1 {
+            return tile_w;
+        }
+        tile_w -= 1;
+    }
+}
+
+fn npu_mm_info(prog: &Program, layer: &Layer) -> Option<NpuMmInfo> {
+    let LayerOp::Cpu {
+        kind: CpuOp::MatMulQ8 { k, n, .. },
+    } = &layer.op
+    else {
+        return None;
+    };
+    let in_dims = prog.shapes.get(&layer.inputs[0])?;
+    if in_dims.len() < 2 || *in_dims.last()? != *k {
+        return None;
+    }
+    let m: usize = in_dims[..in_dims.len() - 1].iter().product();
+    if m == 0 || *k == 0 || *n == 0 {
+        return None;
+    }
+    let mac = m.saturating_mul(*k).saturating_mul(*n);
+    // Small-batch Transformer projection MatMuls (m <= 32) are faster on the
+    // NPU once the output-channel block uses the full CBUF weight budget; keep
+    // the original large-GEMM threshold for wider activations.
+    let default_min_mac = if m <= 32 { 3_000_000 } else { 50_000_000 };
+    let min_mac: usize = std::env::var("RSRCNN_NPU_MM_MIN_MAC")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default_min_mac);
+    if mac < min_mac {
+        return None;
+    }
+    let tile_w = npu_mm_tile_width(*k, m, *n);
+    if !conv_model_eligible(&npu_mm_probe_shape(*k, tile_w, 16.min(*n))) {
+        return None;
+    }
+    Some(NpuMmInfo {
+        m,
+        k: *k,
+        n: *n,
+        tile_w,
+    })
 }
 
 #[derive(Debug)]
@@ -410,6 +526,9 @@ struct GenericPlan {
     direct_models: Vec<Option<Vec<Option<Box<ConvModel>>>>>,
     cvts: Vec<Option<CvtPlan>>,
     npu_mm: Vec<Option<NpuMatMul>>,
+    merged_mm: Vec<MergedNpuMatMul>,
+    merged_ref: Vec<Option<MergedMmRef>>,
+    merged_results: Vec<Option<Vec<f32>>>,
     small_gems: Vec<Option<Vec<f32>>>,
     seed: Vec<String>,
     move_inputs: HashSet<String>,
@@ -639,76 +758,184 @@ impl GenericPlan {
             })
             .collect();
         let npu_mm_enabled = std::env::var("RSRCNN_NO_NPU_MM").is_err();
-        let npu_mm: Vec<Option<NpuMatMul>> = layers
+        let infos: Vec<Option<NpuMmInfo>> = if npu_mm_enabled {
+            layers.iter().map(|l| npu_mm_info(prog, l)).collect()
+        } else {
+            (0..layers.len()).map(|_| None).collect()
+        };
+        let mut merged_mm: Vec<MergedNpuMatMul> = Vec::new();
+        let mut merged_ref: Vec<Option<MergedMmRef>> = vec![None; layers.len()];
+        let mut merged_handled = vec![false; layers.len()];
+        if npu_mm_enabled && std::env::var("RSRCNN_NO_NPU_MM_MERGE").is_err() {
+            let graph_inputs: HashSet<&str> =
+                prog.inputs.iter().map(|(n, _)| n.as_str()).collect();
+            let mut group_list: Vec<((String, usize, usize), Vec<usize>)> = Vec::new();
+            let mut group_idx: HashMap<(String, usize, usize), usize> = HashMap::new();
+            for (li, layer) in layers.iter().enumerate() {
+                let Some(info) = infos[li].as_ref() else {
+                    continue;
+                };
+                if layer.inputs.len() != 1 {
+                    continue;
+                }
+                let inp = &layer.inputs[0];
+                if !graph_inputs.contains(inp.as_str()) {
+                    continue;
+                }
+                let key = (inp.clone(), info.m, info.k);
+                let gi = match group_idx.get(&key) {
+                    Some(&gi) => gi,
+                    None => {
+                        let gi = group_list.len();
+                        group_idx.insert(key.clone(), gi);
+                        group_list.push((key, Vec::new()));
+                        gi
+                    }
+                };
+                group_list[gi].1.push(li);
+            }
+            for ((_inp, m, k), idxs) in group_list {
+                if idxs.len() < 2 {
+                    continue;
+                }
+                let mut parts: Vec<MergedNpuPart> = Vec::with_capacity(idxs.len());
+                let mut total_n = 0usize;
+                let mut valid = true;
+                for &li in &idxs {
+                    let Some(info) = infos[li].as_ref() else {
+                        valid = false;
+                        break;
+                    };
+                    if info.m != m || info.k != k || info.n % 8 != 0 {
+                        valid = false;
+                        break;
+                    }
+                    let head_layout = match &layers[li].op {
+                        LayerOp::Cpu {
+                            kind: CpuOp::MatMulQ8 { head_layout, .. },
+                        } => *head_layout,
+                        _ => None,
+                    };
+                    parts.push(MergedNpuPart {
+                        layer: li,
+                        col_offset: total_n,
+                        n: info.n,
+                        head_layout,
+                    });
+                    total_n += info.n;
+                }
+                if !valid || total_n == 0 || total_n % 8 != 0 || total_n > 8192 {
+                    continue;
+                }
+                let mut w16 = vec![0u16; total_n * k];
+                let mut bias_all = vec![0f32; total_n];
+                let mut any_bias = false;
+                let mut ok = true;
+                let kg = k.div_ceil(4);
+                for part in &parts {
+                    let LayerOp::Cpu {
+                        kind: CpuOp::MatMulQ8 { bq, scales, bias, .. },
+                    } = &layers[part.layer].op
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    let dst_base = part.col_offset * k;
+                    for oc_l in 0..part.n {
+                        let sc = scales.get(oc_l).copied().unwrap_or(0.0);
+                        let jg = oc_l / 4;
+                        let lane = oc_l % 4;
+                        let dst = dst_base + oc_l * k;
+                        for g in 0..kg {
+                            let b = (jg * kg + g) * 16 + lane * 4;
+                            for t in 0..4 {
+                                let ic = g * 4 + t;
+                                if ic >= k {
+                                    break;
+                                }
+                                w16[dst + ic] =
+                                    from_f32(*bq.get(b + t).unwrap_or(&0) as f32 * sc);
+                            }
+                        }
+                    }
+                    if let Some(b) = bias {
+                        any_bias = true;
+                        for i in 0..part.n.min(b.len()) {
+                            bias_all[part.col_offset + i] = b[i];
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let bias_opt = if any_bias {
+                    Some(bias_all.as_slice())
+                } else {
+                    None
+                };
+                let tile_w = npu_mm_tile_width(k, m, total_n);
+                let mut tiles: Vec<NpuTile> = Vec::new();
+                let mut row0 = 0usize;
+                while row0 < m {
+                    let rows = tile_w.min(m - row0);
+                    let shape = npu_mm_probe_shape(k, rows, total_n);
+                    match ConvModel::new_fused(dev, shape, &w16, bias_opt, None) {
+                        Ok(model) => {
+                            tiles.push(NpuTile {
+                                model: Box::new(model),
+                                row0,
+                                rows,
+                                col0: 0,
+                            });
+                            row0 += rows;
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok || tiles.is_empty() {
+                    continue;
+                }
+                let group_id = merged_mm.len();
+                for (pi, part) in parts.iter().enumerate() {
+                    merged_ref[part.layer] = Some(MergedMmRef {
+                        group: group_id,
+                        first: pi == 0,
+                    });
+                    merged_handled[part.layer] = true;
+                }
+                merged_mm.push(MergedNpuMatMul {
+                    m,
+                    k,
+                    parts,
+                    tiles,
+                });
+            }
+        }
+        let npu_mm: Vec<Option<NpuMatMul>> = infos
             .iter()
-            .map(|layer| {
-                if !npu_mm_enabled {
+            .enumerate()
+            .map(|(li, info)| {
+                let info = info.as_ref()?;
+                if merged_handled[li] {
                     return None;
                 }
                 let LayerOp::Cpu {
-                    kind: CpuOp::MatMulQ8 { bq, scales, k, n, bias },
-                } = &layer.op
+                    kind: CpuOp::MatMulQ8 { bq, scales, k, n, bias, head_layout },
+                } = &layers[li].op
                 else {
                     return None;
                 };
-                let in_dims = prog.shapes.get(&layer.inputs[0])?;
-                if in_dims.len() < 2 || *in_dims.last()? != *k {
-                    return None;
-                }
-                let m: usize = in_dims[..in_dims.len() - 1].iter().product();
-                if m == 0 || *k == 0 || *n == 0 {
-                    return None;
-                }
-                let mac = m.saturating_mul(*k).saturating_mul(*n);
-                let min_mac: usize = std::env::var("RSRCNN_NPU_MM_MIN_MAC")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(50_000_000);
-                if mac < min_mac {
-                    return None;
-                }
+                let _ = (info.n, n);
                 let _ = bias;
-                // Choose a safe row-tile width for the ConvModel CBUF budget.
-                let mut tile_w = m.min(128);
-                loop {
-                    let probe_shape = Conv2dShape {
-                        in_c: *k,
-                        in_h: 1,
-                        in_w: tile_w,
-                        out_c: 16.min(*n),
-                        kh: 1,
-                        kw: 1,
-                        groups: 1,
-                        stride_h: 1,
-                        stride_w: 1,
-                        pad_top: 0,
-                        pad_left: 0,
-                        pad_bottom: 0,
-                        pad_right: 0,
-                    };
-                    if conv_model_eligible(&probe_shape) || tile_w <= 1 {
-                        break;
-                    }
-                    tile_w /= 2;
-                }
-                if !conv_model_eligible(&Conv2dShape {
-                    in_c: *k,
-                    in_h: 1,
-                    in_w: tile_w,
-                    out_c: 16.min(*n),
-                    kh: 1,
-                    kw: 1,
-                    groups: 1,
-                    stride_h: 1,
-                    stride_w: 1,
-                    pad_top: 0,
-                    pad_left: 0,
-                    pad_bottom: 0,
-                    pad_right: 0,
-                }) {
-                    return None;
-                }
-                let col_chunk = 4096usize.min(*n);
+                // Keep one ConvModel's packed weights + output surface under
+                // ~64 MiB; small-m large-n MatMuls (e.g. vocab projections)
+                // then fit in a single multi-core submit instead of many
+                // 4096-column chunks.
+                let per_col = (*k * 2).max(1) + (info.m * 2).max(1);
+                let col_chunk = ((64usize << 20) / per_col).max(1).min(*n);
                 let kg = k.div_ceil(4);
                 let mut tiles: Vec<NpuTile> = Vec::new();
                 let mut col0 = 0usize;
@@ -737,23 +964,9 @@ impl GenericPlan {
                         .map(|b| (0..cols).map(|i| b.get(col0 + i).copied().unwrap_or(0.0)).collect());
                     let mut row0 = 0usize;
                     let mut ok = true;
-                    while row0 < m {
-                        let rows = tile_w.min(m - row0);
-                        let shape = Conv2dShape {
-                            in_c: *k,
-                            in_h: 1,
-                            in_w: rows,
-                            out_c: cols,
-                            kh: 1,
-                            kw: 1,
-                            groups: 1,
-                            stride_h: 1,
-                            stride_w: 1,
-                            pad_top: 0,
-                            pad_left: 0,
-                            pad_bottom: 0,
-                            pad_right: 0,
-                        };
+                    while row0 < info.m {
+                        let rows = info.tile_w.min(info.m - row0);
+                        let shape = npu_mm_probe_shape(*k, rows, cols);
                         let model = match ConvModel::new_fused(
                             dev,
                             shape,
@@ -781,10 +994,11 @@ impl GenericPlan {
                     col0 += cols;
                 }
                 Some(NpuMatMul {
-                    m,
+                    m: info.m,
                     k: *k,
                     n: *n,
                     tiles,
+                    head_layout: *head_layout,
                 })
             })
             .collect();
@@ -880,6 +1094,16 @@ impl GenericPlan {
             let n_cvt = cvts.iter().filter(|c| c.is_some()).count();
             let n_grp = groups.iter().filter(|g| g.is_some()).count();
             eprintln!("generic plan: convs cached {n_conv}, cvts cached {n_cvt}, native groups {n_grp}");
+            for (gi, g) in merged_mm.iter().enumerate() {
+                eprintln!(
+                    "  merged mm {gi}: m={} k={} parts={} tiles={} layers={:?}",
+                    g.m,
+                    g.k,
+                    g.parts.len(),
+                    g.tiles.len(),
+                    g.parts.iter().map(|p| p.layer).collect::<Vec<_>>()
+                );
+            }
             if std::env::var("RSRCNN_CHAIN_DEBUG").is_ok() {
                 for (i, g) in groups.iter().enumerate() {
                     if let Some(g) = g {
@@ -901,6 +1125,9 @@ impl GenericPlan {
             direct_models,
             cvts,
             npu_mm,
+            merged_mm,
+            merged_ref,
+            merged_results: (0..layers.len()).map(|_| None).collect(),
             small_gems,
             seed,
             move_inputs,
@@ -4156,6 +4383,297 @@ fn fuse_layernorm_patterns(
     *layers = out_layers;
 }
 
+fn fuse_attention_patterns(
+    layers: &mut Vec<Layer>,
+    shapes: &HashMap<String, Vec<usize>>,
+    consts: &HashMap<String, Tensor>,
+    inits: &HashMap<String, OnnxTensor>,
+    graph_outputs: &HashSet<String>,
+) {
+    if std::env::var("RSRCNN_NO_ATTN_FUSE").as_deref() == Ok("1") {
+        return;
+    }
+    let get_scalar = |name: &str| -> Option<f32> {
+        if let Some(t) = consts.get(name) {
+            return if t.data.len() == 1 {
+                Some(t.data[0])
+            } else {
+                None
+            };
+        }
+        if let Some(t) = inits.get(name) {
+            if let Ok(v) = t.as_f32() {
+                return if v.len() == 1 { Some(v[0]) } else { None };
+            }
+        }
+        None
+    };
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for l in layers.iter() {
+        for inp in &l.inputs {
+            *uses.entry(inp.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut out_layers: Vec<Layer> = Vec::with_capacity(layers.len());
+    let mut head_annot: Vec<(String, usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < layers.len() {
+        if i + 13 <= layers.len() {
+            let w = &layers[i..i + 13];
+            let mut fused: Option<Layer> = None;
+            'attn: {
+                let q_shape = match &w[0].op {
+                    LayerOp::Reshape { .. } if w[0].inputs.len() == 1 => {
+                        match shapes.get(&w[0].output) {
+                            Some(d) if d.len() == 4 => d,
+                            _ => break 'attn,
+                        }
+                    }
+                    _ => break 'attn,
+                };
+                let (b, sq, h, d) =
+                    (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+                if h == 0 || d == 0 || sq == 0 {
+                    break 'attn;
+                }
+                let hidden = h * d;
+                let q_name = w[0].inputs[0].clone();
+                if shapes.get(&q_name).map(|x| x.as_slice())
+                    != Some([b, sq, hidden].as_slice())
+                {
+                    break 'attn;
+                }
+                // q transpose + scalar Mul
+                let ok_q_t = matches!(&w[1].op, LayerOp::Cpu { kind: CpuOp::Transpose { perm } }
+                    if perm.as_slice() == [0, 2, 1, 3])
+                    && w[1].inputs.len() == 1
+                    && w[1].inputs[0] == w[0].output;
+                if !ok_q_t {
+                    break 'attn;
+                }
+                let q_scale = match &w[2].op {
+                    LayerOp::Eltwise { op: EltwiseOp::Mul } if w[2].inputs.len() == 2 => {
+                        if w[2].inputs[0] == w[1].output {
+                            match get_scalar(&w[2].inputs[1]) {
+                                Some(s) => s,
+                                None => break 'attn,
+                            }
+                        } else if w[2].inputs[1] == w[1].output {
+                            match get_scalar(&w[2].inputs[0]) {
+                                Some(s) => s,
+                                None => break 'attn,
+                            }
+                        } else {
+                            break 'attn;
+                        }
+                    }
+                    _ => break 'attn,
+                };
+                // k reshape + transpose [0,2,3,1] + scalar Mul
+                let k_shape = match &w[3].op {
+                    LayerOp::Reshape { .. } if w[3].inputs.len() == 1 => {
+                        match shapes.get(&w[4].output) {
+                            Some(x) if x.len() == 4 => x,
+                            _ => break 'attn,
+                        }
+                    }
+                    _ => break 'attn,
+                };
+                if k_shape[0] != b || k_shape[1] != h || k_shape[2] != d {
+                    break 'attn;
+                }
+                let sk = k_shape[3];
+                if sk == 0 {
+                    break 'attn;
+                }
+                let k_name = w[3].inputs[0].clone();
+                if shapes.get(&k_name).map(|x| x.as_slice())
+                    != Some([b, sk, hidden].as_slice())
+                {
+                    break 'attn;
+                }
+                if shapes.get(&w[3].output).map(|x| x.as_slice())
+                    != Some([b, sk, h, d].as_slice())
+                {
+                    break 'attn;
+                }
+                let ok_k_t = matches!(&w[4].op, LayerOp::Cpu { kind: CpuOp::Transpose { perm } }
+                    if perm.as_slice() == [0, 2, 3, 1])
+                    && w[4].inputs.len() == 1
+                    && w[4].inputs[0] == w[3].output;
+                if !ok_k_t {
+                    break 'attn;
+                }
+                let k_scale = match &w[5].op {
+                    LayerOp::Eltwise { op: EltwiseOp::Mul } if w[5].inputs.len() == 2 => {
+                        if w[5].inputs[0] == w[4].output {
+                            match get_scalar(&w[5].inputs[1]) {
+                                Some(s) => s,
+                                None => break 'attn,
+                            }
+                        } else if w[5].inputs[1] == w[4].output {
+                            match get_scalar(&w[5].inputs[0]) {
+                                Some(s) => s,
+                                None => break 'attn,
+                            }
+                        } else {
+                            break 'attn;
+                        }
+                    }
+                    _ => break 'attn,
+                };
+                // v reshape + transpose [0,2,1,3]
+                let v_shape = match &w[6].op {
+                    LayerOp::Reshape { .. } if w[6].inputs.len() == 1 => {
+                        match shapes.get(&w[6].output) {
+                            Some(x) if x.len() == 4 => x,
+                            _ => break 'attn,
+                        }
+                    }
+                    _ => break 'attn,
+                };
+                if v_shape.as_slice() != [b, sk, h, d] {
+                    break 'attn;
+                }
+                let v_name = w[6].inputs[0].clone();
+                if shapes.get(&v_name).map(|x| x.as_slice())
+                    != Some([b, sk, hidden].as_slice())
+                {
+                    break 'attn;
+                }
+                let ok_v_t = matches!(&w[7].op, LayerOp::Cpu { kind: CpuOp::Transpose { perm } }
+                    if perm.as_slice() == [0, 2, 1, 3])
+                    && w[7].inputs.len() == 1
+                    && w[7].inputs[0] == w[6].output;
+                if !ok_v_t {
+                    break 'attn;
+                }
+                // qk matmul -> softmax -> pv matmul
+                let ok_qk = matches!(&w[8].op, LayerOp::Cpu { kind: CpuOp::MatMul })
+                    && w[8].inputs.len() == 2
+                    && w[8].inputs[0] == w[2].output
+                    && w[8].inputs[1] == w[5].output
+                    && shapes.get(&w[8].output).map(|x| x.as_slice())
+                        == Some([b, h, sq, sk].as_slice());
+                if !ok_qk {
+                    break 'attn;
+                }
+                let ok_sm = matches!(
+                    &w[9].op,
+                    LayerOp::Cpu { kind: CpuOp::Softmax { axis: 3 } }
+                ) && w[9].inputs.len() == 1
+                    && w[9].inputs[0] == w[8].output;
+                if !ok_sm {
+                    break 'attn;
+                }
+                let ok_pv = matches!(&w[10].op, LayerOp::Cpu { kind: CpuOp::MatMul })
+                    && w[10].inputs.len() == 2
+                    && w[10].inputs[0] == w[9].output
+                    && w[10].inputs[1] == w[7].output
+                    && shapes.get(&w[10].output).map(|x| x.as_slice())
+                        == Some([b, h, sq, d].as_slice());
+                if !ok_pv {
+                    break 'attn;
+                }
+                let ok_ot = matches!(&w[11].op, LayerOp::Cpu { kind: CpuOp::Transpose { perm } }
+                    if perm.as_slice() == [0, 2, 1, 3])
+                    && w[11].inputs.len() == 1
+                    && w[11].inputs[0] == w[10].output
+                    && shapes.get(&w[11].output).map(|x| x.as_slice())
+                        == Some([b, sq, h, d].as_slice());
+                if !ok_ot {
+                    break 'attn;
+                }
+                let ok_or = matches!(&w[12].op, LayerOp::Reshape { .. })
+                    && w[12].inputs.len() == 1
+                    && w[12].inputs[0] == w[11].output
+                    && shapes.get(&w[12].output).map(|x| x.as_slice())
+                        == Some([b, sq, hidden].as_slice());
+                if !ok_or {
+                    break 'attn;
+                }
+                // Intermediates must be consumed only by this chain.
+                let mut single = true;
+                for l in w.iter().take(12) {
+                    if graph_outputs.contains(&l.output)
+                        || uses.get(l.output.as_str()).copied().unwrap_or(0) != 1
+                    {
+                        single = false;
+                        break;
+                    }
+                }
+                if !single {
+                    break 'attn;
+                }
+                for name in [&q_name, &k_name, &v_name] {
+                    if w.iter().take(12).any(|l| &l.output == name) {
+                        break 'attn;
+                    }
+                }
+                let mut can_head_major = b == 1
+                    && d % 8 == 0
+                    && hidden <= 4096
+                    && !graph_outputs.contains(&k_name)
+                    && !graph_outputs.contains(&v_name)
+                    && uses.get(k_name.as_str()).copied().unwrap_or(0) == 1
+                    && uses.get(v_name.as_str()).copied().unwrap_or(0) == 1;
+                if can_head_major {
+                    let producer_ok = |name: &str| -> bool {
+                        layers
+                            .iter()
+                            .find(|l| l.output == name)
+                            .map(|l| {
+                                matches!(
+                                    &l.op,
+                                    LayerOp::Cpu { kind: CpuOp::MatMulQ8 { n, .. } }
+                                        if *n == hidden
+                                )
+                            })
+                            .unwrap_or(false)
+                    };
+                    can_head_major = producer_ok(&k_name) && producer_ok(&v_name);
+                }
+                if can_head_major {
+                    head_annot.push((k_name.clone(), h, d));
+                    head_annot.push((v_name.clone(), h, d));
+                }
+                fused = Some(Layer {
+                    op: LayerOp::Cpu {
+                        kind: CpuOp::Attention {
+                            heads: h,
+                            head_dim: d,
+                            scale: q_scale * k_scale,
+                            head_major: can_head_major,
+                        },
+                    },
+                    inputs: vec![q_name, k_name, v_name],
+                    output: w[12].output.clone(),
+                });
+            }
+            if let Some(layer) = fused {
+                out_layers.push(layer);
+                i += 13;
+                continue;
+            }
+        }
+        out_layers.push(layers[i].clone());
+        i += 1;
+    }
+    if !head_annot.is_empty() {
+        for (name, hh, dd) in head_annot {
+            if let Some(layer) = out_layers.iter_mut().find(|l| l.output == name) {
+                if let LayerOp::Cpu {
+                    kind: CpuOp::MatMulQ8 { head_layout, .. },
+                } = &mut layer.op
+                {
+                    *head_layout = Some((hh, dd));
+                }
+            }
+        }
+    }
+    *layers = out_layers;
+}
+
 /// Compile an ONNX model into an executable program.
 pub fn compile(model: &Model) -> io::Result<Program> {
     compile_with_input_dims(model, &HashMap::new())
@@ -4416,6 +4934,15 @@ pub fn compile_with_input_values(
         &g.initializers,
         &graph_out_names,
     );
+    if std::env::var("RSRCNN_INT8").as_deref() != Ok("1") {
+        fuse_attention_patterns(
+            &mut c.layers,
+            &c.shapes,
+            &c.fconsts,
+            &g.initializers,
+            &graph_out_names,
+        );
+    }
     let conv_relux = if std::env::var("RSRCNN_INT8").as_deref() == Ok("1") {
         HashMap::new()
     } else {
@@ -6661,37 +7188,229 @@ impl Program {
                             out
                         }
                     }
-                    CpuOp::MatMulQ8 { bq, scales, k, n, bias } => {
+                    CpuOp::MatMulQ8 { bq, scales, k, n, bias, head_layout } => {
                         let a = tget!(0);
                         let m = a.data.len() / *k;
-                        let use_npu = generic_guard
+                        let merged = generic_guard
                             .as_ref()
-                            .and_then(|p| p.npu_mm.get(layer_idx))
-                            .and_then(|m| m.as_ref())
-                            .map(|mm| mm.m == m && mm.k == *k && mm.n == *n)
-                            .unwrap_or(false);
-                        if use_npu {
-                            let mm = generic_guard
-                                .as_mut()
-                                .and_then(|p| p.npu_mm.get_mut(layer_idx))
-                                .and_then(|m| m.as_mut())
-                                .unwrap();
-                            let mut out = vec![0f32; mm.m * mm.n];
-                            for tile in mm.tiles.iter_mut() {
-                                tile.model
-                                    .fill_from_rows_f32(&a.data, mm.m, mm.k, tile.row0, tile.rows)?;
-                                tile.model.submit_with_sync(dev, true)?;
-                                tile.model.read_out_rows_f32_into(
-                                    &mut out[tile.row0 * mm.n..],
-                                    mm.n,
-                                    tile.col0,
-                                )?;
+                            .and_then(|p| p.merged_ref.get(layer_idx))
+                            .copied()
+                            .flatten();
+                        if let Some(mr) = merged {
+                            if mr.first {
+                                let p = generic_guard.as_mut().unwrap();
+                                let mut outs: Vec<Vec<f32>>;
+                                let (part_layers, m_total);
+                                {
+                                    let g = &mut p.merged_mm[mr.group];
+                                    if g.m != m || g.k != *k {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "merged npu matmul shape mismatch",
+                                        ));
+                                    }
+                                    let gm = g.m;
+                                    let gk = g.k;
+                                    outs = g
+                                        .parts
+                                        .iter()
+                                        .map(|pt| {
+                                            let mut v = Vec::with_capacity(gm * pt.n);
+                                            unsafe {
+                                                v.set_len(gm * pt.n);
+                                            }
+                                            v
+                                        })
+                                        .collect();
+                                    for tile in g.tiles.iter_mut() {
+                                        tile.model.fill_from_rows_f32(
+                                            &a.data, gm, gk, tile.row0, tile.rows,
+                                        )?;
+                                        tile.model.submit_with_sync(dev, true)?;
+                                        for (pi, part) in g.parts.iter().enumerate() {
+                                            if let Some((hh, dd)) = part.head_layout {
+                                                tile.model.read_out_head_layout_f32_into(
+                                                    &mut outs[pi],
+                                                    gm,
+                                                    tile.row0,
+                                                    part.col_offset,
+                                                    part.n,
+                                                    hh,
+                                                    dd,
+                                                )?;
+                                            } else {
+                                                tile.model.read_out_col_slice_f32_into(
+                                                    &mut outs[pi],
+                                                    part.n,
+                                                    tile.row0,
+                                                    0,
+                                                    part.col_offset,
+                                                    part.n,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    part_layers =
+                                        g.parts.iter().map(|pt| pt.layer).collect::<Vec<_>>();
+                                    m_total = gm;
+                                }
+                                let _ = m_total;
+                                for (li, data) in part_layers.into_iter().zip(outs) {
+                                    p.merged_results[li] = Some(data);
+                                }
+                                p.merged_results[layer_idx].take().ok_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "missing merged npu matmul result",
+                                    )
+                                })?
+                            } else {
+                                generic_guard
+                                    .as_mut()
+                                    .unwrap()
+                                    .merged_results[layer_idx]
+                                    .take()
+                                    .ok_or_else(|| {
+                                        io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "missing merged npu matmul result",
+                                        )
+                                    })?
                             }
-                            out
                         } else {
-                            let b = bias.as_deref().unwrap_or(&[]);
-                            cpu_kernels::matmul_q8(&a.data, m, bq, scales, *k, *n, b)
+                            let use_npu = generic_guard
+                                .as_ref()
+                                .and_then(|p| p.npu_mm.get(layer_idx))
+                                .and_then(|m| m.as_ref())
+                                .map(|mm| mm.m == m && mm.k == *k && mm.n == *n)
+                                .unwrap_or(false);
+                            if use_npu {
+                                let mm = generic_guard
+                                    .as_mut()
+                                    .and_then(|p| p.npu_mm.get_mut(layer_idx))
+                                    .and_then(|m| m.as_mut())
+                                    .unwrap();
+                                let mut out = vec![0f32; mm.m * mm.n];
+                                let direct_head = mm
+                                    .tiles
+                                    .first()
+                                    .map(|t| {
+                                        mm.tiles.len() == 1
+                                            && t.col0 == 0
+                                            && t.model.out_c == mm.n
+                                    })
+                                    .unwrap_or(false);
+                                for tile in mm.tiles.iter_mut() {
+                                    tile.model.fill_from_rows_f32(
+                                        &a.data, mm.m, mm.k, tile.row0, tile.rows,
+                                    )?;
+                                    tile.model.submit_with_sync(dev, true)?;
+                                    if let Some((hh, dd)) = mm.head_layout {
+                                        if direct_head {
+                                            tile.model.read_out_head_layout_f32_into(
+                                                &mut out,
+                                                mm.m,
+                                                tile.row0,
+                                                tile.col0,
+                                                mm.n,
+                                                hh,
+                                                dd,
+                                            )?;
+                                        } else {
+                                            tile.model.read_out_rows_f32_into(
+                                                &mut out[tile.row0 * mm.n..],
+                                                mm.n,
+                                                tile.col0,
+                                            )?;
+                                        }
+                                    } else {
+                                        tile.model.read_out_rows_f32_into(
+                                            &mut out[tile.row0 * mm.n..],
+                                            mm.n,
+                                            tile.col0,
+                                        )?;
+                                    }
+                                }
+                                if let Some((hh, dd)) = mm.head_layout {
+                                    if !direct_head {
+                                        let mut perm = Vec::with_capacity(mm.m * mm.n);
+                                        unsafe {
+                                            perm.set_len(mm.m * mm.n);
+                                        }
+                                        for hh_i in 0..hh {
+                                            for row in 0..mm.m {
+                                                let src = &out[row * mm.n + hh_i * dd..];
+                                                let dst = &mut perm[(hh_i * mm.m + row) * dd
+                                                    ..(hh_i * mm.m + row + 1) * dd];
+                                                dst.copy_from_slice(&src[..dd]);
+                                            }
+                                        }
+                                        out = perm;
+                                    }
+                                }
+                                out
+                            } else {
+                                let b = bias.as_deref().unwrap_or(&[]);
+                                let mut out =
+                                    cpu_kernels::matmul_q8(&a.data, m, bq, scales, *k, *n, b);
+                                if let Some((hh, dd)) = *head_layout {
+                                    let mut perm = Vec::with_capacity(m * *n);
+                                    unsafe {
+                                        perm.set_len(m * *n);
+                                    }
+                                    for hh_i in 0..hh {
+                                        for row in 0..m {
+                                            let src = &out[row * *n + hh_i * dd..];
+                                            let dst = &mut perm
+                                                [(hh_i * m + row) * dd..(hh_i * m + row + 1) * dd];
+                                            dst.copy_from_slice(&src[..dd]);
+                                        }
+                                    }
+                                    out = perm;
+                                }
+                                out
+                            }
                         }
+                    }
+                    CpuOp::Attention { heads, head_dim, scale, head_major } => {
+                        let q = tget!(0);
+                        let k = tget!(1);
+                        let v = tget!(2);
+                        let hidden = *heads * *head_dim;
+                        if q.dims.len() != 3
+                            || k.dims.len() != 3
+                            || v.dims.len() != 3
+                            || q.dims[2] != hidden
+                            || k.dims[2] != hidden
+                            || v.dims[2] != hidden
+                            || k.dims[0] != q.dims[0]
+                            || v.dims[0] != q.dims[0]
+                            || v.dims[1] != k.dims[1]
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "attention: bad input shapes",
+                            ));
+                        }
+                        let batch = q.dims[0];
+                        let sq = q.dims[1];
+                        let sk = k.dims[1];
+                        let total = batch * sq * hidden;
+                        let mut out: Vec<f32> = Vec::with_capacity(total);
+                        unsafe {
+                            out.set_len(total);
+                        }
+                        if *head_major && batch != 1 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "attention: head-major layout requires batch 1",
+                            ));
+                        }
+                        cpu_kernels::attention_f32(
+                            &q.data, &k.data, &v.data, &mut out, batch, sq, sk, *heads,
+                            *head_dim, *scale, *head_major,
+                        );
+                        out
                     }
                     CpuOp::MatMulBiasW { b, k, n, bias, alpha, beta } => {
                         let a = tget!(0);
