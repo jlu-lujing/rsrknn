@@ -274,6 +274,7 @@ pub struct Program {
 
 struct GenericPlan {
     convs: Vec<Option<Box<ConvModel>>>,
+    small_gems: Vec<Option<Vec<f32>>>,
     seed: Vec<String>,
     move_inputs: HashSet<String>,
 }
@@ -340,8 +341,20 @@ impl GenericPlan {
                 }
             }
         }
+        let small_gems = layers
+            .iter()
+            .map(|layer| match &layer.op {
+                LayerOp::Gemm { k, n, weight_t, .. }
+                    if k.saturating_mul(*n) <= (1 << 20) =>
+                {
+                    Some(weight_t.iter().map(|&u| to_f32(u)).collect())
+                }
+                _ => None,
+            })
+            .collect();
         GenericPlan {
             convs,
+            small_gems,
             seed,
             move_inputs,
         }
@@ -1820,36 +1833,25 @@ impl<'a> Compiler<'a> {
                 out_dims.push(n);
                 if ra == 2 && rb == 2 && m == 1 {
                     let bf = self.const_f32(&node.inputs[1])?;
-                    if k.saturating_mul(n) <= (1 << 20) {
-                        self.emit(
-                            LayerOp::Cpu {
-                                kind: make_matmul_weight_op(bf, k, n, None),
-                            },
-                            vec![node.inputs[0].clone()],
-                            out0,
-                            vec![1, n],
-                        );
-                    } else {
-                        let mut wt = vec![0u16; k * n];
-                        for i in 0..k {
-                            for o in 0..n {
-                                wt[i * n + o] = from_f32(bf[i * n + o]);
-                            }
+                    let mut wt = vec![0u16; k * n];
+                    for i in 0..k {
+                        for o in 0..n {
+                            wt[i * n + o] = from_f32(bf[i * n + o]);
                         }
-                        self.emit(
-                            LayerOp::Gemm {
-                                k,
-                                n,
-                                weight_t: wt,
-                                bias: None,
-                                alpha: 1.0,
-                                beta: 1.0,
-                            },
-                            vec![node.inputs[0].clone()],
-                            out0,
-                            vec![1, n],
-                        );
                     }
+                    self.emit(
+                        LayerOp::Gemm {
+                            k,
+                            n,
+                            weight_t: wt,
+                            bias: None,
+                            alpha: 1.0,
+                            beta: 1.0,
+                        },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        vec![1, n],
+                    );
                 } else if rb == 2
                     && (self.graph.initializers.contains_key(&node.inputs[1])
                         || self.fconsts.contains_key(&node.inputs[1]))
@@ -2974,7 +2976,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     None
                 };
-                if m == 1 && k.saturating_mul(n) > (1 << 20) {
+                if m == 1 {
                     let mut weight_t = vec![0u16; k * n];
                     for i in 0..k {
                         for o in 0..n {
@@ -3971,8 +3973,18 @@ impl Program {
                             k
                         )));
                     }
-                    let a16 = to_u16(&x.data);
-                    let mut out = gemm_f16(dev, 1, *n, *k, &a16, weight_t)?;
+                    let cached = generic_guard
+                        .as_ref()
+                        .and_then(|p| p.small_gems.get(layer_idx))
+                        .and_then(|g| g.as_ref());
+                    let mut out = if let Some(w) = cached {
+                        let mut o = vec![0f32; *n];
+                        cpu_kernels::matmul_f32_add(&x.data[..*k], w, &mut o, 1, *k, *n);
+                        o
+                    } else {
+                        let a16 = to_u16(&x.data);
+                        gemm_f16(dev, 1, *n, *k, &a16, weight_t)?
+                    };
                     for (o, v) in out.iter_mut().enumerate() {
                         let mut y = *v * *alpha;
                         if let Some(b) = bias {
