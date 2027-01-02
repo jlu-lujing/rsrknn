@@ -1522,10 +1522,21 @@ pub fn conv2d_f16(
     }
     // Grouped (non-depthwise) convs are executed as independent per-group
     // dense convs; the NPU weight/feature layout only models groups == 1 or
-    // full depthwise.
+    // full depthwise. Tiny grouped convs (e.g. transformer conv modules)
+    // are far cheaper on CPU than launching one NPU job per group.
     if s.groups > 1 && !s.is_depthwise() {
         let in_per = s.in_c / s.groups;
         let out_per = s.out_c / s.groups;
+        let macs = s
+            .out_c
+            .saturating_mul(in_per)
+            .saturating_mul(s.kh)
+            .saturating_mul(s.kw)
+            .saturating_mul(s.out_h())
+            .saturating_mul(s.out_w());
+        if macs <= 1 << 20 {
+            return Ok(conv2d_f16_cpu_stride(&s, input, weight));
+        }
         let out_h = s.out_h();
         let out_w = s.out_w();
         let out_plane = out_h * out_w;

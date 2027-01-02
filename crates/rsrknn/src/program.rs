@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::Arc;
 
 use crate::device::Device;
 use crate::half::{from_f32, to_f32};
@@ -147,6 +148,11 @@ pub enum CpuOp {
     },
     GatherDyn {
         axis: usize,
+    },
+    GatherConst {
+        axis: usize,
+        dims: Vec<usize>,
+        table: Arc<Vec<f32>>,
     },
     GatherElements {
         axis: usize,
@@ -821,6 +827,23 @@ impl<'a> Compiler<'a> {
                             dims.clone(),
                         );
                     }
+                } else if self.graph.initializers.contains_key(&node.inputs[0])
+                    || self.fconsts.contains_key(&node.inputs[0])
+                {
+                    let table = self.const_f32(&node.inputs[0])?;
+                    let data_dims = self.dims(&node.inputs[0])?;
+                    self.emit(
+                        LayerOp::Cpu {
+                            kind: CpuOp::GatherConst {
+                                axis,
+                                dims: data_dims,
+                                table: Arc::new(table),
+                            },
+                        },
+                        vec![node.inputs[1].clone()],
+                        out0.clone(),
+                        dims.clone(),
+                    );
                 } else {
                     self.emit(
                         LayerOp::Cpu { kind: CpuOp::GatherDyn { axis } },
@@ -1700,25 +1723,36 @@ impl<'a> Compiler<'a> {
                 out_dims.push(n);
                 if ra == 2 && rb == 2 && m == 1 {
                     let bf = self.const_f32(&node.inputs[1])?;
-                    let mut wt = vec![0u16; k * n];
-                    for i in 0..k {
-                        for o in 0..n {
-                            wt[i * n + o] = from_f32(bf[i * n + o]);
+                    if k.saturating_mul(n) <= (1 << 20) {
+                        self.emit(
+                            LayerOp::Cpu {
+                                kind: CpuOp::MatMulW { b: bf, k, n },
+                            },
+                            vec![node.inputs[0].clone()],
+                            out0,
+                            vec![1, n],
+                        );
+                    } else {
+                        let mut wt = vec![0u16; k * n];
+                        for i in 0..k {
+                            for o in 0..n {
+                                wt[i * n + o] = from_f32(bf[i * n + o]);
+                            }
                         }
+                        self.emit(
+                            LayerOp::Gemm {
+                                k,
+                                n,
+                                weight_t: wt,
+                                bias: None,
+                                alpha: 1.0,
+                                beta: 1.0,
+                            },
+                            vec![node.inputs[0].clone()],
+                            out0,
+                            vec![1, n],
+                        );
                     }
-                    self.emit(
-                        LayerOp::Gemm {
-                            k,
-                            n,
-                            weight_t: wt,
-                            bias: None,
-                            alpha: 1.0,
-                            beta: 1.0,
-                        },
-                        vec![node.inputs[0].clone()],
-                        out0,
-                        vec![1, n],
-                    );
                 } else if rb == 2
                     && (self.graph.initializers.contains_key(&node.inputs[1])
                         || self.fconsts.contains_key(&node.inputs[1]))
@@ -2847,7 +2881,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     None
                 };
-                if m == 1 {
+                if m == 1 && k.saturating_mul(n) > (1 << 20) {
                     let mut weight_t = vec![0u16; k * n];
                     for i in 0..k {
                         for o in 0..n {
@@ -3980,6 +4014,28 @@ impl Program {
                                 }
                                 let src = (o * axis_len + ii as usize) * inner;
                                 out.extend_from_slice(&x.data[src..src + inner]);
+                            }
+                        }
+                        out
+                    }
+                    CpuOp::GatherConst { axis, dims, table } => {
+                        let idx_t = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let axis_len = dims[*axis];
+                        let outer: usize = dims[..*axis].iter().product();
+                        let inner: usize = dims[*axis + 1..].iter().product();
+                        let idx_total = idx_t.data.len();
+                        let mut out = Vec::with_capacity(outer * idx_total * inner);
+                        for o in 0..outer {
+                            for &iv in &idx_t.data {
+                                let mut ii = iv.round() as i64;
+                                if ii < 0 {
+                                    ii += axis_len as i64;
+                                }
+                                if ii < 0 || ii >= axis_len as i64 {
+                                    return Err(err("Gather index out of range"));
+                                }
+                                let src = (o * axis_len + ii as usize) * inner;
+                                out.extend_from_slice(&table[src..src + inner]);
                             }
                         }
                         out
