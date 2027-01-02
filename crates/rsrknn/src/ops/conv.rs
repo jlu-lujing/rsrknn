@@ -2253,6 +2253,7 @@ fn clamp_f16(v: u16, clamp: Option<(f32, f32)>) -> u16 {
 #[inline(always)]
 /// f16 vector epilogue: add per-lane fp16 bias, clamp to [lo, hi] (fp16 bits).
 unsafe fn epilogue_u16_row_h(src: &[u16], dst: &mut [u16], bias_h: [u16; 8], lo_h: u16, hi_h: u16) {
+    unsafe {
     use std::arch::aarch64::uint64x2_t;
     let bvec: uint64x2_t = std::mem::transmute(bias_h);
     let lvec: uint64x2_t = std::mem::transmute([lo_h; 8]);
@@ -2275,12 +2276,14 @@ unsafe fn epilogue_u16_row_h(src: &[u16], dst: &mut [u16], bias_h: [u16; 8], lo_
         std::ptr::write_unaligned(dst.as_mut_ptr().add(i) as *mut uint64x2_t, out);
         i += 8;
     }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 /// Convert one row of NCHW fp32 RGB (3 planes) into interleaved fp16 pixels.
 unsafe fn store_rgb_f16_row(dst: *mut u16, r: *const f32, g: *const f32, b: *const f32, w: usize) {
+    unsafe {
     use std::arch::aarch64::float32x4_t;
     let mut x = 0usize;
     while x + 8 <= w {
@@ -2338,6 +2341,7 @@ unsafe fn store_rgb_f16_row(dst: *mut u16, r: *const f32, g: *const f32, b: *con
         *d.add(1) = half::from_f32(*g.add(x));
         *d.add(2) = half::from_f32(*b.add(x));
         x += 1;
+    }
     }
 }
 
