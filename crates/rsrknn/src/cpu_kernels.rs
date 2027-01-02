@@ -125,6 +125,8 @@ unsafe fn exp_vec(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::flo
     }
 }
 
+/// A&S 7.1.25 rational approximation (`(1 + poly(|x|))^-16`), max abs error
+/// about 2.6e-7 in f64 and ~2e-6 in f32, with no exp() call.
 pub(crate) fn erf_slice(x: &[f32]) -> Vec<f32> {
     let mut out = vec![0f32; x.len()];
     #[cfg(target_arch = "aarch64")]
@@ -135,21 +137,28 @@ pub(crate) fn erf_slice(x: &[f32]) -> Vec<f32> {
         let q = out.as_mut_ptr();
         let one = vdupq_n_f32(1.0);
         let sign_mask = vdupq_n_u32(0x8000_0000);
+        let c0 = vdupq_n_f32(0.000_043_063_8);
+        let c1 = vdupq_n_f32(0.000_276_567_2);
+        let c2 = vdupq_n_f32(0.000_152_014_3);
+        let c3 = vdupq_n_f32(0.009_270_527_2);
+        let c4 = vdupq_n_f32(0.042_282_012_3);
+        let c5 = vdupq_n_f32(0.070_523_078_4);
         let mut i = 0usize;
         while i + 4 <= n {
             let vx = vld1q_f32(p.add(i));
             let ax = vabsq_f32(vx);
             let sign = vandq_u32(vreinterpretq_u32_f32(vx), sign_mask);
-            let d = vfmaq_f32(one, ax, vdupq_n_f32(0.327_591_1));
-            let t = vdivq_f32(one, d);
-            let mut poly = vdupq_n_f32(1.061_405_4);
-            poly = vfmaq_f32(vdupq_n_f32(-1.453_152_1), poly, t);
-            poly = vfmaq_f32(vdupq_n_f32(1.421_413_7), poly, t);
-            poly = vfmaq_f32(vdupq_n_f32(-0.284_496_74), poly, t);
-            poly = vfmaq_f32(vdupq_n_f32(0.254_829_6), poly, t);
-            poly = vmulq_f32(poly, t);
-            let ex = exp_vec(vnegq_f32(vmulq_f32(ax, ax)));
-            let res = vsubq_f32(one, vmulq_f32(poly, ex));
+            let mut poly = vfmaq_f32(c1, c0, ax);
+            poly = vfmaq_f32(c2, poly, ax);
+            poly = vfmaq_f32(c3, poly, ax);
+            poly = vfmaq_f32(c4, poly, ax);
+            poly = vfmaq_f32(c5, poly, ax);
+            poly = vfmaq_f32(one, poly, ax);
+            let p2 = vmulq_f32(poly, poly);
+            let p4 = vmulq_f32(p2, p2);
+            let p8 = vmulq_f32(p4, p4);
+            let p16 = vmulq_f32(p8, p8);
+            let res = vsubq_f32(one, vdivq_f32(one, p16));
             let signed = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(res), sign));
             vst1q_f32(q.add(i), signed);
             i += 4;
@@ -169,13 +178,19 @@ pub(crate) fn erf_slice(x: &[f32]) -> Vec<f32> {
 #[inline(always)]
 fn erf_scalar(x: f32) -> f32 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
-    let poly = ((((1.061_405_4 * t - 1.453_152_1) * t + 1.421_413_7) * t - 0.284_496_74)
-        * t
-        + 0.254_829_6)
-        * t;
-    sign * (1.0 - poly * fast_exp(-ax * ax))
+    let t = x.abs();
+    let mut p = 0.000_043_063_8f32;
+    p = 0.000_276_567_2 + p * t;
+    p = 0.000_152_014_3 + p * t;
+    p = 0.009_270_527_2 + p * t;
+    p = 0.042_282_012_3 + p * t;
+    p = 0.070_523_078_4 + p * t;
+    p = 1.0 + p * t;
+    let p2 = p * p;
+    let p4 = p2 * p2;
+    let p8 = p4 * p4;
+    let p16 = p8 * p8;
+    sign * (1.0 - 1.0 / p16)
 }
 
 pub(crate) fn softmax_last(x: &[f32], rows: usize, n: usize) -> Vec<f32> {
@@ -183,30 +198,55 @@ pub(crate) fn softmax_last(x: &[f32], rows: usize, n: usize) -> Vec<f32> {
     if n == 0 {
         return out;
     }
-    for r in 0..rows {
-        let row = &x[r * n..(r + 1) * n];
-        let orow = &mut out[r * n..(r + 1) * n];
-        let mut m = f32::NEG_INFINITY;
-        for &v in row {
-            if v > m {
-                m = v;
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            use std::arch::aarch64::*;
-            let p = row.as_ptr();
-            let q = orow.as_mut_ptr();
-            let mv = vdupq_n_f32(m);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let xp = x.as_ptr();
+        let op = out.as_mut_ptr();
+        for r in 0..rows {
+            let p = xp.add(r * n);
+            let q = op.add(r * n);
+            let mut m0 = vdupq_n_f32(f32::NEG_INFINITY);
+            let mut m1 = m0;
+            let mut m2 = m0;
+            let mut m3 = m0;
             let mut i = 0usize;
-            let mut sacc = vdupq_n_f32(0.0);
+            while i + 16 <= n {
+                m0 = vmaxq_f32(m0, vld1q_f32(p.add(i)));
+                m1 = vmaxq_f32(m1, vld1q_f32(p.add(i + 4)));
+                m2 = vmaxq_f32(m2, vld1q_f32(p.add(i + 8)));
+                m3 = vmaxq_f32(m3, vld1q_f32(p.add(i + 12)));
+                i += 16;
+            }
+            while i + 4 <= n {
+                m0 = vmaxq_f32(m0, vld1q_f32(p.add(i)));
+                i += 4;
+            }
+            let mut m = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+            while i < n {
+                m = m.max(*p.add(i));
+                i += 1;
+            }
+            let mv = vdupq_n_f32(m);
+            let mut s0 = vdupq_n_f32(0.0);
+            let mut s1 = vdupq_n_f32(0.0);
+            i = 0;
+            while i + 8 <= n {
+                let e0 = exp_vec(vsubq_f32(vld1q_f32(p.add(i)), mv));
+                let e1 = exp_vec(vsubq_f32(vld1q_f32(p.add(i + 4)), mv));
+                vst1q_f32(q.add(i), e0);
+                vst1q_f32(q.add(i + 4), e1);
+                s0 = vaddq_f32(s0, e0);
+                s1 = vaddq_f32(s1, e1);
+                i += 8;
+            }
             while i + 4 <= n {
                 let e = exp_vec(vsubq_f32(vld1q_f32(p.add(i)), mv));
                 vst1q_f32(q.add(i), e);
-                sacc = vaddq_f32(sacc, e);
+                s0 = vaddq_f32(s0, e);
                 i += 4;
             }
-            let mut sum = vaddvq_f32(sacc);
+            let mut sum = vaddvq_f32(vaddq_f32(s0, s1));
             while i < n {
                 let e = fast_exp(*p.add(i) - m);
                 *q.add(i) = e;
@@ -216,6 +256,13 @@ pub(crate) fn softmax_last(x: &[f32], rows: usize, n: usize) -> Vec<f32> {
             let inv = 1.0 / sum;
             let iv = vdupq_n_f32(inv);
             let mut j = 0usize;
+            while j + 16 <= n {
+                vst1q_f32(q.add(j), vmulq_f32(vld1q_f32(q.add(j)), iv));
+                vst1q_f32(q.add(j + 4), vmulq_f32(vld1q_f32(q.add(j + 4)), iv));
+                vst1q_f32(q.add(j + 8), vmulq_f32(vld1q_f32(q.add(j + 8)), iv));
+                vst1q_f32(q.add(j + 12), vmulq_f32(vld1q_f32(q.add(j + 12)), iv));
+                j += 16;
+            }
             while j + 4 <= n {
                 vst1q_f32(q.add(j), vmulq_f32(vld1q_f32(q.add(j)), iv));
                 j += 4;
@@ -225,42 +272,48 @@ pub(crate) fn softmax_last(x: &[f32], rows: usize, n: usize) -> Vec<f32> {
                 j += 1;
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let mut sum = 0f32;
-            for (o, &v) in orow.iter_mut().zip(row.iter()) {
-                let e = fast_exp(v - m);
-                *o = e;
-                sum += e;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for r in 0..rows {
+        let row = &x[r * n..(r + 1) * n];
+        let orow = &mut out[r * n..(r + 1) * n];
+        let mut m = f32::NEG_INFINITY;
+        for &v in row {
+            if v > m {
+                m = v;
             }
-            let inv = 1.0 / sum;
-            for o in orow.iter_mut() {
-                *o *= inv;
-            }
+        }
+        let mut sum = 0f32;
+        for (o, &v) in orow.iter_mut().zip(row.iter()) {
+            let e = fast_exp(v - m);
+            *o = e;
+            sum += e;
+        }
+        let inv = 1.0 / sum;
+        for o in orow.iter_mut() {
+            *o *= inv;
         }
     }
     out
 }
 
-#[inline(always)]
-fn op8(op: BinOp, o: &mut [f32], a: &[f32], b: &[f32]) {
-    match op {
-        BinOp::Add => {
-            for i in 0..8 { o[i] = a[i] + b[i]; }
-        }
-        BinOp::Sub => {
-            for i in 0..8 { o[i] = a[i] - b[i]; }
-        }
-        BinOp::Mul => {
-            for i in 0..8 { o[i] = a[i] * b[i]; }
-        }
-        BinOp::Max => {
-            for i in 0..8 { o[i] = a[i].max(b[i]); }
-        }
-        BinOp::Div => {
-            for i in 0..8 { o[i] = a[i] / b[i]; }
-        }
-    }
+#[cfg(target_arch = "aarch64")]
+macro_rules! vbin {
+    (Add, $a:expr, $b:expr) => {
+        std::arch::aarch64::vaddq_f32($a, $b)
+    };
+    (Sub, $a:expr, $b:expr) => {
+        std::arch::aarch64::vsubq_f32($a, $b)
+    };
+    (Mul, $a:expr, $b:expr) => {
+        std::arch::aarch64::vmulq_f32($a, $b)
+    };
+    (Max, $a:expr, $b:expr) => {
+        std::arch::aarch64::vmaxq_f32($a, $b)
+    };
+    (Div, $a:expr, $b:expr) => {
+        std::arch::aarch64::vdivq_f32($a, $b)
+    };
 }
 
 pub(crate) fn binary_same(op: BinOp, a: &[f32], b: &[f32], o: &mut [f32]) {
@@ -272,78 +325,167 @@ pub(crate) fn binary_same(op: BinOp, a: &[f32], b: &[f32], o: &mut [f32]) {
         let ap = a.as_ptr();
         let bp = b.as_ptr();
         let op_ptr = o.as_mut_ptr();
-        let mut i = 0usize;
-        while i + 8 <= n {
-            let a0 = vld1q_f32(ap.add(i));
-            let a1 = vld1q_f32(ap.add(i + 4));
-            let b0 = vld1q_f32(bp.add(i));
-            let b1 = vld1q_f32(bp.add(i + 4));
-            let (r0, r1) = match op {
-                BinOp::Add => (vaddq_f32(a0, b0), vaddq_f32(a1, b1)),
-                BinOp::Sub => (vsubq_f32(a0, b0), vsubq_f32(a1, b1)),
-                BinOp::Mul => (vmulq_f32(a0, b0), vmulq_f32(a1, b1)),
-                BinOp::Max => (vmaxq_f32(a0, b0), vmaxq_f32(a1, b1)),
-                BinOp::Div => (vdivq_f32(a0, b0), vdivq_f32(a1, b1)),
-            };
-            vst1q_f32(op_ptr.add(i), r0);
-            vst1q_f32(op_ptr.add(i + 4), r1);
-            i += 8;
+        macro_rules! same_arm {
+            ($tag:ident) => {{
+                let mut i = 0usize;
+                while i + 16 <= n {
+                    let a0 = vld1q_f32(ap.add(i));
+                    let a1 = vld1q_f32(ap.add(i + 4));
+                    let a2 = vld1q_f32(ap.add(i + 8));
+                    let a3 = vld1q_f32(ap.add(i + 12));
+                    let b0 = vld1q_f32(bp.add(i));
+                    let b1 = vld1q_f32(bp.add(i + 4));
+                    let b2 = vld1q_f32(bp.add(i + 8));
+                    let b3 = vld1q_f32(bp.add(i + 12));
+                    vst1q_f32(op_ptr.add(i), vbin!($tag, a0, b0));
+                    vst1q_f32(op_ptr.add(i + 4), vbin!($tag, a1, b1));
+                    vst1q_f32(op_ptr.add(i + 8), vbin!($tag, a2, b2));
+                    vst1q_f32(op_ptr.add(i + 12), vbin!($tag, a3, b3));
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    vst1q_f32(
+                        op_ptr.add(i),
+                        vbin!($tag, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i))),
+                    );
+                    i += 4;
+                }
+                while i < n {
+                    *op_ptr.add(i) = scalar_bin(op, *ap.add(i), *bp.add(i));
+                    i += 1;
+                }
+            }};
         }
-        while i < n {
-            *op_ptr.add(i) = scalar_bin(op, *ap.add(i), *bp.add(i));
-            i += 1;
+        match op {
+            BinOp::Add => same_arm!(Add),
+            BinOp::Sub => same_arm!(Sub),
+            BinOp::Mul => same_arm!(Mul),
+            BinOp::Max => same_arm!(Max),
+            BinOp::Div => same_arm!(Div),
         }
         return;
     }
-    #[allow(unreachable_code)]
-    {
-        let mut i = 0usize;
-        while i + 8 <= n {
-            op8(op, &mut o[i..i + 8], &a[i..i + 8], &b[i..i + 8]);
-            i += 8;
+    #[cfg(not(target_arch = "aarch64"))]
+    match op {
+        BinOp::Add => {
+            for i in 0..n {
+                o[i] = a[i] + b[i];
+            }
         }
-        while i < n {
-            o[i] = scalar_bin(op, a[i], b[i]);
-            i += 1;
+        BinOp::Sub => {
+            for i in 0..n {
+                o[i] = a[i] - b[i];
+            }
+        }
+        BinOp::Mul => {
+            for i in 0..n {
+                o[i] = a[i] * b[i];
+            }
+        }
+        BinOp::Max => {
+            for i in 0..n {
+                o[i] = a[i].max(b[i]);
+            }
+        }
+        BinOp::Div => {
+            for i in 0..n {
+                o[i] = a[i] / b[i];
+            }
         }
     }
 }
 
 pub(crate) fn binary_scalar_right(op: BinOp, a: &[f32], s: f32, o: &mut [f32]) {
     let n = o.len();
-    let mut i = 0usize;
-    while i + 8 <= n {
-        match op {
-            BinOp::Add => for k in 0..8 { o[i + k] = a[i + k] + s; },
-            BinOp::Sub => for k in 0..8 { o[i + k] = a[i + k] - s; },
-            BinOp::Mul => for k in 0..8 { o[i + k] = a[i + k] * s; },
-            BinOp::Max => for k in 0..8 { o[i + k] = a[i + k].max(s); },
-            BinOp::Div => for k in 0..8 { o[i + k] = a[i + k] / s; },
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let ap = a.as_ptr();
+        let op_ptr = o.as_mut_ptr();
+        let sv = vdupq_n_f32(s);
+        macro_rules! sr_arm {
+            ($tag:ident) => {{
+                let mut i = 0usize;
+                while i + 16 <= n {
+                    let a0 = vld1q_f32(ap.add(i));
+                    let a1 = vld1q_f32(ap.add(i + 4));
+                    let a2 = vld1q_f32(ap.add(i + 8));
+                    let a3 = vld1q_f32(ap.add(i + 12));
+                    vst1q_f32(op_ptr.add(i), vbin!($tag, a0, sv));
+                    vst1q_f32(op_ptr.add(i + 4), vbin!($tag, a1, sv));
+                    vst1q_f32(op_ptr.add(i + 8), vbin!($tag, a2, sv));
+                    vst1q_f32(op_ptr.add(i + 12), vbin!($tag, a3, sv));
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    vst1q_f32(op_ptr.add(i), vbin!($tag, vld1q_f32(ap.add(i)), sv));
+                    i += 4;
+                }
+                while i < n {
+                    *op_ptr.add(i) = scalar_bin(op, *ap.add(i), s);
+                    i += 1;
+                }
+            }};
         }
-        i += 8;
+        match op {
+            BinOp::Add => sr_arm!(Add),
+            BinOp::Sub => sr_arm!(Sub),
+            BinOp::Mul => sr_arm!(Mul),
+            BinOp::Max => sr_arm!(Max),
+            BinOp::Div => sr_arm!(Div),
+        }
+        return;
     }
-    while i < n {
+    #[cfg(not(target_arch = "aarch64"))]
+    for i in 0..n {
         o[i] = scalar_bin(op, a[i], s);
-        i += 1;
     }
 }
 
 pub(crate) fn binary_scalar_left(op: BinOp, s: f32, b: &[f32], o: &mut [f32]) {
     let n = o.len();
-    let mut i = 0usize;
-    while i + 8 <= n {
-        match op {
-            BinOp::Add => for k in 0..8 { o[i + k] = s + b[i + k]; },
-            BinOp::Sub => for k in 0..8 { o[i + k] = s - b[i + k]; },
-            BinOp::Mul => for k in 0..8 { o[i + k] = s * b[i + k]; },
-            BinOp::Max => for k in 0..8 { o[i + k] = s.max(b[i + k]); },
-            BinOp::Div => for k in 0..8 { o[i + k] = s / b[i + k]; },
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let bp = b.as_ptr();
+        let op_ptr = o.as_mut_ptr();
+        let sv = vdupq_n_f32(s);
+        macro_rules! sl_arm {
+            ($tag:ident) => {{
+                let mut i = 0usize;
+                while i + 16 <= n {
+                    let b0 = vld1q_f32(bp.add(i));
+                    let b1 = vld1q_f32(bp.add(i + 4));
+                    let b2 = vld1q_f32(bp.add(i + 8));
+                    let b3 = vld1q_f32(bp.add(i + 12));
+                    vst1q_f32(op_ptr.add(i), vbin!($tag, sv, b0));
+                    vst1q_f32(op_ptr.add(i + 4), vbin!($tag, sv, b1));
+                    vst1q_f32(op_ptr.add(i + 8), vbin!($tag, sv, b2));
+                    vst1q_f32(op_ptr.add(i + 12), vbin!($tag, sv, b3));
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    vst1q_f32(op_ptr.add(i), vbin!($tag, sv, vld1q_f32(bp.add(i))));
+                    i += 4;
+                }
+                while i < n {
+                    *op_ptr.add(i) = scalar_bin(op, s, *bp.add(i));
+                    i += 1;
+                }
+            }};
         }
-        i += 8;
+        match op {
+            BinOp::Add => sl_arm!(Add),
+            BinOp::Sub => sl_arm!(Sub),
+            BinOp::Mul => sl_arm!(Mul),
+            BinOp::Max => sl_arm!(Max),
+            BinOp::Div => sl_arm!(Div),
+        }
+        return;
     }
-    while i < n {
+    #[cfg(not(target_arch = "aarch64"))]
+    for i in 0..n {
         o[i] = scalar_bin(op, s, b[i]);
-        i += 1;
     }
 }
 
@@ -457,14 +599,25 @@ pub(crate) fn binary_broadcast(
 }
 
 pub(crate) fn square_slice(x: &[f32]) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
         let n = x.len();
-        let mut out = vec![0f32; n];
         let p = x.as_ptr();
         let q = out.as_mut_ptr();
         let mut i = 0usize;
+        while i + 16 <= n {
+            let v0 = vld1q_f32(p.add(i));
+            let v1 = vld1q_f32(p.add(i + 4));
+            let v2 = vld1q_f32(p.add(i + 8));
+            let v3 = vld1q_f32(p.add(i + 12));
+            vst1q_f32(q.add(i), vmulq_f32(v0, v0));
+            vst1q_f32(q.add(i + 4), vmulq_f32(v1, v1));
+            vst1q_f32(q.add(i + 8), vmulq_f32(v2, v2));
+            vst1q_f32(q.add(i + 12), vmulq_f32(v3, v3));
+            i += 16;
+        }
         while i + 4 <= n {
             let v = vld1q_f32(p.add(i));
             vst1q_f32(q.add(i), vmulq_f32(v, v));
@@ -477,20 +630,69 @@ pub(crate) fn square_slice(x: &[f32]) -> Vec<f32> {
         return out;
     }
     #[allow(unreachable_code)]
-    x.iter().map(|&v| v * v).collect()
+    for (o, &v) in out.iter_mut().zip(x.iter()) {
+        *o = v * v;
+    }
+    out
 }
 
-pub(crate) fn clip_slice(x: &[f32], lo: f32, hi: f32) -> Vec<f32> {
+/// Elementwise square root.
+#[allow(dead_code)]
+pub(crate) fn sqrt_slice(x: &[f32]) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
         let n = x.len();
-        let mut out = vec![0f32; n];
+        let p = x.as_ptr();
+        let q = out.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            vst1q_f32(q.add(i), vsqrtq_f32(vld1q_f32(p.add(i))));
+            vst1q_f32(q.add(i + 4), vsqrtq_f32(vld1q_f32(p.add(i + 4))));
+            vst1q_f32(q.add(i + 8), vsqrtq_f32(vld1q_f32(p.add(i + 8))));
+            vst1q_f32(q.add(i + 12), vsqrtq_f32(vld1q_f32(p.add(i + 12))));
+            i += 16;
+        }
+        while i + 4 <= n {
+            vst1q_f32(q.add(i), vsqrtq_f32(vld1q_f32(p.add(i))));
+            i += 4;
+        }
+        while i < n {
+            *q.add(i) = (*p.add(i)).sqrt();
+            i += 1;
+        }
+        return out;
+    }
+    #[allow(unreachable_code)]
+    for (o, &v) in out.iter_mut().zip(x.iter()) {
+        *o = v.sqrt();
+    }
+    out
+}
+
+pub(crate) fn clip_slice(x: &[f32], lo: f32, hi: f32) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = x.len();
         let p = x.as_ptr();
         let q = out.as_mut_ptr();
         let lov = vdupq_n_f32(lo);
         let hiv = vdupq_n_f32(hi);
         let mut i = 0usize;
+        while i + 16 <= n {
+            let v0 = vminq_f32(vmaxq_f32(vld1q_f32(p.add(i)), lov), hiv);
+            let v1 = vminq_f32(vmaxq_f32(vld1q_f32(p.add(i + 4)), lov), hiv);
+            let v2 = vminq_f32(vmaxq_f32(vld1q_f32(p.add(i + 8)), lov), hiv);
+            let v3 = vminq_f32(vmaxq_f32(vld1q_f32(p.add(i + 12)), lov), hiv);
+            vst1q_f32(q.add(i), v0);
+            vst1q_f32(q.add(i + 4), v1);
+            vst1q_f32(q.add(i + 8), v2);
+            vst1q_f32(q.add(i + 12), v3);
+            i += 16;
+        }
         while i + 4 <= n {
             let v = vminq_f32(vmaxq_f32(vld1q_f32(p.add(i)), lov), hiv);
             vst1q_f32(q.add(i), v);
@@ -503,46 +705,96 @@ pub(crate) fn clip_slice(x: &[f32], lo: f32, hi: f32) -> Vec<f32> {
         return out;
     }
     #[allow(unreachable_code)]
-    x.iter().map(|&v| v.clamp(lo, hi)).collect()
+    for (o, &v) in out.iter_mut().zip(x.iter()) {
+        *o = v.clamp(lo, hi);
+    }
+    out
 }
 
 pub(crate) fn leaky_relu(x: &[f32], alpha: f32) -> Vec<f32> {
-    let mut out = vec![0f32; x.len()];
-    let mut i = 0usize;
     let n = x.len();
-    while i + 8 <= n {
-        for k in 0..8 {
-            let v = x[i + k];
-            out[i + k] = v.max(0.0) + alpha * v.min(0.0);
+    let mut out = vec![0f32; n];
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let p = x.as_ptr();
+        let q = out.as_mut_ptr();
+        let z = vdupq_n_f32(0.0);
+        let av = vdupq_n_f32(alpha);
+        macro_rules! lr {
+            ($v:expr) => {
+                vaddq_f32(vmaxq_f32($v, z), vmulq_f32(vminq_f32($v, z), av))
+            };
         }
-        i += 8;
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let v0 = vld1q_f32(p.add(i));
+            let v1 = vld1q_f32(p.add(i + 4));
+            let v2 = vld1q_f32(p.add(i + 8));
+            let v3 = vld1q_f32(p.add(i + 12));
+            vst1q_f32(q.add(i), lr!(v0));
+            vst1q_f32(q.add(i + 4), lr!(v1));
+            vst1q_f32(q.add(i + 8), lr!(v2));
+            vst1q_f32(q.add(i + 12), lr!(v3));
+            i += 16;
+        }
+        while i + 4 <= n {
+            let v = vld1q_f32(p.add(i));
+            vst1q_f32(q.add(i), lr!(v));
+            i += 4;
+        }
+        while i < n {
+            let v = *p.add(i);
+            *q.add(i) = v.max(0.0) + alpha * v.min(0.0);
+            i += 1;
+        }
     }
-    while i < n {
-        let v = x[i];
-        out[i] = v.max(0.0) + alpha * v.min(0.0);
-        i += 1;
+    #[cfg(not(target_arch = "aarch64"))]
+    for (o, &v) in out.iter_mut().zip(x.iter()) {
+        *o = v.max(0.0) + alpha * v.min(0.0);
     }
     out
 }
 
 pub(crate) fn leaky_relu_inplace(x: &mut [f32], alpha: f32) {
-    let mut i = 0usize;
     let n = x.len();
-    while i + 8 <= n {
-        for k in 0..8 {
-            let v = x[i + k];
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let p = x.as_mut_ptr();
+        let z = vdupq_n_f32(0.0);
+        let av = vdupq_n_f32(alpha);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let v0 = vld1q_f32(p.add(i));
+            let v1 = vld1q_f32(p.add(i + 4));
+            let v2 = vld1q_f32(p.add(i + 8));
+            let v3 = vld1q_f32(p.add(i + 12));
+            vst1q_f32(p.add(i), vbslq_f32(vcltq_f32(v0, z), vmulq_f32(v0, av), v0));
+            vst1q_f32(p.add(i + 4), vbslq_f32(vcltq_f32(v1, z), vmulq_f32(v1, av), v1));
+            vst1q_f32(p.add(i + 8), vbslq_f32(vcltq_f32(v2, z), vmulq_f32(v2, av), v2));
+            vst1q_f32(p.add(i + 12), vbslq_f32(vcltq_f32(v3, z), vmulq_f32(v3, av), v3));
+            i += 16;
+        }
+        while i + 4 <= n {
+            let v = vld1q_f32(p.add(i));
+            vst1q_f32(p.add(i), vbslq_f32(vcltq_f32(v, z), vmulq_f32(v, av), v));
+            i += 4;
+        }
+        while i < n {
+            let v = *p.add(i);
             if v < 0.0 {
-                x[i + k] = v * alpha;
+                *p.add(i) = v * alpha;
             }
+            i += 1;
         }
-        i += 8;
+        return;
     }
-    while i < n {
-        let v = x[i];
-        if v < 0.0 {
-            x[i] = v * alpha;
+    #[cfg(not(target_arch = "aarch64"))]
+    for v in x.iter_mut() {
+        if *v < 0.0 {
+            *v *= alpha;
         }
-        i += 1;
     }
 }
 
@@ -554,45 +806,390 @@ pub(crate) fn matmul_f32_add(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: u
     if m == 0 || n == 0 || k == 0 {
         return;
     }
-    if m <= 3 {
-        for r in 0..m {
-            let arow = &a[r * k..(r + 1) * k];
-            let crow = &mut c[r * n..(r + 1) * n];
-            #[cfg(target_arch = "aarch64")]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        matmul_f32_add_neon(a, b, c, m, k, n);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    matmul_f32_add_portable(a, b, c, m, k, n);
+}
+
+/// Batched contiguous `C[b] += A[b] (m x k) * B[b] (k x n)`.
+#[allow(dead_code)]
+pub(crate) fn matmul_f32_batched(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    batch: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    debug_assert_eq!(a.len(), batch * m * k);
+    debug_assert_eq!(b.len(), batch * k * n);
+    debug_assert_eq!(c.len(), batch * m * n);
+    if batch == 0 || m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    let aik = m * k;
+    let bkn = k * n;
+    let cmn = m * n;
+    if batch == 1 {
+        matmul_f32_add(a, b, c, m, k, n);
+        return;
+    }
+    for bi in 0..batch {
+        matmul_f32_add(
+            &a[bi * aik..(bi + 1) * aik],
+            &b[bi * bkn..(bi + 1) * bkn],
+            &mut c[bi * cmn..(bi + 1) * cmn],
+            m,
+            k,
+            n,
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+macro_rules! small_m_kernel {
+    ($name:ident, $mr:literal, $nv:literal) => {
+        unsafe fn $name(a: *const f32, b: *const f32, c: *mut f32, k: usize, n: usize) {
+            use std::arch::aarch64::*;
             unsafe {
-                use std::arch::aarch64::*;
-                let cp = crow.as_mut_ptr();
-                let bp = b.as_ptr();
-                for kk in 0..k {
-                    let av = vdupq_n_f32(arow[kk]);
-                    let bpk = bp.add(kk * n);
-                    let mut j = 0usize;
-                    while j + 8 <= n {
-                        let b0 = vld1q_f32(bpk.add(j));
-                        let b1 = vld1q_f32(bpk.add(j + 4));
-                        let c0 = vld1q_f32(cp.add(j));
-                        let c1 = vld1q_f32(cp.add(j + 4));
-                        vst1q_f32(cp.add(j), vfmaq_f32(c0, av, b0));
-                        vst1q_f32(cp.add(j + 4), vfmaq_f32(c1, av, b1));
-                        j += 8;
+                let nb = $nv * 4;
+                let mut j = 0usize;
+                while j + nb <= n {
+                    let mut acc = [[vdupq_n_f32(0.0); $nv]; $mr];
+                    for r in 0..$mr {
+                        for v in 0..$nv {
+                            acc[r][v] = vld1q_f32(c.add(r * n + j + v * 4));
+                        }
                     }
-                    while j < n {
-                        *cp.add(j) += arow[kk] * *bpk.add(j);
-                        j += 1;
+                    let mut kk = 0usize;
+                    while kk < k {
+                        let mut av = [0f32; $mr];
+                        for r in 0..$mr {
+                            av[r] = *a.add(r * k + kk);
+                        }
+                        let bp = b.add(kk * n + j);
+                        for v in 0..$nv {
+                            let bv = vld1q_f32(bp.add(v * 4));
+                            for r in 0..$mr {
+                                acc[r][v] = vfmaq_n_f32(acc[r][v], bv, av[r]);
+                            }
+                        }
+                        kk += 1;
                     }
+                    for r in 0..$mr {
+                        for v in 0..$nv {
+                            vst1q_f32(c.add(r * n + j + v * 4), acc[r][v]);
+                        }
+                    }
+                    j += nb;
                 }
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            for kk in 0..k {
-                let av = arow[kk];
-                let brow = &b[kk * n..(kk + 1) * n];
-                for (o, &bv) in crow.iter_mut().zip(brow.iter()) {
-                    *o += av * bv;
+                while j + 4 <= n {
+                    let mut lo = [vdupq_n_f32(0.0); $mr];
+                    let mut hi = [vdupq_n_f32(0.0); $mr];
+                    for r in 0..$mr {
+                        lo[r] = vld1q_f32(c.add(r * n + j));
+                    }
+                    let mut kk = 0usize;
+                    while kk + 2 <= k {
+                        let b0 = vld1q_f32(b.add(kk * n + j));
+                        let b1 = vld1q_f32(b.add((kk + 1) * n + j));
+                        for r in 0..$mr {
+                            lo[r] = vfmaq_n_f32(lo[r], b0, *a.add(r * k + kk));
+                            hi[r] = vfmaq_n_f32(hi[r], b1, *a.add(r * k + kk + 1));
+                        }
+                        kk += 2;
+                    }
+                    for r in 0..$mr {
+                        let mut acc = vaddq_f32(lo[r], hi[r]);
+                        if kk < k {
+                            let bv = vld1q_f32(b.add(kk * n + j));
+                            acc = vfmaq_n_f32(acc, bv, *a.add(r * k + kk));
+                        }
+                        vst1q_f32(c.add(r * n + j), acc);
+                    }
+                    j += 4;
+                }
+                while j < n {
+                    for r in 0..$mr {
+                        let mut s = *c.add(r * n + j);
+                        let mut kk = 0usize;
+                        while kk < k {
+                            s += *a.add(r * k + kk) * *b.add(kk * n + j);
+                            kk += 1;
+                        }
+                        *c.add(r * n + j) = s;
+                    }
+                    j += 1;
                 }
             }
         }
-        return;
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
+small_m_kernel!(gemm_small_m1, 1, 8);
+#[cfg(target_arch = "aarch64")]
+small_m_kernel!(gemm_small_m2, 2, 4);
+#[cfg(target_arch = "aarch64")]
+small_m_kernel!(gemm_small_m3, 3, 4);
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn gemm_tile_4x16(
+    ap: *const f32,
+    bp: *const f32,
+    cp: *mut f32,
+    k_stride: usize,
+    n: usize,
+    k0: usize,
+    k1: usize,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let cp0 = cp;
+        let cp1 = cp.add(n);
+        let cp2 = cp.add(2 * n);
+        let cp3 = cp.add(3 * n);
+        let mut c00 = vld1q_f32(cp0);
+        let mut c01 = vld1q_f32(cp0.add(4));
+        let mut c02 = vld1q_f32(cp0.add(8));
+        let mut c03 = vld1q_f32(cp0.add(12));
+        let mut c10 = vld1q_f32(cp1);
+        let mut c11 = vld1q_f32(cp1.add(4));
+        let mut c12 = vld1q_f32(cp1.add(8));
+        let mut c13 = vld1q_f32(cp1.add(12));
+        let mut c20 = vld1q_f32(cp2);
+        let mut c21 = vld1q_f32(cp2.add(4));
+        let mut c22 = vld1q_f32(cp2.add(8));
+        let mut c23 = vld1q_f32(cp2.add(12));
+        let mut c30 = vld1q_f32(cp3);
+        let mut c31 = vld1q_f32(cp3.add(4));
+        let mut c32 = vld1q_f32(cp3.add(8));
+        let mut c33 = vld1q_f32(cp3.add(12));
+        let mut kk = k0;
+        while kk < k1 {
+            let bpk = bp.add(kk * n);
+            let av0 = *ap.add(kk);
+            let av1 = *ap.add(k_stride + kk);
+            let av2 = *ap.add(2 * k_stride + kk);
+            let av3 = *ap.add(3 * k_stride + kk);
+            let b0 = vld1q_f32(bpk);
+            c00 = vfmaq_n_f32(c00, b0, av0);
+            c10 = vfmaq_n_f32(c10, b0, av1);
+            c20 = vfmaq_n_f32(c20, b0, av2);
+            c30 = vfmaq_n_f32(c30, b0, av3);
+            let b1 = vld1q_f32(bpk.add(4));
+            c01 = vfmaq_n_f32(c01, b1, av0);
+            c11 = vfmaq_n_f32(c11, b1, av1);
+            c21 = vfmaq_n_f32(c21, b1, av2);
+            c31 = vfmaq_n_f32(c31, b1, av3);
+            let b2 = vld1q_f32(bpk.add(8));
+            c02 = vfmaq_n_f32(c02, b2, av0);
+            c12 = vfmaq_n_f32(c12, b2, av1);
+            c22 = vfmaq_n_f32(c22, b2, av2);
+            c32 = vfmaq_n_f32(c32, b2, av3);
+            let b3 = vld1q_f32(bpk.add(12));
+            c03 = vfmaq_n_f32(c03, b3, av0);
+            c13 = vfmaq_n_f32(c13, b3, av1);
+            c23 = vfmaq_n_f32(c23, b3, av2);
+            c33 = vfmaq_n_f32(c33, b3, av3);
+            kk += 1;
+        }
+        vst1q_f32(cp0, c00);
+        vst1q_f32(cp0.add(4), c01);
+        vst1q_f32(cp0.add(8), c02);
+        vst1q_f32(cp0.add(12), c03);
+        vst1q_f32(cp1, c10);
+        vst1q_f32(cp1.add(4), c11);
+        vst1q_f32(cp1.add(8), c12);
+        vst1q_f32(cp1.add(12), c13);
+        vst1q_f32(cp2, c20);
+        vst1q_f32(cp2.add(4), c21);
+        vst1q_f32(cp2.add(8), c22);
+        vst1q_f32(cp2.add(12), c23);
+        vst1q_f32(cp3, c30);
+        vst1q_f32(cp3.add(4), c31);
+        vst1q_f32(cp3.add(8), c32);
+        vst1q_f32(cp3.add(12), c33);
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn gemm_tile_4x4(
+    ap: *const f32,
+    bp: *const f32,
+    cp: *mut f32,
+    k_stride: usize,
+    n: usize,
+    k0: usize,
+    k1: usize,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let cp0 = cp;
+        let cp1 = cp.add(n);
+        let cp2 = cp.add(2 * n);
+        let cp3 = cp.add(3 * n);
+        let mut c0 = vld1q_f32(cp0);
+        let mut c1 = vld1q_f32(cp1);
+        let mut c2 = vld1q_f32(cp2);
+        let mut c3 = vld1q_f32(cp3);
+        let mut kk = k0;
+        while kk < k1 {
+            let b0 = vld1q_f32(bp.add(kk * n));
+            c0 = vfmaq_n_f32(c0, b0, *ap.add(kk));
+            c1 = vfmaq_n_f32(c1, b0, *ap.add(k_stride + kk));
+            c2 = vfmaq_n_f32(c2, b0, *ap.add(2 * k_stride + kk));
+            c3 = vfmaq_n_f32(c3, b0, *ap.add(3 * k_stride + kk));
+            kk += 1;
+        }
+        vst1q_f32(cp0, c0);
+        vst1q_f32(cp1, c1);
+        vst1q_f32(cp2, c2);
+        vst1q_f32(cp3, c3);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn gemm_tile_4x_tail(
+    ap: *const f32,
+    bp: *const f32,
+    cp: *mut f32,
+    k_stride: usize,
+    n: usize,
+    k0: usize,
+    k1: usize,
+    cols: usize,
+) {
+    unsafe {
+        for t in 0..cols {
+            let mut s0 = *cp.add(t);
+            let mut s1 = *cp.add(n + t);
+            let mut s2 = *cp.add(2 * n + t);
+            let mut s3 = *cp.add(3 * n + t);
+            let mut kk = k0;
+            while kk < k1 {
+                let bv = *bp.add(kk * n + t);
+                s0 += *ap.add(kk) * bv;
+                s1 += *ap.add(k_stride + kk) * bv;
+                s2 += *ap.add(2 * k_stride + kk) * bv;
+                s3 += *ap.add(3 * k_stride + kk) * bv;
+                kk += 1;
+            }
+            *cp.add(t) = s0;
+            *cp.add(n + t) = s1;
+            *cp.add(2 * n + t) = s2;
+            *cp.add(3 * n + t) = s3;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn matmul_f32_add_neon(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    unsafe {
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let cp = c.as_mut_ptr();
+        let m4 = m & !3;
+        if m4 > 0 {
+            const MB: usize = 64;
+            const NB: usize = 64;
+            const KB: usize = 64;
+            let mut ic = 0usize;
+            while ic < m4 {
+                let i_end = (ic + MB).min(m4);
+                let mut jc0 = 0usize;
+                while jc0 < n {
+                    let j_end = (jc0 + NB).min(n);
+                    let mut pc = 0usize;
+                    while pc < k {
+                        let k_end = (pc + KB).min(k);
+                        let mut jc = jc0;
+                        while jc < j_end {
+                            let rem = j_end - jc;
+                            let mut i = ic;
+                            if rem >= 16 {
+                                while i < i_end {
+                                    gemm_tile_4x16(
+                                        ap.add(i * k),
+                                        bp.add(jc),
+                                        cp.add(i * n + jc),
+                                        k,
+                                        n,
+                                        pc,
+                                        k_end,
+                                    );
+                                    i += 4;
+                                }
+                                jc += 16;
+                            } else if rem >= 4 {
+                                while i < i_end {
+                                    gemm_tile_4x4(
+                                        ap.add(i * k),
+                                        bp.add(jc),
+                                        cp.add(i * n + jc),
+                                        k,
+                                        n,
+                                        pc,
+                                        k_end,
+                                    );
+                                    i += 4;
+                                }
+                                jc += 4;
+                            } else {
+                                while i < i_end {
+                                    gemm_tile_4x_tail(
+                                        ap.add(i * k),
+                                        bp.add(jc),
+                                        cp.add(i * n + jc),
+                                        k,
+                                        n,
+                                        pc,
+                                        k_end,
+                                        rem,
+                                    );
+                                    i += 4;
+                                }
+                                jc = j_end;
+                            }
+                        }
+                        pc = k_end;
+                    }
+                    jc0 = j_end;
+                }
+                ic = i_end;
+            }
+        }
+        let tail = m - m4;
+        if tail > 0 {
+            let ap = ap.add(m4 * k);
+            let cp = cp.add(m4 * n);
+            if tail == 1 {
+                gemm_small_m1(ap, bp, cp, k, n);
+            } else if tail == 2 {
+                gemm_small_m2(ap, bp, cp, k, n);
+            } else {
+                gemm_small_m3(ap, bp, cp, k, n);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn matmul_f32_add_portable(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     const MB: usize = 64;
     const NB: usize = 64;
     const KB: usize = 64;
@@ -605,153 +1202,16 @@ pub(crate) fn matmul_f32_add(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: u
             let mut pc = 0usize;
             while pc < k {
                 let k_end = (pc + KB).min(k);
-                let mut jc = jc0;
-                while jc < j_end {
-                    let cols = (j_end - jc).min(8);
-                    let mut i = ic;
-                    if cols == 8 {
-                        while i + 4 <= i_end {
-                            #[cfg(target_arch = "aarch64")]
-                            unsafe {
-                                use std::arch::aarch64::*;
-                                let cp0 = c.as_mut_ptr().add(i * n + jc);
-                                let cp1 = cp0.add(n);
-                                let cp2 = cp0.add(2 * n);
-                                let cp3 = cp0.add(3 * n);
-                                let mut c00 = vld1q_f32(cp0);
-                                let mut c01 = vld1q_f32(cp0.add(4));
-                                let mut c10 = vld1q_f32(cp1);
-                                let mut c11 = vld1q_f32(cp1.add(4));
-                                let mut c20 = vld1q_f32(cp2);
-                                let mut c21 = vld1q_f32(cp2.add(4));
-                                let mut c30 = vld1q_f32(cp3);
-                                let mut c31 = vld1q_f32(cp3.add(4));
-                                let ap = a.as_ptr();
-                                let bp = b.as_ptr();
-                                for kk in pc..k_end {
-                                    let bv = bp.add(kk * n + jc);
-                                    let b0 = vld1q_f32(bv);
-                                    let b1 = vld1q_f32(bv.add(4));
-                                    let av0 = *ap.add(i * k + kk);
-                                    let av1 = *ap.add((i + 1) * k + kk);
-                                    let av2 = *ap.add((i + 2) * k + kk);
-                                    let av3 = *ap.add((i + 3) * k + kk);
-                                    c00 = vfmaq_n_f32(c00, b0, av0);
-                                    c01 = vfmaq_n_f32(c01, b1, av0);
-                                    c10 = vfmaq_n_f32(c10, b0, av1);
-                                    c11 = vfmaq_n_f32(c11, b1, av1);
-                                    c20 = vfmaq_n_f32(c20, b0, av2);
-                                    c21 = vfmaq_n_f32(c21, b1, av2);
-                                    c30 = vfmaq_n_f32(c30, b0, av3);
-                                    c31 = vfmaq_n_f32(c31, b1, av3);
-                                }
-                                vst1q_f32(cp0, c00);
-                                vst1q_f32(cp0.add(4), c01);
-                                vst1q_f32(cp1, c10);
-                                vst1q_f32(cp1.add(4), c11);
-                                vst1q_f32(cp2, c20);
-                                vst1q_f32(cp2.add(4), c21);
-                                vst1q_f32(cp3, c30);
-                                vst1q_f32(cp3.add(4), c31);
-                            }
-                            #[cfg(not(target_arch = "aarch64"))]
-                            {
-                                let mut acc = [[0f32; 8]; 4];
-                                for r in 0..4 {
-                                    let row = &c[(i + r) * n + jc..(i + r) * n + jc + 8];
-                                    acc[r].copy_from_slice(row);
-                                }
-                                for kk in pc..k_end {
-                                    let bv = &b[kk * n + jc..kk * n + jc + 8];
-                                    let av0 = a[i * k + kk];
-                                    let av1 = a[(i + 1) * k + kk];
-                                    let av2 = a[(i + 2) * k + kk];
-                                    let av3 = a[(i + 3) * k + kk];
-                                    for t in 0..8 {
-                                        let bt = bv[t];
-                                        acc[0][t] += av0 * bt;
-                                        acc[1][t] += av1 * bt;
-                                        acc[2][t] += av2 * bt;
-                                        acc[3][t] += av3 * bt;
-                                    }
-                                }
-                                for r in 0..4 {
-                                    c[(i + r) * n + jc..(i + r) * n + jc + 8]
-                                        .copy_from_slice(&acc[r]);
-                                }
-                            }
-                            i += 4;
-                        }
-                    } else if cols >= 4 {
-                        while i + 4 <= i_end {
-                            #[cfg(target_arch = "aarch64")]
-                            unsafe {
-                                use std::arch::aarch64::*;
-                                let cp0 = c.as_mut_ptr().add(i * n + jc);
-                                let cp1 = cp0.add(n);
-                                let cp2 = cp0.add(2 * n);
-                                let cp3 = cp0.add(3 * n);
-                                let mut c00 = vld1q_f32(cp0);
-                                let mut c10 = vld1q_f32(cp1);
-                                let mut c20 = vld1q_f32(cp2);
-                                let mut c30 = vld1q_f32(cp3);
-                                let ap = a.as_ptr();
-                                let bp = b.as_ptr();
-                                for kk in pc..k_end {
-                                    let b0 = vld1q_f32(bp.add(kk * n + jc));
-                                    c00 = vfmaq_n_f32(c00, b0, *ap.add(i * k + kk));
-                                    c10 = vfmaq_n_f32(c10, b0, *ap.add((i + 1) * k + kk));
-                                    c20 = vfmaq_n_f32(c20, b0, *ap.add((i + 2) * k + kk));
-                                    c30 = vfmaq_n_f32(c30, b0, *ap.add((i + 3) * k + kk));
-                                }
-                                vst1q_f32(cp0, c00);
-                                vst1q_f32(cp1, c10);
-                                vst1q_f32(cp2, c20);
-                                vst1q_f32(cp3, c30);
-                            }
-                            #[cfg(not(target_arch = "aarch64"))]
-                            {
-                                for r in 0..4 {
-                                    for t in 0..4 {
-                                        let mut s = c[(i + r) * n + jc + t];
-                                        for kk in pc..k_end {
-                                            s += a[(i + r) * k + kk] * b[kk * n + jc + t];
-                                        }
-                                        c[(i + r) * n + jc + t] = s;
-                                    }
-                                }
-                            }
-                            if cols > 4 {
-                                for r in 0..4 {
-                                    let abase = (i + r) * k;
-                                    for kk in pc..k_end {
-                                        let av = a[abase + kk];
-                                        for t in 4..cols {
-                                            c[(i + r) * n + jc + t] += av * b[kk * n + jc + t];
-                                        }
-                                    }
-                                }
-                            }
-                            i += 4;
+                for i in ic..i_end {
+                    let abase = i * k;
+                    let cbase = i * n;
+                    for kk in pc..k_end {
+                        let av = a[abase + kk];
+                        let bbase = kk * n;
+                        for j in jc0..j_end {
+                            c[cbase + j] += av * b[bbase + j];
                         }
                     }
-                    while i < i_end {
-                        let mut acc = [0f32; 8];
-                        let row = &c[i * n + jc..i * n + jc + cols];
-                        acc[..cols].copy_from_slice(row);
-                        let abase = i * k;
-                        for kk in pc..k_end {
-                            let av = a[abase + kk];
-                            let bv = &b[kk * n + jc..kk * n + jc + cols];
-                            for t in 0..cols {
-                                acc[t] += av * bv[t];
-                            }
-                        }
-                        c[i * n + jc..i * n + jc + cols]
-                            .copy_from_slice(&acc[..cols]);
-                        i += 1;
-                    }
-                    jc += 8;
                 }
                 pc = k_end;
             }
@@ -952,7 +1412,14 @@ pub(crate) fn matmul_q8(
         let sa = if mx > 0.0 { mx / 127.0 } else { 0.0 };
         sas[r] = sa;
         if sa == 0.0 {
-            out[r * n..(r + 1) * n].fill(0.0);
+            let orow = &mut out[r * n..(r + 1) * n];
+            if bias.is_empty() {
+                orow.fill(0.0);
+            } else {
+                for (j, o) in orow.iter_mut().enumerate() {
+                    *o = bias.get(j).copied().unwrap_or(0.0);
+                }
+            }
             continue;
         }
         let inv = 1.0 / sa;
@@ -995,35 +1462,13 @@ pub(crate) fn matmul_q8(
         }
     }
     #[cfg(target_arch = "aarch64")]
-    if n >= 4 && std::arch::is_aarch64_feature_detected!("dotprod") {
-        let ng4 = n / 4;
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        let ng_full = n / 4;
+        let tail = n - ng_full * 4;
         unsafe {
-            q8_rows_dotprod(&arep, &sas, m, bq, scales, bias, &mut out, kg, ng4, n);
-        }
-        if ng4 * 4 < n {
-            for r in 0..m {
-                let sa = sas[r];
-                if sa == 0.0 {
-                    continue;
-                }
-                let abase = r * kg * 16;
-                for j in ng4 * 4..n {
-                    let jg = j / 4;
-                    let lane = j % 4;
-                    let mut acc = 0i32;
-                    for g in 0..kg {
-                        let b = (jg * kg + g) * 16 + lane * 4;
-                        for t in 0..4 {
-                            acc += bq[b + t] as i32 * arep[abase + g * 16 + t] as i32;
-                        }
-                    }
-                    let mut v = acc as f32 * (sa * scales[j]);
-                    if j < bias.len() {
-                        v += bias[j];
-                    }
-                    out[r * n + j] = v;
-                }
-            }
+            q8_rows_dotprod(
+                &arep, &sas, m, bq, scales, bias, &mut out, kg, ng_full, n, tail,
+            );
         }
         return out;
     }
@@ -1039,11 +1484,10 @@ pub(crate) fn matmul_q8(
             let mut acc = 0i32;
             for g in 0..kg {
                 let b = (jg * kg + g) * 16 + lane * 4;
+                // The last k-group and tail columns are zero-padded in both
+                // bq and arep, so the fixed 4-wide dot is always safe.
                 for t in 0..4 {
-                    if g * 4 + t < k {
-                        acc += bq[b + t] as i32
-                            * arep[base + g * 16 + t] as i32;
-                    }
+                    acc += bq[b + t] as i32 * arep[base + g * 16 + t] as i32;
                 }
             }
             let mut v = acc as f32 * (sa * scales[j]);
@@ -1054,6 +1498,24 @@ pub(crate) fn matmul_q8(
         }
     }
     out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn q8_bias4(bias: &[f32], j0: usize) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        if bias.len() >= j0 + 4 {
+            vld1q_f32(bias.as_ptr().add(j0))
+        } else if bias.len() > j0 {
+            let mut b = [0f32; 4];
+            let n = (bias.len() - j0).min(4);
+            b[..n].copy_from_slice(&bias[j0..j0 + n]);
+            vld1q_f32(b.as_ptr())
+        } else {
+            vdupq_n_f32(0.0)
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1069,6 +1531,7 @@ unsafe fn q8_rows_dotprod(
     kg: usize,
     ng: usize,
     n: usize,
+    tail: usize,
 ) {
     use std::arch::aarch64::*;
     unsafe {
@@ -1152,10 +1615,10 @@ unsafe fn q8_rows_dotprod(
             let sc1 = vld1q_f32(scales.as_ptr().add(j0 + 4));
             let sc2 = vld1q_f32(scales.as_ptr().add(j0 + 8));
             let sc3 = vld1q_f32(scales.as_ptr().add(j0 + 12));
-            let bv0 = if bias.len() > j0 { vld1q_f32(bias.as_ptr().add(j0)) } else { vdupq_n_f32(0.0) };
-            let bv1 = if bias.len() > j0 + 4 { vld1q_f32(bias.as_ptr().add(j0 + 4)) } else { vdupq_n_f32(0.0) };
-            let bv2 = if bias.len() > j0 + 8 { vld1q_f32(bias.as_ptr().add(j0 + 8)) } else { vdupq_n_f32(0.0) };
-            let bv3 = if bias.len() > j0 + 12 { vld1q_f32(bias.as_ptr().add(j0 + 12)) } else { vdupq_n_f32(0.0) };
+            let bv0 = q8_bias4(bias, j0);
+            let bv1 = q8_bias4(bias, j0 + 4);
+            let bv2 = q8_bias4(bias, j0 + 8);
+            let bv3 = q8_bias4(bias, j0 + 12);
             macro_rules! store_row4 {
                 ($b0:expr,$b1:expr,$b2:expr,$b3:expr,$r:expr,$sa:expr) => {{
                     let q = outp.add(($r) * n + j0);
@@ -1187,7 +1650,7 @@ unsafe fn q8_rows_dotprod(
             }
             let j0 = jg * 4;
             let sc0 = vld1q_f32(scales.as_ptr().add(j0));
-            let bv = if bias.len() > j0 { vld1q_f32(bias.as_ptr().add(j0)) } else { vdupq_n_f32(0.0) };
+            let bv = q8_bias4(bias, j0);
             macro_rules! store_row1 {
                 ($b0:expr, $r:expr, $sa:expr) => {{
                     let v = vaddq_f32(vmulq_f32(vcvtq_f32_s32($b0), vmulq_n_f32(sc0, $sa)), bv);
@@ -1199,6 +1662,43 @@ unsafe fn q8_rows_dotprod(
             store_row1!(a20, r0 + 2, s2);
             store_row1!(a30, r0 + 3, s3);
             jg += 1;
+        }
+        if tail > 0 {
+            let j0 = ng * 4;
+            let b0 = bq.as_ptr().add(ng * stride);
+            let mut a0 = vdupq_n_s32(0);
+            let mut a1 = vdupq_n_s32(0);
+            let mut a2 = vdupq_n_s32(0);
+            let mut a3 = vdupq_n_s32(0);
+            for g in 0..kg {
+                let off = g * 16;
+                let w0 = vld1q_s8(b0.add(off));
+                a0 = vdot_s8!(a0, w0, vld1q_s8(p0.add(off)));
+                a1 = vdot_s8!(a1, w0, vld1q_s8(p1.add(off)));
+                a2 = vdot_s8!(a2, w0, vld1q_s8(p2.add(off)));
+                a3 = vdot_s8!(a3, w0, vld1q_s8(p3.add(off)));
+            }
+            let sc = vld1q_f32(scales.as_ptr().add(j0));
+            let bv = q8_bias4(bias, j0);
+            let mut tmp = [0f32; 4];
+            macro_rules! store_tail4 {
+                ($acc:expr, $r:expr, $sa:expr) => {{
+                    vst1q_f32(
+                        tmp.as_mut_ptr(),
+                        vaddq_f32(vmulq_f32(vcvtq_f32_s32($acc), vmulq_n_f32(sc, $sa)), bv),
+                    );
+                    let q = outp.add(($r) * n + j0);
+                    let mut t = 0usize;
+                    while t < tail {
+                        *q.add(t) = tmp[t];
+                        t += 1;
+                    }
+                }};
+            }
+            store_tail4!(a0, r0, s0);
+            store_tail4!(a1, r0 + 1, s1);
+            store_tail4!(a2, r0 + 2, s2);
+            store_tail4!(a3, r0 + 3, s3);
         }
         r0 += 4;
     }
@@ -1230,10 +1730,10 @@ unsafe fn q8_rows_dotprod(
                 ($acc:expr, $off:expr) => {{
                     let jj = j0 + $off;
                     let sc = vld1q_f32(scales.as_ptr().add(jj));
-                    let mut v = vmulq_f32(vcvtq_f32_s32($acc), vmulq_n_f32(sc, sa));
-                    if bias.len() > jj {
-                        v = vaddq_f32(v, vld1q_f32(bias.as_ptr().add(jj)));
-                    }
+                    let v = vaddq_f32(
+                        vmulq_f32(vcvtq_f32_s32($acc), vmulq_n_f32(sc, sa)),
+                        q8_bias4(bias, jj),
+                    );
                     vst1q_f32(outp.add(jj), v);
                 }};
             }
@@ -1252,12 +1752,34 @@ unsafe fn q8_rows_dotprod(
             }
             let j0 = jg * 4;
             let sc = vld1q_f32(scales.as_ptr().add(j0));
-            let mut v = vmulq_f32(vcvtq_f32_s32(acc), vmulq_n_f32(sc, sa));
-            if bias.len() > j0 {
-                v = vaddq_f32(v, vld1q_f32(bias.as_ptr().add(j0)));
-            }
+            let v = vaddq_f32(
+                vmulq_f32(vcvtq_f32_s32(acc), vmulq_n_f32(sc, sa)),
+                q8_bias4(bias, j0),
+            );
             vst1q_f32(outp.add(j0), v);
             jg += 1;
+        }
+        if tail > 0 {
+            let j0 = ng * 4;
+            let mut acc = vdupq_n_s32(0);
+            let b0 = bq.as_ptr().add(ng * stride);
+            for g in 0..kg {
+                let off = g * 16;
+                acc = vdot_s8!(acc, vld1q_s8(b0.add(off)), vld1q_s8(pr.add(off)));
+            }
+            let sc = vld1q_f32(scales.as_ptr().add(j0));
+            let v = vaddq_f32(
+                vmulq_f32(vcvtq_f32_s32(acc), vmulq_n_f32(sc, sa)),
+                q8_bias4(bias, j0),
+            );
+            let mut tmp = [0f32; 4];
+            vst1q_f32(tmp.as_mut_ptr(), v);
+            let q = outp.add(j0);
+            let mut t = 0usize;
+            while t < tail {
+                *q.add(t) = tmp[t];
+                t += 1;
+            }
         }
         r0 += 1;
     }
@@ -1267,40 +1789,82 @@ unsafe fn q8_rows_dotprod(
 /// Last-axis contiguous reduction: mode 0=mean, 1=sum, 2=max, 3=l2.
 pub(crate) fn reduce_last(x: &[f32], outer: usize, n: usize, mode: u8) -> Vec<f32> {
     let mut out = vec![0f32; outer];
-    if n == 0 {
+    if n == 0 || outer == 0 {
         return out;
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
-        for o in 0..outer {
-            let row = x.as_ptr().add(o * n);
-            if mode == 2 {
-                let mut m = vdupq_n_f32(f32::NEG_INFINITY);
+        let xp = x.as_ptr();
+        if mode == 2 {
+            for o in 0..outer {
+                let row = xp.add(o * n);
+                let mut m0 = vdupq_n_f32(f32::NEG_INFINITY);
+                let mut m1 = m0;
+                let mut m2 = m0;
+                let mut m3 = m0;
                 let mut i = 0usize;
+                while i + 16 <= n {
+                    m0 = vmaxq_f32(m0, vld1q_f32(row.add(i)));
+                    m1 = vmaxq_f32(m1, vld1q_f32(row.add(i + 4)));
+                    m2 = vmaxq_f32(m2, vld1q_f32(row.add(i + 8)));
+                    m3 = vmaxq_f32(m3, vld1q_f32(row.add(i + 12)));
+                    i += 16;
+                }
                 while i + 4 <= n {
-                    m = vmaxq_f32(m, vld1q_f32(row.add(i)));
+                    m0 = vmaxq_f32(m0, vld1q_f32(row.add(i)));
                     i += 4;
                 }
-                let mut best = vmaxvq_f32(m);
+                let mut best = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
                 while i < n {
                     best = best.max(*row.add(i));
                     i += 1;
                 }
                 out[o] = best;
-            } else {
-                let mut acc = vdupq_n_f32(0.0);
+            }
+        } else {
+            let l2 = mode == 3;
+            for o in 0..outer {
+                let row = xp.add(o * n);
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = s0;
+                let mut s2 = s0;
+                let mut s3 = s0;
                 let mut i = 0usize;
-                while i + 4 <= n {
-                    let v = vld1q_f32(row.add(i));
-                    let v = if mode == 3 { vmulq_f32(v, v) } else { v };
-                    acc = vaddq_f32(acc, v);
-                    i += 4;
+                if l2 {
+                    while i + 16 <= n {
+                        let v0 = vld1q_f32(row.add(i));
+                        let v1 = vld1q_f32(row.add(i + 4));
+                        let v2 = vld1q_f32(row.add(i + 8));
+                        let v3 = vld1q_f32(row.add(i + 12));
+                        s0 = vfmaq_f32(s0, v0, v0);
+                        s1 = vfmaq_f32(s1, v1, v1);
+                        s2 = vfmaq_f32(s2, v2, v2);
+                        s3 = vfmaq_f32(s3, v3, v3);
+                        i += 16;
+                    }
+                    while i + 4 <= n {
+                        let v = vld1q_f32(row.add(i));
+                        s0 = vfmaq_f32(s0, v, v);
+                        i += 4;
+                    }
+                } else {
+                    while i + 16 <= n {
+                        s0 = vaddq_f32(s0, vld1q_f32(row.add(i)));
+                        s1 = vaddq_f32(s1, vld1q_f32(row.add(i + 4)));
+                        s2 = vaddq_f32(s2, vld1q_f32(row.add(i + 8)));
+                        s3 = vaddq_f32(s3, vld1q_f32(row.add(i + 12)));
+                        i += 16;
+                    }
+                    while i + 4 <= n {
+                        s0 = vaddq_f32(s0, vld1q_f32(row.add(i)));
+                        i += 4;
+                    }
                 }
-                let mut sum = vaddvq_f32(acc);
+                let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
                 while i < n {
                     let v = *row.add(i);
-                    sum += if mode == 3 { v * v } else { v };
+                    sum += if l2 { v * v } else { v };
                     i += 1;
                 }
                 out[o] = match mode {
@@ -1321,6 +1885,123 @@ pub(crate) fn reduce_last(x: &[f32], outer: usize, n: usize, mode: u8) -> Vec<f3
             2 => row.iter().copied().fold(f32::NEG_INFINITY, f32::max),
             _ => row.iter().map(|&v| v * v).sum::<f32>().sqrt(),
         };
+    }
+    out
+}
+
+/// Reduce middle axis of `[outer, n, inner]`: mode 0=mean, 1=sum, 2=max, 3=l2.
+/// The innermost dimension is contiguous, so reductions over `n` vectorize across
+/// `inner` without horizontal reductions.
+#[allow(dead_code)]
+pub(crate) fn reduce_axis(
+    x: &[f32],
+    outer: usize,
+    n: usize,
+    inner: usize,
+    mode: u8,
+) -> Vec<f32> {
+    if inner == 1 {
+        return reduce_last(x, outer, n, mode);
+    }
+    let mut out = vec![0f32; outer * inner];
+    if n == 0 || inner == 0 || outer == 0 {
+        return out;
+    }
+    debug_assert_eq!(x.len(), outer * n * inner);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let xp = x.as_ptr();
+        let op = out.as_mut_ptr();
+        for o in 0..outer {
+            let base = o * n * inner;
+            let obase = o * inner;
+            let mut i = 0usize;
+            if mode == 2 {
+                while i + 4 <= inner {
+                    let col = xp.add(base + i);
+                    let mut m = vld1q_f32(col);
+                    let mut j = 1usize;
+                    while j < n {
+                        m = vmaxq_f32(m, vld1q_f32(col.add(j * inner)));
+                        j += 1;
+                    }
+                    vst1q_f32(op.add(obase + i), m);
+                    i += 4;
+                }
+                while i < inner {
+                    let mut acc = f32::NEG_INFINITY;
+                    for j in 0..n {
+                        acc = acc.max(*xp.add(base + j * inner + i));
+                    }
+                    out[obase + i] = acc;
+                    i += 1;
+                }
+            } else if mode == 3 {
+                while i + 4 <= inner {
+                    let col = xp.add(base + i);
+                    let mut s = vdupq_n_f32(0.0);
+                    for j in 0..n {
+                        let v = vld1q_f32(col.add(j * inner));
+                        s = vfmaq_f32(s, v, v);
+                    }
+                    vst1q_f32(op.add(obase + i), vsqrtq_f32(s));
+                    i += 4;
+                }
+                while i < inner {
+                    let mut acc = 0f32;
+                    for j in 0..n {
+                        let v = *xp.add(base + j * inner + i);
+                        acc += v * v;
+                    }
+                    out[obase + i] = acc.sqrt();
+                    i += 1;
+                }
+            } else {
+                let scale = if mode == 0 { 1.0 / n as f32 } else { 1.0 };
+                while i + 4 <= inner {
+                    let col = xp.add(base + i);
+                    let mut s = vdupq_n_f32(0.0);
+                    for j in 0..n {
+                        s = vaddq_f32(s, vld1q_f32(col.add(j * inner)));
+                    }
+                    if mode == 0 {
+                        s = vmulq_n_f32(s, scale);
+                    }
+                    vst1q_f32(op.add(obase + i), s);
+                    i += 4;
+                }
+                while i < inner {
+                    let mut acc = 0f32;
+                    for j in 0..n {
+                        acc += *xp.add(base + j * inner + i);
+                    }
+                    out[obase + i] = if mode == 0 { acc / n as f32 } else { acc };
+                    i += 1;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for o in 0..outer {
+        let base = o * n * inner;
+        let obase = o * inner;
+        for i in 0..inner {
+            let mut acc = if mode == 2 { f32::NEG_INFINITY } else { 0.0 };
+            for j in 0..n {
+                let v = x[base + j * inner + i];
+                match mode {
+                    2 => acc = acc.max(v),
+                    3 => acc += v * v,
+                    _ => acc += v,
+                }
+            }
+            out[obase + i] = match mode {
+                0 => acc / n as f32,
+                3 => acc.sqrt(),
+                _ => acc,
+            };
+        }
     }
     out
 }
@@ -1353,14 +2034,168 @@ unsafe fn transpose4x4_f32(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
+unsafe fn transpose_2d_strided_neon(
+    sp: *const f32,
+    dp: *mut f32,
+    r: usize,
+    c: usize,
+    in_stride: usize,
+    out_stride: usize,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        const BLK: usize = 32;
+        if out_stride % 1024 == 0 {
+            // Destination rows alias the same L1 sets: walk output rows in
+            // the outer loop so each 64-byte line is completed before moving
+            // on, instead of thrashing partial lines across many rows.
+            let mut i0 = 0usize;
+            while i0 < r {
+                let imax = (i0 + BLK).min(r);
+                let mut j0 = 0usize;
+                while j0 < c {
+                    let jmax = (j0 + BLK).min(c);
+                    let i4end = i0 + (imax - i0) / 4 * 4;
+                    let j4end = j0 + (jmax - j0) / 4 * 4;
+                    let mut jb = j0;
+                    while jb < j4end {
+                        let mut ib = i0;
+                        while ib < i4end {
+                            let r0 = vld1q_f32(sp.add(ib * in_stride + jb));
+                            let r1 = vld1q_f32(sp.add((ib + 1) * in_stride + jb));
+                            let r2 = vld1q_f32(sp.add((ib + 2) * in_stride + jb));
+                            let r3 = vld1q_f32(sp.add((ib + 3) * in_stride + jb));
+                            let (o0, o1, o2, o3) = transpose4x4_f32(r0, r1, r2, r3);
+                            vst1q_f32(dp.add(jb * out_stride + ib), o0);
+                            vst1q_f32(dp.add((jb + 1) * out_stride + ib), o1);
+                            vst1q_f32(dp.add((jb + 2) * out_stride + ib), o2);
+                            vst1q_f32(dp.add((jb + 3) * out_stride + ib), o3);
+                            ib += 4;
+                        }
+                        for i in ib..imax {
+                            for j in jb..jb + 4 {
+                                *dp.add(j * out_stride + i) =
+                                    *sp.add(i * in_stride + j);
+                            }
+                        }
+                        jb += 4;
+                    }
+                    for j in j4end..jmax {
+                        for i in i0..imax {
+                            *dp.add(j * out_stride + i) = *sp.add(i * in_stride + j);
+                        }
+                    }
+                    j0 += BLK;
+                }
+                i0 += BLK;
+            }
+            return;
+        }
+        let mut i0 = 0usize;
+        while i0 < r {
+            let imax = (i0 + BLK).min(r);
+            let mut j0 = 0usize;
+            while j0 < c {
+                let jmax = (j0 + BLK).min(c);
+                let i4end = i0 + (imax - i0) / 4 * 4;
+                let j4end = j0 + (jmax - j0) / 4 * 4;
+                let mut ib = i0;
+                while ib < i4end {
+                    let mut jb = j0;
+                    while jb < j4end {
+                        let r0 = vld1q_f32(sp.add(ib * in_stride + jb));
+                        let r1 = vld1q_f32(sp.add((ib + 1) * in_stride + jb));
+                        let r2 = vld1q_f32(sp.add((ib + 2) * in_stride + jb));
+                        let r3 = vld1q_f32(sp.add((ib + 3) * in_stride + jb));
+                        let (o0, o1, o2, o3) = transpose4x4_f32(r0, r1, r2, r3);
+                        vst1q_f32(dp.add(jb * out_stride + ib), o0);
+                        vst1q_f32(dp.add((jb + 1) * out_stride + ib), o1);
+                        vst1q_f32(dp.add((jb + 2) * out_stride + ib), o2);
+                        vst1q_f32(dp.add((jb + 3) * out_stride + ib), o3);
+                        jb += 4;
+                    }
+                    for j in jb..jmax {
+                        for i in ib..ib + 4 {
+                            *dp.add(j * out_stride + i) = *sp.add(i * in_stride + j);
+                        }
+                    }
+                    ib += 4;
+                }
+                for i in i4end..imax {
+                    for j in j0..jmax {
+                        *dp.add(j * out_stride + i) = *sp.add(i * in_stride + j);
+                    }
+                }
+                j0 += BLK;
+            }
+            i0 += BLK;
+        }
+    }
+}
+
 /// Cache-blocked 2D transpose: src[r][c] -> dst[c][r].
 pub(crate) fn transpose_2d_tiled(src: &[f32], dst: &mut [f32], r: usize, c: usize) {
+    debug_assert_eq!(src.len(), r * c);
+    debug_assert_eq!(dst.len(), r * c);
+    if r == 0 || c == 0 {
+        return;
+    }
+    if r == 1 || c == 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr();
         const BLK: usize = 32;
+        if r % 1024 == 0 {
+            // Row stride of the destination aliases L1 sets; use the
+            // output-row orientation to finish full cache lines at a time.
+            let mut i0 = 0usize;
+            while i0 < r {
+                let imax = (i0 + BLK).min(r);
+                let mut j0 = 0usize;
+                while j0 < c {
+                    let jmax = (j0 + BLK).min(c);
+                    let i4end = i0 + (imax - i0) / 4 * 4;
+                    let j4end = j0 + (jmax - j0) / 4 * 4;
+                    let mut jb = j0;
+                    while jb < j4end {
+                        let mut ib = i0;
+                        while ib < i4end {
+                            let r0 = vld1q_f32(sp.add(ib * c + jb));
+                            let r1 = vld1q_f32(sp.add((ib + 1) * c + jb));
+                            let r2 = vld1q_f32(sp.add((ib + 2) * c + jb));
+                            let r3 = vld1q_f32(sp.add((ib + 3) * c + jb));
+                            let (o0, o1, o2, o3) = transpose4x4_f32(r0, r1, r2, r3);
+                            vst1q_f32(dp.add(jb * r + ib), o0);
+                            vst1q_f32(dp.add((jb + 1) * r + ib), o1);
+                            vst1q_f32(dp.add((jb + 2) * r + ib), o2);
+                            vst1q_f32(dp.add((jb + 3) * r + ib), o3);
+                            ib += 4;
+                        }
+                        for i in ib..imax {
+                            for j in jb..jb + 4 {
+                                *dp.add(j * r + i) = *sp.add(i * c + j);
+                            }
+                        }
+                        jb += 4;
+                    }
+                    for j in j4end..jmax {
+                        for i in i0..imax {
+                            *dp.add(j * r + i) = *sp.add(i * c + j);
+                        }
+                    }
+                    j0 += BLK;
+                }
+                i0 += BLK;
+            }
+            return;
+        }
         let mut i0 = 0usize;
         while i0 < r {
             let imax = (i0 + BLK).min(r);
@@ -1404,7 +2239,7 @@ pub(crate) fn transpose_2d_tiled(src: &[f32], dst: &mut [f32], r: usize, c: usiz
     }
     #[allow(unreachable_code)]
     {
-        const B: usize = 8;
+        const B: usize = 16;
         let mut i0 = 0usize;
         while i0 < r {
             let imax = (i0 + B).min(r);
@@ -1412,15 +2247,143 @@ pub(crate) fn transpose_2d_tiled(src: &[f32], dst: &mut [f32], r: usize, c: usiz
             while j0 < c {
                 let jmax = (j0 + B).min(c);
                 for j in j0..jmax {
-                    let sb = j;
                     let db = j * r + i0;
                     for i in i0..imax {
-                        dst[db + (i - i0)] = src[i * c + sb];
+                        dst[db + (i - i0)] = src[i * c + j];
                     }
                 }
                 j0 += B;
             }
             i0 += B;
+        }
+    }
+}
+
+/// Four-dimensional transpose with fast paths for the common layout perms:
+/// `[0,1,3,2]`, `[0,2,1,3]`, `[0,2,3,1]` and `[0,3,2,1]`.
+#[allow(dead_code)]
+pub(crate) fn transpose_4d(
+    src: &[f32],
+    dst: &mut [f32],
+    dims: &[usize; 4],
+    perm: &[usize; 4],
+) {
+    let [d0, d1, d2, d3] = *dims;
+    let total = d0 * d1 * d2 * d3;
+    debug_assert_eq!(src.len(), total);
+    debug_assert_eq!(dst.len(), total);
+    if total == 0 {
+        return;
+    }
+    if perm == &[0, 1, 2, 3] {
+        dst.copy_from_slice(src);
+        return;
+    }
+    if perm == &[0, 1, 3, 2] {
+        let outer = d0 * d1;
+        let rc = d2 * d3;
+        for o in 0..outer {
+            let base = o * rc;
+            transpose_2d_tiled(&src[base..base + rc], &mut dst[base..base + rc], d2, d3);
+        }
+        return;
+    }
+    if perm == &[0, 2, 1, 3] {
+        const IBLK: usize = 32;
+        for o in 0..d0 {
+            let sb0 = o * d1 * d2 * d3;
+            let db0 = o * d2 * d1 * d3;
+            let mut i0 = 0usize;
+            while i0 < d1 {
+                let imax = (i0 + IBLK).min(d1);
+                for j in 0..d2 {
+                    for i in i0..imax {
+                        let sb = sb0 + (i * d2 + j) * d3;
+                        let db = db0 + (j * d1 + i) * d3;
+                        dst[db..db + d3].copy_from_slice(&src[sb..sb + d3]);
+                    }
+                }
+                i0 = imax;
+            }
+        }
+        return;
+    }
+    if perm == &[0, 2, 3, 1] {
+        let cols = d2 * d3;
+        let rc = d1 * cols;
+        for o in 0..d0 {
+            let base = o * rc;
+            transpose_2d_tiled(
+                &src[base..base + rc],
+                &mut dst[base..base + rc],
+                d1,
+                cols,
+            );
+        }
+        return;
+    }
+    if perm == &[0, 3, 2, 1] {
+        let s_plane = d1 * d2 * d3;
+        for o in 0..d0 {
+            let sbase = o * s_plane;
+            let obase = o * s_plane;
+            for j in 0..d2 {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    transpose_2d_strided_neon(
+                        src.as_ptr().add(sbase + j * d3),
+                        dst.as_mut_ptr().add(obase + j * d1),
+                        d1,
+                        d3,
+                        d2 * d3,
+                        d2 * d1,
+                    );
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    const B: usize = 16;
+                    let mut i0 = 0usize;
+                    while i0 < d1 {
+                        let imax = (i0 + B).min(d1);
+                        let mut k0 = 0usize;
+                        while k0 < d3 {
+                            let kmax = (k0 + B).min(d3);
+                            for k in k0..kmax {
+                                for i in i0..imax {
+                                    let si = sbase + (i * d2 + j) * d3 + k;
+                                    let di = obase + (k * d2 + j) * d1 + i;
+                                    dst[di] = src[si];
+                                }
+                            }
+                            k0 = kmax;
+                        }
+                        i0 = imax;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let in_st = [d1 * d2 * d3, d2 * d3, d3, 1usize];
+    let out_dims = [dims[perm[0]], dims[perm[1]], dims[perm[2]], dims[perm[3]]];
+    let step = [
+        in_st[perm[0]],
+        in_st[perm[1]],
+        in_st[perm[2]],
+        in_st[perm[3]],
+    ];
+    let mut cnt = [0usize; 4];
+    let mut so = 0usize;
+    for o in 0..total {
+        dst[o] = src[so];
+        for d in (0..4).rev() {
+            cnt[d] += 1;
+            so += step[d];
+            if cnt[d] < out_dims[d] {
+                break;
+            }
+            cnt[d] = 0;
+            so -= out_dims[d] * step[d];
         }
     }
 }
@@ -2058,6 +3021,442 @@ mod tests {
             let s: f32 = y[r * 8..(r + 1) * 8].iter().sum();
             assert!((s - 1.0).abs() < 1e-5);
             assert!(y[r * 8..(r + 1) * 8].iter().all(|&v| v >= 0.0));
+        }
+    }
+
+    fn naive_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+        let mut out = vec![0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut s = 0f32;
+                for t in 0..k {
+                    s += a[i * k + t] * b[t * n + j];
+                }
+                out[i * n + j] = s;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn matmul_shapes_tails_and_batched() {
+        let cases = [
+            (1usize, 1usize, 1usize),
+            (1, 5, 7),
+            (2, 3, 9),
+            (3, 16, 17),
+            (4, 5, 4),
+            (4, 16, 16),
+            (5, 65, 17),
+            (7, 70, 67),
+            (8, 129, 130),
+            (9, 12, 63),
+            (12, 64, 64),
+            (12, 12, 64),
+            (16, 7, 15),
+            (4, 65, 3),
+            (5, 4, 33),
+        ];
+        for &(m, k, n) in &cases {
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+                .collect();
+            let b: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 53 % 97) as f32 - 48.0) / 48.0)
+                .collect();
+            let c0: Vec<f32> = (0..m * n)
+                .map(|i| ((i * 11 % 29) as f32 - 14.0) / 20.0)
+                .collect();
+            let mut c = c0.clone();
+            matmul_f32_add(&a, &b, &mut c, m, k, n);
+            let base = naive_matmul(&a, &b, m, k, n);
+            for idx in 0..m * n {
+                let want = c0[idx] + base[idx];
+                assert!(
+                    (c[idx] - want).abs() < 5e-4,
+                    "m={m} k={k} n={n} idx={idx}: {} vs {want}",
+                    c[idx]
+                );
+            }
+        }
+        // Batched contiguous path matches per-batch calls and add semantics.
+        for &batch in &[1usize, 3, 5] {
+            let (m, k, n) = (5usize, 7usize, 9usize);
+            let a: Vec<f32> = (0..batch * m * k)
+                .map(|i| ((i * 13 % 41) as f32 - 20.0) / 25.0)
+                .collect();
+            let b: Vec<f32> = (0..batch * k * n)
+                .map(|i| ((i * 17 % 43) as f32 - 21.0) / 24.0)
+                .collect();
+            let c0: Vec<f32> = (0..batch * m * n)
+                .map(|i| ((i * 7 % 19) as f32 - 9.0) / 30.0)
+                .collect();
+            let mut c = c0.clone();
+            matmul_f32_batched(&a, &b, &mut c, batch, m, k, n);
+            for bi in 0..batch {
+                let part = naive_matmul(
+                    &a[bi * m * k..(bi + 1) * m * k],
+                    &b[bi * k * n..(bi + 1) * k * n],
+                    m,
+                    k,
+                    n,
+                );
+                for idx in 0..m * n {
+                    let want = c0[bi * m * n + idx] + part[idx];
+                    assert!((c[bi * m * n + idx] - want).abs() < 2e-4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8_matmul_tails_and_bias() {
+        let cases = [
+            (1usize, 5usize, 1usize, 0usize),
+            (2, 8, 2, 2),
+            (3, 9, 3, 3),
+            (4, 16, 5, 5),
+            (5, 17, 7, 0),
+            (7, 70, 13, 13),
+            (8, 64, 130, 0),
+            (9, 129, 67, 67),
+            (6, 33, 131, 37),
+        ];
+        for &(m, k, n, blen) in &cases {
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 31 % 101) as f32 - 50.0) / 50.0 + 0.02)
+                .collect();
+            let w: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 17 % 97) as f32 - 48.0) / 24.0)
+                .collect();
+            let bias: Vec<f32> = (0..blen)
+                .map(|j| ((j * 13 % 17) as f32 - 8.0) / 10.0)
+                .collect();
+            let (bq, scales) = q8_pack_weight(&w, k, n);
+            let got = matmul_q8(&a, m, &bq, &scales, k, n, &bias);
+            let mut want = naive_matmul(&a, &w, m, k, n);
+            for r in 0..m {
+                for j in 0..n {
+                    if j < bias.len() {
+                        want[r * n + j] += bias[j];
+                    }
+                    let err = (got[r * n + j] - want[r * n + j]).abs();
+                    assert!(
+                        err < 1.5 + 0.03 * want[r * n + j].abs(),
+                        "q8 m={m} k={k} n={n} blen={blen} at {r},{j}: {err}"
+                    );
+                }
+            }
+        }
+        // All-zero input rows still receive the bias term.
+        let (m, k, n) = (5usize, 12usize, 13usize);
+        let mut a = vec![0.0f32; m * k];
+        for r in 1..m - 1 {
+            for i in 0..k {
+                a[r * k + i] = (((r * k + i) * 7 % 23) as f32 - 11.0) / 11.0;
+            }
+        }
+        let w: Vec<f32> = (0..k * n)
+            .map(|i| ((i * 19 % 31) as f32 - 15.0) / 15.0)
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|j| j as f32 * 0.25 - 1.0).collect();
+        let (bq, scales) = q8_pack_weight(&w, k, n);
+        let got = matmul_q8(&a, m, &bq, &scales, k, n, &bias);
+        for j in 0..n {
+            assert!((got[j] - bias[j]).abs() < 1e-6, "zero row bias at {j}");
+            assert!((got[(m - 1) * n + j] - bias[j]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn transpose_2d_and_rank4_match_naive() {
+        for &(r, c) in &[
+            (0usize, 0usize),
+            (0, 5),
+            (5, 0),
+            (1, 1),
+            (1, 7),
+            (7, 1),
+            (2, 3),
+            (31, 47),
+            (65, 33),
+            (128, 128),
+            (1024, 64),
+        ] {
+            let src: Vec<f32> = (0..r * c).map(|i| i as f32).collect();
+            let mut dst = vec![-1f32; r * c];
+            transpose_2d_tiled(&src, &mut dst, r, c);
+            for i in 0..r {
+                for j in 0..c {
+                    assert_eq!(dst[j * r + i], src[i * c + j], "2d {r}x{c}");
+                }
+            }
+        }
+        let mut perms = Vec::new();
+        for a in 0..4 {
+            for b in 0..4 {
+                if b == a {
+                    continue;
+                }
+                for c in 0..4 {
+                    if c == a || c == b {
+                        continue;
+                    }
+                    let d = 6 - a - b - c;
+                    perms.push([a, b, c, d]);
+                }
+            }
+        }
+        assert_eq!(perms.len(), 24);
+        for &dims in &[
+            [2usize, 3, 4, 5],
+            [1, 3, 4, 5],
+            [3, 1, 2, 4],
+            [2, 3, 1, 5],
+            [1, 2, 1, 3],
+            [0, 3, 4, 5],
+        ] {
+            let total: usize = dims.iter().product();
+            let src: Vec<f32> = (0..total).map(|i| i as f32 * 0.5).collect();
+            let in_st = [dims[1] * dims[2] * dims[3], dims[2] * dims[3], dims[3], 1];
+            for p in &perms {
+                let mut got = vec![-1f32; total];
+                transpose_4d(&src, &mut got, &dims, p);
+                let od = [dims[p[0]], dims[p[1]], dims[p[2]], dims[p[3]]];
+                for a0 in 0..od[0] {
+                    for a1 in 0..od[1] {
+                        for a2 in 0..od[2] {
+                            for a3 in 0..od[3] {
+                                let out_idx =
+                                    ((a0 * od[1] + a1) * od[2] + a2) * od[3] + a3;
+                                let coords = [[a0, a1, a2, a3], [a0, a1, a2, a3]];
+                                let mut ii = [0usize; 4];
+                                for k in 0..4 {
+                                    ii[p[k]] = coords[0][k];
+                                }
+                                let in_idx = ii[0] * in_st[0]
+                                    + ii[1] * in_st[1]
+                                    + ii[2] * in_st[2]
+                                    + ii[3] * in_st[3];
+                                assert_eq!(
+                                    got[out_idx], src[in_idx],
+                                    "perm {p:?} dims {dims:?} at {a0},{a1},{a2},{a3}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn naive_broadcast(
+        op: BinOp,
+        a: &[f32],
+        ad: &[usize],
+        b: &[f32],
+        bd: &[usize],
+    ) -> Vec<f32> {
+        let rank = ad.len().max(bd.len());
+        let mut ai = vec![1usize; rank];
+        let mut bi = vec![1usize; rank];
+        ai[rank - ad.len()..].copy_from_slice(ad);
+        bi[rank - bd.len()..].copy_from_slice(bd);
+        let od: Vec<usize> = (0..rank).map(|i| ai[i].max(bi[i])).collect();
+        let ast = broadcast_strides(ad, &od);
+        let bst = broadcast_strides(bd, &od);
+        let total: usize = od.iter().product();
+        let mut out = Vec::with_capacity(total);
+        for idx in 0..total {
+            let mut rem = idx;
+            let mut ao = 0usize;
+            let mut bo = 0usize;
+            for d in (0..rank).rev() {
+                let c = rem % od[d];
+                rem /= od[d];
+                ao += c * ast[d];
+                bo += c * bst[d];
+            }
+            out.push(scalar_bin(op, a[ao], b[bo]));
+        }
+        out
+    }
+
+    #[test]
+    fn elementwise_and_broadcast_tails() {
+        let lens = [0usize, 1, 3, 4, 5, 7, 15, 16, 17, 31, 63, 100];
+        for &n in &lens {
+            let a: Vec<f32> = (0..n)
+                .map(|i| ((i * 13 % 23) as f32 - 10.5) / 7.0)
+                .collect();
+            let b: Vec<f32> = (0..n)
+                .map(|i| ((i * 5 % 19) as f32 - 9.0) / 11.0 + 0.5)
+                .collect();
+            let ap: Vec<f32> = a.iter().map(|v| v.abs() + 0.01).collect();
+            for &op in &[
+                BinOp::Add,
+                BinOp::Sub,
+                BinOp::Mul,
+                BinOp::Max,
+                BinOp::Div,
+            ] {
+                let mut got = vec![0f32; n];
+                binary_same(op, &a, &b, &mut got);
+                for i in 0..n {
+                    let want = scalar_bin(op, a[i], b[i]);
+                    assert!((got[i] - want).abs() < 1e-6, "same n={n} i={i}");
+                }
+                let s = 1.5f32;
+                binary_scalar_right(op, &a, s, &mut got);
+                for i in 0..n {
+                    let want = scalar_bin(op, a[i], s);
+                    assert!((got[i] - want).abs() < 1e-6, "sr n={n} i={i}");
+                }
+                binary_scalar_left(op, s, &a, &mut got);
+                for i in 0..n {
+                    let want = scalar_bin(op, s, a[i]);
+                    assert!((got[i] - want).abs() < 1e-6, "sl n={n} i={i}");
+                }
+            }
+            let clipped = clip_slice(&a, -0.4, 0.6);
+            let sq = square_slice(&a);
+            let le = leaky_relu(&a, 0.2);
+            let mut le_ip = a.clone();
+            leaky_relu_inplace(&mut le_ip, 0.2);
+            let rt = sqrt_slice(&ap);
+            for i in 0..n {
+                assert!((clipped[i] - a[i].clamp(-0.4, 0.6)).abs() < 1e-6);
+                assert!((sq[i] - a[i] * a[i]).abs() < 1e-5);
+                let want_le = a[i].max(0.0) + 0.2 * a[i].min(0.0);
+                assert!((le[i] - want_le).abs() < 1e-6);
+                assert!((le_ip[i] - want_le).abs() < 1e-6);
+                assert!((rt[i] - ap[i].sqrt()).abs() < 1e-5);
+            }
+        }
+        // Unary activations at lengths hitting vector/tail boundaries.
+        for &n in &[0usize, 1, 3, 4, 5, 7, 15, 16, 17, 33, 129] {
+            let x: Vec<f32> = (0..n)
+                .map(|i| ((i * 11 % 31) as f32 - 15.0) * 0.3)
+                .collect();
+            let sig = sigmoid_slice(&x);
+            let ex = exp_slice(&x);
+            let ev = erf_slice(&x);
+            for i in 0..n {
+                let rs = 1.0 / (1.0 + (-x[i]).exp());
+                assert!((sig[i] - rs).abs() < 2e-6, "sigmoid tail {n} {i}");
+                let re = x[i].exp();
+                assert!(
+                    (ex[i] - re).abs() < 1e-5 * re.abs().max(1e-6),
+                    "exp tail {n} {i}"
+                );
+                assert!((ev[i] - erf_scalar(x[i])).abs() < 1e-5, "erf tail {n} {i}");
+            }
+        }
+        // Softmax tails and rows.
+        for &n in &[1usize, 3, 4, 7, 16, 17] {
+            let rows = 3usize;
+            let x: Vec<f32> = (0..rows * n)
+                .map(|i| ((i * 5 % 17) as f32 - 8.0) * 0.2)
+                .collect();
+            let y = softmax_last(&x, rows, n);
+            for r in 0..rows {
+                let m = x[r * n..(r + 1) * n]
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let mut denom = 0f32;
+                for j in 0..n {
+                    denom += (x[r * n + j] - m).exp();
+                }
+                for j in 0..n {
+                    let want = (x[r * n + j] - m).exp() / denom;
+                    assert!((y[r * n + j] - want).abs() < 1e-5);
+                }
+            }
+        }
+        // Broadcast shapes including scalar/vector and NCHW channel bias.
+        let ad = [2usize, 3, 4, 5];
+        let a_len: usize = ad.iter().product();
+        let a: Vec<f32> = (0..a_len)
+            .map(|i| ((i * 3 % 17) as f32 - 8.0) / 5.0)
+            .collect();
+        for &bd in &[[1usize, 3, 1, 5], [1, 1, 1, 1], [2, 3, 4, 5]] {
+            let b_len: usize = bd.iter().product();
+            let b: Vec<f32> = (0..b_len)
+                .map(|i| ((i * 7 % 13) as f32 - 6.0) / 4.0 + 0.25)
+                .collect();
+            for &op in &[BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Max] {
+                let got = binary_broadcast(op, &a, &ad, &b, &bd).unwrap();
+                let want = naive_broadcast(op, &a, &ad, &b, &bd);
+                for i in 0..a_len {
+                    assert!((got[i] - want[i]).abs() < 1e-6, "bcast {bd:?} i={i}");
+                }
+            }
+        }
+        let b_chan: Vec<f32> = (0..3).map(|i| i as f32 * 0.5).collect();
+        let got = binary_broadcast(BinOp::Add, &a, &ad, &b_chan, &[1, 3, 1, 1]).unwrap();
+        let want = naive_broadcast(BinOp::Add, &a, &ad, &b_chan, &[1, 3, 1, 1]);
+        for i in 0..a_len {
+            assert!((got[i] - want[i]).abs() < 1e-6);
+        }
+        assert!(binary_broadcast(BinOp::Add, &a, &[2, 3], &[1f32; 5], &[2, 4]).is_err());
+    }
+
+    #[test]
+    fn reductions_match_naive() {
+        for &(outer, n) in &[(1usize, 1usize), (3, 1), (2, 4), (3, 5), (4, 17), (2, 64)] {
+            let x: Vec<f32> = (0..outer * n)
+                .map(|i| ((i * 13 % 29) as f32 - 14.0) / 7.0)
+                .collect();
+            for mode in 0..=3u8 {
+                let got = reduce_last(&x, outer, n, mode);
+                for o in 0..outer {
+                    let row = &x[o * n..(o + 1) * n];
+                    let want = match mode {
+                        0 => row.iter().sum::<f32>() / n as f32,
+                        1 => row.iter().sum::<f32>(),
+                        2 => row.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                        _ => row.iter().map(|v| v * v).sum::<f32>().sqrt(),
+                    };
+                    assert!(
+                        (got[o] - want).abs() < 2e-4,
+                        "reduce last mode={mode} outer={outer} n={n} o={o}"
+                    );
+                }
+            }
+        }
+        for &(outer, n, inner) in &[
+            (1usize, 1usize, 1usize),
+            (2, 5, 7),
+            (3, 1, 4),
+            (2, 4, 1),
+            (2, 3, 17),
+            (1, 64, 3),
+        ] {
+            let x: Vec<f32> = (0..outer * n * inner)
+                .map(|i| ((i * 11 % 31) as f32 - 15.0) / 9.0)
+                .collect();
+            for mode in 0..=3u8 {
+                let got = reduce_axis(&x, outer, n, inner, mode);
+                assert_eq!(got.len(), outer * inner);
+                for o in 0..outer {
+                    for i in 0..inner {
+                        let values = (0..n).map(|j| x[(o * n + j) * inner + i]);
+                        let want = match mode {
+                            0 => values.clone().sum::<f32>() / n as f32,
+                            1 => values.clone().sum::<f32>(),
+                            2 => values
+                                .clone()
+                                .fold(f32::NEG_INFINITY, f32::max),
+                            _ => values.map(|v| v * v).sum::<f32>().sqrt(),
+                        };
+                        assert!(
+                            (got[o * inner + i] - want).abs() < 2e-4,
+                            "reduce axis mode={mode} {outer}x{n}x{inner}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
