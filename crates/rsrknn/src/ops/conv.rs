@@ -2473,6 +2473,33 @@ unsafe fn epilogue_u16_8h(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn leaky_u16x8(
+    raw: std::arch::aarch64::uint64x2_t,
+    av: std::arch::aarch64::uint64x2_t,
+    zv: std::arch::aarch64::uint64x2_t,
+) -> std::arch::aarch64::uint64x2_t {
+    use std::arch::aarch64::uint64x2_t;
+    let out: uint64x2_t;
+    unsafe {
+        std::arch::asm!(
+            ".arch_extension fp16",
+            "fmax {p:v}.8h, {x:v}.8h, {z:v}.8h",
+            "fmin {m:v}.8h, {x:v}.8h, {z:v}.8h",
+            "fmul {m:v}.8h, {m:v}.8h, {a:v}.8h",
+            "fadd {o:v}.8h, {p:v}.8h, {m:v}.8h",
+            x = in(vreg) raw,
+            a = in(vreg) av,
+            z = in(vreg) zv,
+            p = out(vreg) _,
+            m = out(vreg) _,
+            o = out(vreg) out,
+        );
+    }
+    out
+}
+
 fn epilogue_u16_slice(
     src: &[u16],
     dst: &mut [u16],
@@ -2490,25 +2517,31 @@ fn epilogue_u16_slice(
                 let ah = half::from_f32(alpha);
                 let av: uint64x2_t = std::mem::transmute([ah; 8]);
                 let zv: uint64x2_t = std::mem::transmute([0u16; 8]);
+                let sp = src.as_ptr();
+                let dp = dst.as_mut_ptr();
                 let mut i = 0usize;
+                while i + 32 <= n {
+                    let p = sp.add(i) as *const uint64x2_t;
+                    let q = dp.add(i) as *mut uint64x2_t;
+                    let r0 = std::ptr::read_unaligned(p);
+                    let r1 = std::ptr::read_unaligned(p.add(1));
+                    let r2 = std::ptr::read_unaligned(p.add(2));
+                    let r3 = std::ptr::read_unaligned(p.add(3));
+                    let o0 = leaky_u16x8(r0, av, zv);
+                    let o1 = leaky_u16x8(r1, av, zv);
+                    let o2 = leaky_u16x8(r2, av, zv);
+                    let o3 = leaky_u16x8(r3, av, zv);
+                    std::ptr::write_unaligned(q, o0);
+                    std::ptr::write_unaligned(q.add(1), o1);
+                    std::ptr::write_unaligned(q.add(2), o2);
+                    std::ptr::write_unaligned(q.add(3), o3);
+                    i += 32;
+                }
                 while i + 8 <= n {
                     let raw = std::ptr::read_unaligned(
                         src.as_ptr().add(i) as *const uint64x2_t
                     );
-                    let out: uint64x2_t;
-                    std::arch::asm!(
-                        ".arch_extension fp16",
-                        "fmax {p:v}.8h, {x:v}.8h, {z:v}.8h",
-                        "fmin {m:v}.8h, {x:v}.8h, {z:v}.8h",
-                        "fmul {m:v}.8h, {m:v}.8h, {a:v}.8h",
-                        "fadd {o:v}.8h, {p:v}.8h, {m:v}.8h",
-                        x = in(vreg) raw,
-                        a = in(vreg) av,
-                        z = in(vreg) zv,
-                        p = out(vreg) _,
-                        m = out(vreg) _,
-                        o = out(vreg) out,
-                    );
+                    let out = leaky_u16x8(raw, av, zv);
                     std::ptr::write_unaligned(
                         dst.as_mut_ptr().add(i) as *mut uint64x2_t,
                         out,
@@ -3367,8 +3400,9 @@ impl ConvModel {
     /// Submit this conv. `sync_out` controls whether the output buffer is
     /// cache-invalidated for CPU reads afterwards (skippable when the next
     /// consumer is another NPU task reading the buffer directly).
-    pub fn submit_with_sync(&self, dev: &Device, sync_out: bool) -> io::Result<()> {
-        super::ensure_family(dev, super::FAMILY_CNA)?;
+    /// Build a submit descriptor for this model (for normal and batched
+    /// multi-phase submissions).
+    pub fn make_submit(&self, block: bool) -> RknpuSubmit {
         let mut subcore = [
             RknpuSubcoreTask::default(),
             RknpuSubcoreTask::default(),
@@ -3393,8 +3427,12 @@ impl ConvModel {
             };
             1u32
         };
-        let mut submit = RknpuSubmit {
-            flags: RKNPU_JOB_PC | RKNPU_JOB_BLOCK,
+        let mut flags = RKNPU_JOB_PC | RKNPU_JOB_BLOCK;
+        if !block {
+            flags = RKNPU_JOB_PC | RKNPU_JOB_NONBLOCK;
+        }
+        RknpuSubmit {
+            flags,
             timeout: 6000,
             task_start: 0,
             task_number: self.n_tasks as u32,
@@ -3408,11 +3446,31 @@ impl ConvModel {
             core_mask,
             fence_fd: -1,
             subcore_task: subcore,
-        };
+        }
+    }
+
+    /// Invalidate CPU cache for the populated part of the output surface.
+    pub fn sync_out_range(&self) -> io::Result<()> {
+        if self.cacheable {
+            let bytes = self.out_c1
+                * self.out_ws
+                * self.out_c2
+                * if self.hw_out_fp16 { FP16_BYTES } else { FP32_BYTES };
+            self.out_buf.sync_from_device_range(0, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Submit this conv. `sync_out` controls whether the output buffer is
+    /// cache-invalidated for CPU reads afterwards (skippable when the next
+    /// consumer is another NPU task reading the buffer directly).
+    pub fn submit_with_sync(&self, dev: &Device, sync_out: bool) -> io::Result<()> {
+        super::ensure_family(dev, super::FAMILY_CNA)?;
+        let mut submit = self.make_submit(true);
         dev.submit(&mut submit)?;
         if sync_out && self.cacheable {
             let ts0 = std::time::Instant::now();
-            self.out_buf.sync_from_device()?;
+            self.sync_out_range()?;
             SUBMIT_SYNC_NS.fetch_add(
                 ts0.elapsed().as_nanos() as u64,
                 std::sync::atomic::Ordering::Relaxed,
@@ -4029,6 +4087,17 @@ impl ConvModel {
     }
 
     pub fn read_out_f32(&self) -> Vec<f32> {
+        self.read_out_f32_act(None, None)
+    }
+
+    /// Like [`read_out_f32`](Self::read_out_f32) but applies an optional
+    /// LeakyReLU slope or clamp while converting out of the native fp16
+    /// surface, avoiding a second f32 pass over the tensor.
+    pub fn read_out_f32_act(
+        &self,
+        leaky: Option<f32>,
+        clamp: Option<(f32, f32)>,
+    ) -> Vec<f32> {
         let raw = self.out_buf.as_slice();
         let plane = self.out_h * self.out_w;
         let c2 = self.out_c2;
@@ -4038,67 +4107,99 @@ impl ConvModel {
             out.set_len(self.out_c * plane);
         }
         let raw_ptr = raw.as_ptr();
-        const TILE: usize = 512;
-        const STR: usize = TILE + 8;
-        let mut tmp = vec![0f32; 8 * STR];
+        let out_ptr = out.as_mut_ptr();
         for c1 in 0..c1n {
             let lanes = c2.min(self.out_c - c1 * c2);
             let cbase = c1 * c2;
             let cstate = c1 * self.out_ws * c2;
-            let mut p0 = 0usize;
-            while p0 < plane {
-                let cnt = (plane - p0).min(TILE);
-                let mut lp = 0usize;
-                if self.hw_out_fp16 && lanes == 8 {
-                    #[cfg(target_arch = "aarch64")]
-                    unsafe {
-                        use std::arch::aarch64::*;
-                        while lp + 4 <= cnt {
-                            let row = (raw_ptr as *const u16)
-                                .add(cstate + (p0 + lp) * 8);
-                            let (l0, h0) = load_f16x8_as_f32x2(row);
-                            let (l1, h1) = load_f16x8_as_f32x2(row.add(8));
-                            let (l2, h2) = load_f16x8_as_f32x2(row.add(16));
-                            let (l3, h3) = load_f16x8_as_f32x2(row.add(24));
-                            let (c0, c1v, c2v, c3v) =
-                                transpose4x4_conv(l0, l1, l2, l3);
-                            let (c4, c5, c6, c7) =
-                                transpose4x4_conv(h0, h1, h2, h3);
-                            let tp = tmp.as_mut_ptr();
-                            vst1q_f32(tp.add(lp), c0);
-                            vst1q_f32(tp.add(STR + lp), c1v);
-                            vst1q_f32(tp.add(2 * STR + lp), c2v);
-                            vst1q_f32(tp.add(3 * STR + lp), c3v);
-                            vst1q_f32(tp.add(4 * STR + lp), c4);
-                            vst1q_f32(tp.add(5 * STR + lp), c5);
-                            vst1q_f32(tp.add(6 * STR + lp), c6);
-                            vst1q_f32(tp.add(7 * STR + lp), c7);
-                            lp += 4;
+            let mut p = 0usize;
+            if self.hw_out_fp16 && lanes == 8 {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    while p + 4 <= plane {
+                        let row = (raw_ptr as *const u16)
+                            .add(cstate + p * 8);
+                        let (mut l0, mut h0) = load_f16x8_as_f32x2(row);
+                        let (mut l1, mut h1) = load_f16x8_as_f32x2(row.add(8));
+                        let (mut l2, mut h2) = load_f16x8_as_f32x2(row.add(16));
+                        let (mut l3, mut h3) = load_f16x8_as_f32x2(row.add(24));
+                        if let Some(alpha) = leaky {
+                            let va = vdupq_n_f32(alpha);
+                            l0 = vmaxq_f32(l0, vmulq_f32(l0, va));
+                            h0 = vmaxq_f32(h0, vmulq_f32(h0, va));
+                            l1 = vmaxq_f32(l1, vmulq_f32(l1, va));
+                            h1 = vmaxq_f32(h1, vmulq_f32(h1, va));
+                            l2 = vmaxq_f32(l2, vmulq_f32(l2, va));
+                            h2 = vmaxq_f32(h2, vmulq_f32(h2, va));
+                            l3 = vmaxq_f32(l3, vmulq_f32(l3, va));
+                            h3 = vmaxq_f32(h3, vmulq_f32(h3, va));
+                        }
+                        if let Some((lo, hi)) = clamp {
+                            let vlo = vdupq_n_f32(lo);
+                            let vhi = vdupq_n_f32(hi);
+                            l0 = vminq_f32(vmaxq_f32(l0, vlo), vhi);
+                            h0 = vminq_f32(vmaxq_f32(h0, vlo), vhi);
+                            l1 = vminq_f32(vmaxq_f32(l1, vlo), vhi);
+                            h1 = vminq_f32(vmaxq_f32(h1, vlo), vhi);
+                            l2 = vminq_f32(vmaxq_f32(l2, vlo), vhi);
+                            h2 = vminq_f32(vmaxq_f32(h2, vlo), vhi);
+                            l3 = vminq_f32(vmaxq_f32(l3, vlo), vhi);
+                            h3 = vminq_f32(vmaxq_f32(h3, vlo), vhi);
+                        }
+                        let (c0, c1v, c2v, c3v) =
+                            transpose4x4_conv(l0, l1, l2, l3);
+                        let (c4, c5, c6, c7) =
+                            transpose4x4_conv(h0, h1, h2, h3);
+                        let dst = out_ptr.add(cbase * plane + p);
+                        vst1q_f32(dst, c0);
+                        vst1q_f32(dst.add(plane), c1v);
+                        vst1q_f32(dst.add(2 * plane), c2v);
+                        vst1q_f32(dst.add(3 * plane), c3v);
+                        vst1q_f32(dst.add(4 * plane), c4);
+                        vst1q_f32(dst.add(5 * plane), c5);
+                        vst1q_f32(dst.add(6 * plane), c6);
+                        vst1q_f32(dst.add(7 * plane), c7);
+                        p += 4;
+                    }
+                }
+            }
+            while p < plane {
+                let atom = cstate + p * c2;
+                if self.hw_out_fp16 {
+                    let src = unsafe { (raw_ptr as *const u16).add(atom) };
+                    for l in 0..lanes {
+                        let mut v = half::to_f32(unsafe { *src.add(l) });
+                        if let Some(alpha) = leaky {
+                            if v < 0.0 {
+                                v *= alpha;
+                            }
+                        }
+                        if let Some((lo, hi)) = clamp {
+                            v = v.clamp(lo, hi);
+                        }
+                        unsafe {
+                            *out_ptr.add((cbase + l) * plane + p) = v;
+                        }
+                    }
+                } else {
+                    let src = unsafe { (raw_ptr as *const u32).add(atom) };
+                    for l in 0..lanes {
+                        let mut v = f32::from_bits(unsafe { *src.add(l) });
+                        if let Some(alpha) = leaky {
+                            if v < 0.0 {
+                                v *= alpha;
+                            }
+                        }
+                        if let Some((lo, hi)) = clamp {
+                            v = v.clamp(lo, hi);
+                        }
+                        unsafe {
+                            *out_ptr.add((cbase + l) * plane + p) = v;
                         }
                     }
                 }
-                if lp < cnt {
-                    for local in lp..cnt {
-                        let atom = cstate + (p0 + local) * c2;
-                        if self.hw_out_fp16 {
-                            let src = unsafe { (raw_ptr as *const u16).add(atom) };
-                            for l in 0..lanes {
-                                tmp[l * STR + local] = half::to_f32(unsafe { *src.add(l) });
-                            }
-                        } else {
-                            let src = unsafe { (raw_ptr as *const u32).add(atom) };
-                            for l in 0..lanes {
-                                tmp[l * STR + local] =
-                                    f32::from_bits(unsafe { *src.add(l) });
-                            }
-                        }
-                    }
-                }
-                for l in 0..lanes {
-                    out[(cbase + l) * plane + p0..(cbase + l) * plane + p0 + cnt]
-                        .copy_from_slice(&tmp[l * STR..l * STR + cnt]);
-                }
-                p0 += cnt;
+                p += 1;
             }
         }
         out
