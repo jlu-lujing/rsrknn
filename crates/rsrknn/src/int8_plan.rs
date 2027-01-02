@@ -2589,21 +2589,34 @@ impl Int8Plan {
                     let preserve_order =
                         row_bands.is_some() || preserve_order_layers.contains(&li);
                     let ext_out = conv_ext_out.get(&li).copied();
-                    let model_res = ConvI8Model::new_with_plan_ext(
-                        dev, shape, &wq, &bias_q, q, Some(&w_scales),
-                        direct, nt_opt, single_sc, ew_add_opt, argb_ok, None, single_sc,
-                        row_bands.clone(), preserve_order, ext_out,
-                    )
-                    .or_else(|e| {
-                        if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
-                            eprintln!("model {out} fallback from argb/opt: {e}");
-                        }
+                    // Native ConvI8 has a single-output-channel corner case:
+                    // dense 2x3x3->1 convs (PP-LiteSeg's attention gates)
+                    // produce uncorrelated output (cos ~0.6). Route them
+                    // through the existing fp16 fallback instead.
+                    let single_out_channel =
+                        !shape.is_depthwise() && shape.out_c == 1 && in_native.is_some();
+                    let model_res = if single_out_channel {
+                        Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "out_c==1 dense conv uses fp16 fallback",
+                        ))
+                    } else {
                         ConvI8Model::new_with_plan_ext(
                             dev, shape, &wq, &bias_q, q, Some(&w_scales),
-                            direct, nt_opt, single_sc, ew_add_opt, false, None, false,
-                            None, false, ext_out,
+                            direct, nt_opt, single_sc, ew_add_opt, argb_ok, None, single_sc,
+                            row_bands.clone(), preserve_order, ext_out,
                         )
-                    });
+                        .or_else(|e| {
+                            if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                                eprintln!("model {out} fallback from argb/opt: {e}");
+                            }
+                            ConvI8Model::new_with_plan_ext(
+                                dev, shape, &wq, &bias_q, q, Some(&w_scales),
+                                direct, nt_opt, single_sc, ew_add_opt, false, None, false,
+                                None, false, ext_out,
+                            )
+                        })
+                    };
                     let model = match model_res {
                         Ok(m) => m,
                         Err(e) => {
