@@ -3279,7 +3279,7 @@ pub(crate) fn avgpool_f32(
                 unsafe {
                     use std::arch::aarch64::*;
                     let outp = out.as_mut_ptr().add((ch * oh + oy) * ow);
-                    std::ptr::write_bytes(outp, 0u8, ow * 4);
+                    std::ptr::write_bytes(outp, 0u8, ow);
                     let mut yc = 0f32;
                     for ky in 0..3 {
                         let iy = (oy * 2) as isize + ky as isize - 1;
