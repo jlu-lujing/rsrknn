@@ -2363,6 +2363,8 @@ unsafe fn epilogue_u16_8h(
     hi: f32,
     am1: f32,
 ) {
+    unsafe {
+
     use std::arch::aarch64::{float32x4_t, uint64x2_t};
     let raw = std::ptr::read_unaligned(src as *const uint64x2_t);
     let blo: float32x4_t = std::mem::transmute(b_lo);
@@ -2401,6 +2403,7 @@ unsafe fn epilogue_u16_8h(
         o = out(vreg) out,
     );
     std::ptr::write_unaligned(dst as *mut uint64x2_t, out);
+    }
 }
 
 fn epilogue_u16_slice(

@@ -1355,39 +1355,50 @@ unsafe fn transpose4x4_f32(
 
 /// Cache-blocked 2D transpose: src[r][c] -> dst[c][r].
 pub(crate) fn transpose_2d_tiled(src: &[f32], dst: &mut [f32], r: usize, c: usize) {
-    let r4 = r / 4 * 4;
-    let c4 = c / 4 * 4;
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr();
+        const BLK: usize = 32;
         let mut i0 = 0usize;
-        while i0 < r4 {
+        while i0 < r {
+            let imax = (i0 + BLK).min(r);
             let mut j0 = 0usize;
-            while j0 < c4 {
-                let r0 = vld1q_f32(sp.add(i0 * c + j0));
-                let r1 = vld1q_f32(sp.add((i0 + 1) * c + j0));
-                let r2 = vld1q_f32(sp.add((i0 + 2) * c + j0));
-                let r3 = vld1q_f32(sp.add((i0 + 3) * c + j0));
-                let (o0, o1, o2, o3) = transpose4x4_f32(r0, r1, r2, r3);
-                vst1q_f32(dp.add(j0 * r + i0), o0);
-                vst1q_f32(dp.add((j0 + 1) * r + i0), o1);
-                vst1q_f32(dp.add((j0 + 2) * r + i0), o2);
-                vst1q_f32(dp.add((j0 + 3) * r + i0), o3);
-                j0 += 4;
-            }
-            for j in c4..c {
-                for i in i0..i0 + 4 {
-                    *dp.add(j * r + i) = *sp.add(i * c + j);
+            while j0 < c {
+                let jmax = (j0 + BLK).min(c);
+                let i4end = i0 + (imax - i0) / 4 * 4;
+                let j4end = j0 + (jmax - j0) / 4 * 4;
+                let mut ib = i0;
+                while ib < i4end {
+                    let mut jb = j0;
+                    while jb < j4end {
+                        let r0 = vld1q_f32(sp.add(ib * c + jb));
+                        let r1 = vld1q_f32(sp.add((ib + 1) * c + jb));
+                        let r2 = vld1q_f32(sp.add((ib + 2) * c + jb));
+                        let r3 = vld1q_f32(sp.add((ib + 3) * c + jb));
+                        let (o0, o1, o2, o3) = transpose4x4_f32(r0, r1, r2, r3);
+                        vst1q_f32(dp.add(jb * r + ib), o0);
+                        vst1q_f32(dp.add((jb + 1) * r + ib), o1);
+                        vst1q_f32(dp.add((jb + 2) * r + ib), o2);
+                        vst1q_f32(dp.add((jb + 3) * r + ib), o3);
+                        jb += 4;
+                    }
+                    for j in jb..jmax {
+                        for i in ib..ib + 4 {
+                            *dp.add(j * r + i) = *sp.add(i * c + j);
+                        }
+                    }
+                    ib += 4;
                 }
+                for i in i4end..imax {
+                    for j in j0..jmax {
+                        *dp.add(j * r + i) = *sp.add(i * c + j);
+                    }
+                }
+                j0 += BLK;
             }
-            i0 += 4;
-        }
-        for i in r4..r {
-            for j in 0..c {
-                *dp.add(j * r + i) = *sp.add(i * c + j);
-            }
+            i0 += BLK;
         }
         return;
     }

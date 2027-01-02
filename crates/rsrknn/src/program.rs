@@ -587,7 +587,11 @@ impl GenericPlan {
                     return None;
                 }
                 let mac = m.saturating_mul(*k).saturating_mul(*n);
-                if mac < 50_000_000 {
+                let min_mac: usize = std::env::var("RSRCNN_NPU_MM_MIN_MAC")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(50_000_000);
+                if mac < min_mac {
                     return None;
                 }
                 let _ = bias;
@@ -6051,14 +6055,21 @@ impl Program {
                             let (d0, d1, d2, d3) =
                                 (x.dims[0], x.dims[1], x.dims[2], x.dims[3]);
                             let mut out = vec![0f32; total];
+                            const IBLK: usize = 32;
                             for o in 0..d0 {
-                                for j in 0..d2 {
-                                    for i in 0..d1 {
-                                        let sb = ((o * d1 + i) * d2 + j) * d3;
-                                        let db = ((o * d2 + j) * d1 + i) * d3;
-                                        out[db..db + d3]
-                                            .copy_from_slice(&x.data[sb..sb + d3]);
+                                let base = o * d1 * d2 * d3;
+                                let mut i0 = 0usize;
+                                while i0 < d1 {
+                                    let imax = (i0 + IBLK).min(d1);
+                                    for j in 0..d2 {
+                                        for i in i0..imax {
+                                            let sb = base + (i * d2 + j) * d3;
+                                            let db = base + (j * d1 + i) * d3;
+                                            out[db..db + d3]
+                                                .copy_from_slice(&x.data[sb..sb + d3]);
+                                        }
                                     }
+                                    i0 = imax;
                                 }
                             }
                             return Ok(out);
