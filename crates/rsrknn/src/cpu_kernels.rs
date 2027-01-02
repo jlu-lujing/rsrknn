@@ -525,6 +525,27 @@ pub(crate) fn leaky_relu(x: &[f32], alpha: f32) -> Vec<f32> {
     out
 }
 
+pub(crate) fn leaky_relu_inplace(x: &mut [f32], alpha: f32) {
+    let mut i = 0usize;
+    let n = x.len();
+    while i + 8 <= n {
+        for k in 0..8 {
+            let v = x[i + k];
+            if v < 0.0 {
+                x[i + k] = v * alpha;
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        let v = x[i];
+        if v < 0.0 {
+            x[i] = v * alpha;
+        }
+        i += 1;
+    }
+}
+
 /// Add `A (m x k) * B (k x n)` into `C (m x n)`.
 pub(crate) fn matmul_f32_add(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     debug_assert_eq!(a.len(), m * k);
@@ -1616,6 +1637,121 @@ pub(crate) fn cos_slice(x: &[f32]) -> Vec<f32> {
     #[cfg(not(target_arch = "aarch64"))]
     for (o, &v) in out.iter_mut().zip(x.iter()) {
         *o = v.cos();
+    }
+    out
+}
+
+/// CPU MaxPool (NCHW, N=1) using separable horizontal/vertical passes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maxpool_f32(
+    x: &[f32],
+    c: usize,
+    h: usize,
+    w: usize,
+    oh: usize,
+    ow: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    pt: usize,
+    pl: usize,
+) -> Vec<f32> {
+    let mut out = vec![f32::NEG_INFINITY; c * oh * ow];
+    let mut hbuf = vec![f32::NEG_INFINITY; h * ow];
+    for ch in 0..c {
+        for y in 0..h {
+            let row = &x[(ch * h + y) * w..(ch * h + y + 1) * w];
+            let hrow = &mut hbuf[y * ow..(y + 1) * ow];
+            for ox in 0..ow {
+                let ix0 = ox as isize * sw as isize - pl as isize;
+                let klo = (-ix0).max(0) as usize;
+                let khi = (w as isize - ix0).clamp(0, kw as isize) as usize;
+                let mut m = f32::NEG_INFINITY;
+                for k in klo..khi {
+                    let v = row[(ix0 as usize) + k];
+                    if v > m {
+                        m = v;
+                    }
+                }
+                hrow[ox] = m;
+            }
+        }
+        for oy in 0..oh {
+            let outrow = &mut out[(ch * oh + oy) * ow..(ch * oh + oy + 1) * ow];
+            let iy0 = oy as isize * sh as isize - pt as isize;
+            let klo = (-iy0).max(0) as usize;
+            let khi = (h as isize - iy0).clamp(0, kh as isize) as usize;
+            for ky in klo..khi {
+                let hrow = &hbuf[((iy0 as usize) + ky) * ow..((iy0 as usize) + ky + 1) * ow];
+                for ox in 0..ow {
+                    if hrow[ox] > outrow[ox] {
+                        outrow[ox] = hrow[ox];
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// CPU AveragePool (NCHW, N=1, count excludes padding) with separable passes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn avgpool_f32(
+    x: &[f32],
+    c: usize,
+    h: usize,
+    w: usize,
+    oh: usize,
+    ow: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    pt: usize,
+    pl: usize,
+) -> Vec<f32> {
+    let mut out = vec![0f32; c * oh * ow];
+    let mut hsum = vec![0f32; h * ow];
+    let mut hcnt = vec![0f32; h * ow];
+    let mut cntrow = vec![0f32; ow];
+    for ch in 0..c {
+        for y in 0..h {
+            let row = &x[(ch * h + y) * w..(ch * h + y + 1) * w];
+            let srow = &mut hsum[y * ow..(y + 1) * ow];
+            let crow = &mut hcnt[y * ow..(y + 1) * ow];
+            for ox in 0..ow {
+                let ix0 = ox as isize * sw as isize - pl as isize;
+                let klo = (-ix0).max(0) as usize;
+                let khi = (w as isize - ix0).clamp(0, kw as isize) as usize;
+                let mut sum = 0f32;
+                for k in klo..khi {
+                    sum += row[(ix0 as usize) + k];
+                }
+                srow[ox] = sum;
+                crow[ox] = (khi.saturating_sub(klo)) as f32;
+            }
+        }
+        for oy in 0..oh {
+            let outrow = &mut out[(ch * oh + oy) * ow..(ch * oh + oy + 1) * ow];
+            outrow.fill(0.0);
+            cntrow.fill(0.0);
+            let iy0 = oy as isize * sh as isize - pt as isize;
+            let klo = (-iy0).max(0) as usize;
+            let khi = (h as isize - iy0).clamp(0, kh as isize) as usize;
+            for ky in klo..khi {
+                let sy = (iy0 as usize) + ky;
+                let srow = &hsum[sy * ow..(sy + 1) * ow];
+                let crow = &hcnt[sy * ow..(sy + 1) * ow];
+                for ox in 0..ow {
+                    outrow[ox] += srow[ox];
+                    cntrow[ox] += crow[ox];
+                }
+            }
+            for ox in 0..ow {
+                outrow[ox] /= cntrow[ox].max(1.0);
+            }
+        }
     }
     out
 }

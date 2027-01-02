@@ -180,6 +180,7 @@ unsafe fn add_u16_row(
     clamp_a: (f32, f32),
     clamp_b: (f32, f32),
 ) {
+    unsafe {
     use std::arch::aarch64::{float32x4_t, uint64x2_t};
     let alo: float32x4_t = std::mem::transmute([bias_a[0], bias_a[1], bias_a[2], bias_a[3]]);
     let ahi: float32x4_t = std::mem::transmute([bias_a[4], bias_a[5], bias_a[6], bias_a[7]]);
@@ -235,13 +236,14 @@ unsafe fn add_u16_row(
         std::ptr::write_unaligned(dst.as_mut_ptr().add(i) as *mut uint64x2_t, out);
         i += 8;
     }
-}
+    }}
 
 /// Plain fp16 vector add (no bias/clamp): `dst = a + b` in place, 32 lanes per
 /// iteration via four independent 8h adds for latency hiding.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn add_u16_plain_h(a: &[u16], b: &[u16], dst: &mut [u16]) {
+    unsafe {
     use std::arch::aarch64::uint64x2_t;
     let n = a.len().min(b.len()).min(dst.len());
     let ap = a.as_ptr();
@@ -304,7 +306,7 @@ unsafe fn add_u16_plain_h(a: &[u16], b: &[u16], dst: &mut [u16]) {
         *dp.add(i) = from_f32(to_f32(*ap.add(i)) + to_f32(*bp.add(i)));
         i += 1;
     }
-}
+    }}
 
 /// dst[i] = f16( clamp(f16(a[i]) + biasA, clampA) + clamp(f16(b[i]) + biasB, clampB) )
 #[cfg(target_arch = "aarch64")]
@@ -318,6 +320,7 @@ unsafe fn add_u16_row_h(
     ca: (u16, u16),
     cb: (u16, u16),
 ) {
+    unsafe {
     use std::arch::aarch64::uint64x2_t;
     let ba: uint64x2_t = std::mem::transmute(bias_a);
     let bb: uint64x2_t = std::mem::transmute(bias_b);
@@ -354,12 +357,13 @@ unsafe fn add_u16_row_h(
         let _ = bout;
         i += 8;
     }
-}
+    }}
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 /// Sum `plane` atoms of 8 fp16 lanes (stride 8) into 8 f32 sums.
 unsafe fn gap_sum8_neon(block: &[u16], plane: usize) -> [f32; 8] {
+    unsafe {
     use std::arch::aarch64::{float32x4_t, uint64x2_t};
     let mut lo: float32x4_t = std::mem::zeroed();
     let mut hi: float32x4_t = std::mem::zeroed();
@@ -381,7 +385,7 @@ unsafe fn gap_sum8_neon(block: &[u16], plane: usize) -> [f32; 8] {
     let l: [f32; 4] = std::mem::transmute(lo);
     let h: [f32; 4] = std::mem::transmute(hi);
     [l[0], l[1], l[2], l[3], h[0], h[1], h[2], h[3]]
-}
+    }}
 
 impl FastPlan {
     pub fn build(prog: &Program, dev: &Device) -> Option<FastPlan> {
@@ -408,7 +412,6 @@ impl FastPlan {
         let mut gemms: Vec<GemmModel> = Vec::new();
         let mut vals: std::collections::HashMap<String, Val> = std::collections::HashMap::new();
         let mut f32_len = 0usize; // length of the last F32 value (linear graphs)
-        let mut f32_rank = 0usize;
         let input_name = prog.input_name.clone();
         vals.insert(
             input_name.clone(),
@@ -476,7 +479,8 @@ impl FastPlan {
                     // BS ALU (f32 bias read by the DPU RDMA) and, when a Clip(0, max)
                     // follows, also fuse that clamp via BN ReLU+RELUX.
                     let mut fused_clip: Option<usize> = None;
-                    let mut relux: Option<f32> = None;
+                    let mut relux: Option<f32> = prog.conv_relux.get(&out).copied();
+                    let prefused_relux = relux.is_some();
                     let mut next_clip_unfusible = false;
                     match prog.layers.get(li + 1) {
                         Some(next) => match &next.op {
@@ -495,7 +499,7 @@ impl FastPlan {
                     let do_fuse = if next_clip_unfusible {
                         false
                     } else {
-                        bias.is_some() || fused_clip.is_some()
+                        bias.is_some() || fused_clip.is_some() || prefused_relux
                     };
                     // Fuse a following residual Add into the DPU EW stage when
                     // no activation/clamp sits between the conv and the Add and
@@ -763,7 +767,6 @@ impl FastPlan {
                         out_c1: info.out_c1,
                     });
                     f32_len = info.c;
-                    f32_rank = 4;
                     vals.insert(
                         out,
                         Val::F32 {
@@ -779,7 +782,6 @@ impl FastPlan {
                     let len: usize = dims.iter().product();
                     steps.push(Step::F32Pass);
                     f32_len = len;
-                    f32_rank = dims.len();
                     vals.insert(
                         out,
                         Val::F32 {
@@ -813,7 +815,6 @@ impl FastPlan {
                         beta: *beta,
                     });
                     f32_len = *n;
-                    f32_rank = 2;
                     vals.insert(
                         out,
                         Val::F32 {
@@ -1013,7 +1014,7 @@ impl FastPlan {
                             let bias = src.bias.map(|bi| &self.biases[bi][..]);
                             let clamp = src.clamp.map(|c| (c.lo, c.hi));
                             self.models[mi].fill_from_native(
-                                src_data, info.h, info.w, info.out_ws, bias, clamp,
+                                src_data, info.h, info.w, info.out_ws, bias, clamp, None,
                             )?;
                             if timing { t_fill_native += tf.elapsed(); }
                         }

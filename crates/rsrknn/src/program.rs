@@ -270,6 +270,10 @@ pub struct Program {
     /// Lazy persistent cache for the generic (non-fast) executor: prepared
     /// ConvModels save per-run weight packing and device buffer allocation.
     generic: std::sync::Mutex<Option<GenericPlan>>,
+    layout: ValueLayout,
+    /// Conv layers whose following Clip(0, max) was folded into the DPU
+    /// epilogue (keyed by the conv's new output name).
+    pub(crate) conv_relux: HashMap<String, f32>,
 }
 
 struct CvtPlan {
@@ -293,6 +297,103 @@ struct NpuMatMul {
     tiles: Vec<NpuTile>,
 }
 
+#[derive(Debug)]
+struct ValueLayout {
+    slot_of: HashMap<String, usize>,
+    num_slots: usize,
+    layer_inputs: Vec<Vec<usize>>,
+    layer_outputs: Vec<usize>,
+    base_uses: Vec<u32>,
+    keep: Vec<bool>,
+    output_slots: Vec<usize>,
+}
+
+impl ValueLayout {
+    fn build(
+        layers: &[Layer],
+        inputs: &[(String, Vec<usize>)],
+        outputs: &[(String, Vec<usize>)],
+    ) -> ValueLayout {
+        let mut slot_of: HashMap<String, usize> = HashMap::new();
+        let mut add = |name: &str, map: &mut HashMap<String, usize>| -> usize {
+            if let Some(&s) = map.get(name) {
+                return s;
+            }
+            let s = map.len();
+            map.insert(name.to_string(), s);
+            s
+        };
+        for (name, _) in inputs {
+            add(name, &mut slot_of);
+        }
+        for l in layers {
+            for inp in &l.inputs {
+                add(inp, &mut slot_of);
+            }
+            add(&l.output, &mut slot_of);
+        }
+        for (name, _) in outputs {
+            add(name, &mut slot_of);
+        }
+        let num_slots = slot_of.len();
+        let mut layer_inputs = Vec::with_capacity(layers.len());
+        let mut layer_outputs = Vec::with_capacity(layers.len());
+        let mut base_uses = vec![0u32; num_slots];
+        for l in layers {
+            let ins: Vec<usize> = l.inputs.iter().map(|n| slot_of[n]).collect();
+            for &s in &ins {
+                base_uses[s] += 1;
+            }
+            layer_inputs.push(ins);
+            layer_outputs.push(slot_of[&l.output]);
+        }
+        let mut keep = vec![false; num_slots];
+        for (name, _) in outputs {
+            keep[slot_of[name]] = true;
+        }
+        let output_slots = outputs.iter().map(|(n, _)| slot_of[n]).collect();
+        ValueLayout {
+            slot_of,
+            num_slots,
+            layer_inputs,
+            layer_outputs,
+            base_uses,
+            keep,
+            output_slots,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NativeAct {
+    Leaky(f32),
+    Clip { min: f32, max: f32 },
+}
+
+#[derive(Clone, Debug)]
+struct NativeChainOp {
+    layer: usize,
+    pre_act: Option<NativeAct>,
+}
+
+#[derive(Clone, Debug)]
+struct NativeMaterialize {
+    from_op: usize,
+    act: Option<NativeAct>,
+    dims: Vec<usize>,
+    slot: usize,
+}
+
+#[derive(Clone, Debug)]
+struct NativeGroup {
+    start: usize,
+    end: usize,
+    ops: Vec<NativeChainOp>,
+    final_act: Option<NativeAct>,
+    out_dims: Vec<usize>,
+    materialize: Vec<NativeMaterialize>,
+}
+
 struct GenericPlan {
     convs: Vec<Option<Box<ConvModel>>>,
     cvts: Vec<Option<CvtPlan>>,
@@ -300,6 +401,7 @@ struct GenericPlan {
     small_gems: Vec<Option<Vec<f32>>>,
     seed: Vec<String>,
     move_inputs: HashSet<String>,
+    groups: Vec<Option<NativeGroup>>,
 }
 
 impl std::fmt::Debug for GenericPlan {
@@ -315,7 +417,8 @@ impl GenericPlan {
             .iter()
             .map(|layer| match &layer.op {
                 LayerOp::Conv { shape, weight, bias } if conv_model_eligible(shape) => {
-                    ConvModel::new_fused(dev, *shape, weight, bias.as_deref(), None)
+                    let relux = prog.conv_relux.get(&layer.output).copied();
+                    ConvModel::new_fused(dev, *shape, weight, bias.as_deref(), relux)
                         .ok()
                         .map(Box::new)
                 }
@@ -619,10 +722,30 @@ impl GenericPlan {
                 _ => None,
             })
             .collect();
+        let groups = if std::env::var("RSRCNN_NO_NATIVE_CHAIN").as_deref() == Ok("1") {
+            vec![None; layers.len()]
+        } else {
+            build_native_groups(prog, &convs, layers, &uses, &graph_outs)
+        };
         if std::env::var("RSRCNN_GENERIC_DEBUG").is_ok() {
             let n_conv = convs.iter().filter(|c| c.is_some()).count();
             let n_cvt = cvts.iter().filter(|c| c.is_some()).count();
-            eprintln!("generic plan: convs cached {n_conv}, cvts cached {n_cvt}");
+            let n_grp = groups.iter().filter(|g| g.is_some()).count();
+            eprintln!("generic plan: convs cached {n_conv}, cvts cached {n_cvt}, native groups {n_grp}");
+            if std::env::var("RSRCNN_CHAIN_DEBUG").is_ok() {
+                for (i, g) in groups.iter().enumerate() {
+                    if let Some(g) = g {
+                        eprintln!(
+                            "  chain start={i} end={} ops={} mat={} final_act={:?} out={}",
+                            g.end,
+                            g.ops.len(),
+                            g.materialize.len(),
+                            g.final_act,
+                            g.out_dims.len()
+                        );
+                    }
+                }
+            }
         }
         GenericPlan {
             convs,
@@ -631,8 +754,286 @@ impl GenericPlan {
             small_gems,
             seed,
             move_inputs,
+            groups,
         }
     }
+}
+
+fn build_native_groups(
+    prog: &Program,
+    convs: &[Option<Box<ConvModel>>],
+    layers: &[Layer],
+    uses: &HashMap<&str, usize>,
+    graph_outs: &HashSet<&str>,
+) -> Vec<Option<NativeGroup>> {
+    let n = layers.len();
+    let mut groups: Vec<Option<NativeGroup>> = (0..n).map(|_| None).collect();
+    let act_of = |l: &Layer| -> Option<NativeAct> {
+        match &l.op {
+            LayerOp::Cpu { kind: CpuOp::LeakyRelu { alpha } } => Some(NativeAct::Leaky(*alpha)),
+            LayerOp::Clip { min, max } => Some(NativeAct::Clip { min: *min, max: *max }),
+            _ => None,
+        }
+    };
+    let shape_ok = |a: &Conv2dShape, b: &Conv2dShape| -> bool {
+        b.in_h == a.out_h()
+            && b.in_w == a.out_w()
+            && b.in_c == a.out_c
+            && crate::ops::conv::native_input_layout_ok(b)
+    };
+    let batch1 = |name: &str| -> bool {
+        prog.shapes
+            .get(name)
+            .and_then(|d| d.first().copied())
+            .map(|b| b == 1)
+            .unwrap_or(false)
+    };
+    let mut i = 0usize;
+    while i < n {
+        let LayerOp::Conv { shape: start_shape, .. } = &layers[i].op else {
+            i += 1;
+            continue;
+        };
+        let model_ok = convs
+            .get(i)
+            .and_then(|c| c.as_ref())
+            .map(|m| m.hw_out_fp16)
+            .unwrap_or(false);
+        if !model_ok || !batch1(&layers[i].output) {
+            i += 1;
+            continue;
+        }
+        let mut ops = vec![NativeChainOp {
+            layer: i,
+            pre_act: None,
+        }];
+        let mut materialize: Vec<NativeMaterialize> = Vec::new();
+        let mut cur = i;
+        let mut cur_shape = *start_shape;
+        let mut cur_out = layers[i].output.clone();
+        let mut end = i;
+        let mut final_act = None;
+        let mut add_mat = |mat: &mut Vec<NativeMaterialize>, layer: usize, from_op: usize, act: Option<NativeAct>| {
+            if let Some(dims) = prog.shapes.get(&layers[layer].output).cloned() {
+                mat.push(NativeMaterialize {
+                    from_op,
+                    act,
+                    dims,
+                    slot: prog.layout.layer_outputs[layer],
+                });
+            }
+        };
+        loop {
+            let next = cur + 1;
+            if next >= n {
+                break;
+            }
+            let last_op = ops.len() - 1;
+            if let Some(act) = act_of(&layers[next]) {
+                if layers[next].inputs.len() == 1 && layers[next].inputs[0] == cur_out {
+                    if uses.get(cur_out.as_str()).copied().unwrap_or(0) > 1
+                        || graph_outs.contains(cur_out.as_str())
+                    {
+                        add_mat(&mut materialize, cur, last_op, None);
+                    }
+                    let act_out = layers[next].output.clone();
+                    let follow = next + 1;
+                    let mut can_continue = false;
+                    let mut next_shape = None;
+                    if follow < n
+                        && convs.get(follow).and_then(|c| c.as_ref()).is_some()
+                        && batch1(&layers[follow].output)
+                    {
+                        if let LayerOp::Conv { shape: ns, .. } = &layers[follow].op {
+                            if layers[follow].inputs.len() == 1
+                                && layers[follow].inputs[0] == act_out
+                                && shape_ok(&cur_shape, ns)
+                            {
+                                can_continue = true;
+                                next_shape = Some(*ns);
+                            }
+                        }
+                    }
+                    if can_continue {
+                        if uses.get(act_out.as_str()).copied().unwrap_or(0) > 1
+                            || graph_outs.contains(act_out.as_str())
+                        {
+                            add_mat(&mut materialize, next, last_op, Some(act));
+                        }
+                        ops.push(NativeChainOp {
+                            layer: follow,
+                            pre_act: Some(act),
+                        });
+                        cur = follow;
+                        cur_shape = next_shape.unwrap();
+                        cur_out = layers[follow].output.clone();
+                        end = follow;
+                        continue;
+                    }
+                    final_act = Some(act);
+                    end = next;
+                    break;
+                }
+            }
+            let mut cont = false;
+            if next < n
+                && convs.get(next).and_then(|c| c.as_ref()).is_some()
+                && batch1(&layers[next].output)
+            {
+                if let LayerOp::Conv { shape: ns, .. } = &layers[next].op {
+                    if layers[next].inputs.len() == 1
+                        && layers[next].inputs[0] == cur_out
+                        && shape_ok(&cur_shape, ns)
+                    {
+                        if uses.get(cur_out.as_str()).copied().unwrap_or(0) > 1
+                            || graph_outs.contains(cur_out.as_str())
+                        {
+                            add_mat(&mut materialize, cur, last_op, None);
+                        }
+                        ops.push(NativeChainOp {
+                            layer: next,
+                            pre_act: None,
+                        });
+                        cur = next;
+                        cur_shape = *ns;
+                        cur_out = layers[next].output.clone();
+                        end = next;
+                        cont = true;
+                    }
+                }
+            }
+            if cont {
+                continue;
+            }
+            break;
+        }
+        if end > i {
+            let out_name = layers[end].output.clone();
+            let out_dims = prog.shapes.get(&out_name).cloned().unwrap_or_default();
+            if !out_dims.is_empty() {
+                groups[i] = Some(NativeGroup {
+                    start: i,
+                    end,
+                    ops,
+                    final_act,
+                    out_dims,
+                    materialize,
+                });
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    groups
+}
+
+fn apply_native_act(data: &mut [f32], act: NativeAct) {
+    match act {
+        NativeAct::Leaky(a) => cpu_kernels::leaky_relu_inplace(data, a),
+        NativeAct::Clip { min, max } => {
+            for v in data {
+                *v = v.clamp(min, max);
+            }
+        }
+    }
+}
+
+fn emit_materialize_for_op(
+    group: &NativeGroup,
+    entries: &[(usize, Box<ConvModel>)],
+    slots: &mut [Option<Tensor>],
+    k: usize,
+) {
+    for mr in &group.materialize {
+        if mr.from_op == k {
+            let mut d = entries[k].1.read_out_f32();
+            if let Some(act) = mr.act {
+                apply_native_act(&mut d, act);
+            }
+            slots[mr.slot] = Some(Tensor {
+                dims: mr.dims.clone(),
+                data: d,
+            });
+        }
+    }
+}
+
+fn run_native_group(
+    plan: &mut GenericPlan,
+    dev: &Device,
+    group: &NativeGroup,
+    input_slot: usize,
+    slots: &mut [Option<Tensor>],
+) -> io::Result<Tensor> {
+    let mut entries: Vec<(usize, Box<ConvModel>)> = Vec::with_capacity(group.ops.len());
+    for op in &group.ops {
+        let Some(m) = plan
+            .convs
+            .get_mut(op.layer)
+            .and_then(|c| c.take())
+        else {
+            for (idx, m) in entries {
+                if let Some(slot) = plan.convs.get_mut(idx) {
+                    *slot = Some(m);
+                }
+            }
+            return Err(err("native chain model missing"));
+        };
+        entries.push((op.layer, m));
+    }
+    let res = (|| -> io::Result<Tensor> {
+        {
+            let x = slots[input_slot]
+                .as_ref()
+                .ok_or_else(|| err("missing input"))?;
+            if x.dims.is_empty() || x.dims[0] != 1 {
+                return Err(err("native chain requires batch 1"));
+            }
+            let m = &mut entries[0].1;
+            m.fill_from_nchw_f32(&x.data, m.in_h, m.in_w, None)?;
+        }
+        entries[0].1.submit_with_sync(dev, true)?;
+        emit_materialize_for_op(group, &entries, slots, 0);
+        for k in 1..entries.len() {
+            let pre = group.ops[k].pre_act;
+            let (clamp, leaky) = match pre {
+                Some(NativeAct::Clip { min, max }) => (Some((min, max)), None),
+                Some(NativeAct::Leaky(a)) => (None, Some(a)),
+                None => (None, None),
+            };
+            let (left, right) = entries.split_at_mut(k);
+            let prev = &left[k - 1].1;
+            let cur = &mut right[0].1;
+            let src = prev.out_native();
+            cur.fill_from_native(
+                src,
+                prev.out_h,
+                prev.out_w,
+                prev.out_ws,
+                None,
+                clamp,
+                leaky,
+            )?;
+            cur.submit_with_sync(dev, true)?;
+            emit_materialize_for_op(group, &entries, slots, k);
+        }
+        let last = &entries.last().unwrap().1;
+        let mut data = last.read_out_f32();
+        if let Some(act) = group.final_act {
+            apply_native_act(&mut data, act);
+        }
+        Ok(Tensor {
+            dims: group.out_dims.clone(),
+            data,
+        })
+    })();
+    for (idx, m) in entries {
+        if let Some(slot) = plan.convs.get_mut(idx) {
+            *slot = Some(m);
+        }
+    }
+    res
 }
 
 fn err(msg: impl Into<String>) -> io::Error {
@@ -1834,12 +2235,24 @@ impl<'a> Compiler<'a> {
                     stride_w: strides[1],
                     padding: (pads[0], pads[1], pads[2], pads[3]),
                 };
-                self.emit(
-                    LayerOp::MaxPool { shape },
-                    vec![node.inputs[0].clone()],
-                    out0,
-                    vec![1, xd[1], shape.out_h, shape.out_w],
-                );
+                if kernel == [1, 1]
+                    && strides == [1, 1]
+                    && pads.iter().all(|&p| p == 0)
+                {
+                    self.emit(
+                        LayerOp::Cpu { kind: CpuOp::Identity },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        xd,
+                    );
+                } else {
+                    self.emit(
+                        LayerOp::MaxPool { shape },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        vec![1, xd[1], shape.out_h, shape.out_w],
+                    );
+                }
             }
             "Concat" => {
                 let first_d = self.dims(&node.inputs[0])?;
@@ -2980,12 +3393,21 @@ impl<'a> Compiler<'a> {
                 for i in 0..rank {
                     out_dims[i] = d[i] + pads[i] + pads[rank + i];
                 }
-                self.emit(
-                    LayerOp::Cpu { kind: CpuOp::Pad { pads } },
-                    vec![node.inputs[0].clone()],
-                    out0,
-                    out_dims,
-                );
+                if pads.iter().all(|&p| p == 0) {
+                    self.emit(
+                        LayerOp::Cpu { kind: CpuOp::Identity },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        out_dims,
+                    );
+                } else {
+                    self.emit(
+                        LayerOp::Cpu { kind: CpuOp::Pad { pads } },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        out_dims,
+                    );
+                }
             }
             "Upsample" => {
                 let d = self.dims(&node.inputs[0])?;
@@ -3318,6 +3740,48 @@ fn scalar_f32_vec(graph: &crate::onnx::Graph, name: &str) -> io::Result<Vec<f32>
         .get(name)
         .ok_or_else(|| err(format!("missing initializer {name}")))?;
     t.as_f32().map_err(err)
+}
+
+fn fuse_conv_clip(
+    layers: &mut Vec<Layer>,
+    graph_outs: &HashSet<String>,
+) -> HashMap<String, f32> {
+    let mut relux = HashMap::new();
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for l in layers.iter() {
+        for inp in &l.inputs {
+            *uses.entry(inp.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut i = 0usize;
+    while i + 1 < layers.len() {
+        let (conv_out, max) = match (&layers[i].op, &layers[i + 1].op) {
+            (
+                LayerOp::Conv { .. },
+                LayerOp::Clip { min, max },
+            ) if *min == 0.0 && *max > 0.0 => (layers[i].output.clone(), *max),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let clip_ok = layers[i + 1].inputs.len() == 1
+            && layers[i + 1].inputs[0] == conv_out
+            && uses.get(&conv_out).copied().unwrap_or(0) == 1
+            && !graph_outs.contains(&conv_out);
+        if !clip_ok {
+            i += 1;
+            continue;
+        }
+        let clip_out = layers[i + 1].output.clone();
+        let max = if max.is_finite() { max } else { 65504.0 };
+        relux.insert(clip_out.clone(), max);
+        layers[i].output = clip_out;
+        layers.remove(i + 1);
+        uses.remove(&conv_out);
+        // Keep i to allow another Clip(0, ...) to fuse into the same Conv.
+    }
+    relux
 }
 
 fn fuse_matmul_bias(
@@ -3769,6 +4233,12 @@ pub fn compile_with_input_values(
         &g.initializers,
         &graph_out_names,
     );
+    let conv_relux = if std::env::var("RSRCNN_INT8").as_deref() == Ok("1") {
+        HashMap::new()
+    } else {
+        fuse_conv_clip(&mut c.layers, &graph_out_names)
+    };
+    let layout = ValueLayout::build(&c.layers, &inputs, &outputs);
     Ok(Program {
         layers: c.layers,
         input_name: input.name.clone(),
@@ -3782,6 +4252,8 @@ pub fn compile_with_input_values(
         inputs,
         fast: std::sync::Mutex::new(crate::fast::FastCache::Unbuilt),
         generic: std::sync::Mutex::new(None),
+        layout,
+        conv_relux,
     })
 }
 
@@ -3812,11 +4284,11 @@ impl Program {
             }
         }
         // Fast plan unavailable: run generically. Note: go straight to
-        // run_observed_map (run_map would call back into run for single-input
+        // run_map_fast (run_map would call back into run for single-input
         // graphs and recurse).
         let mut map = HashMap::new();
         map.insert(self.input_name.clone(), input.clone());
-        Ok(self.run_observed_map(dev, &map, |_, _, _| {})?.remove(0))
+        Ok(self.run_map_fast(dev, &map)?.remove(0))
     }
 
     fn ensure_plans(&self, dev: &Device, input: &[f32]) {
@@ -3870,7 +4342,7 @@ impl Program {
         }
         let mut map = HashMap::new();
         map.insert(self.input_name.clone(), input.clone());
-        self.run_observed_map(dev, &map, |_, _, _| {})
+        self.run_map_fast(dev, &map)
     }
 
     /// Like [`run_multi`](Self::run_multi) but writes into caller-provided
@@ -3913,7 +4385,7 @@ impl Program {
         }
         let mut map = HashMap::new();
         map.insert(self.input_name.clone(), input.clone());
-        let res = self.run_observed_map(dev, &map, |_, _, _| {})?;
+        let res = self.run_map_fast(dev, &map)?;
         for (dst, src) in outs.iter_mut().zip(res) {
             *dst = src;
         }
@@ -3994,7 +4466,7 @@ impl Program {
             };
             return self.run_multi(dev, &t);
         }
-        self.run_observed_map(dev, inputs, |_, _, _| {})
+        self.run_map_fast(dev, inputs)
     }
 
     /// Like [`run_map_multi`](Self::run_map_multi) but writes caller-owned
@@ -4017,7 +4489,7 @@ impl Program {
             };
             return self.run_multi_into(dev, &t, outs);
         }
-        let res = self.run_observed_map(dev, inputs, |_, _, _| {})?;
+        let res = self.run_map_fast(dev, inputs)?;
         if outs.len() != res.len() {
             return Err(err("run_map_multi_into: output count mismatch"));
         }
@@ -4098,10 +4570,30 @@ impl Program {
         &self,
         dev: &Device,
         inputs: &HashMap<String, Tensor>,
-        mut observe: impl FnMut(usize, &Layer, &Tensor),
+        observe: impl FnMut(usize, &Layer, &Tensor),
     ) -> io::Result<Vec<Tensor>> {
-        let mut vals: HashMap<String, Tensor> = HashMap::new();
+        self.run_map_impl(dev, inputs, observe, false)
+    }
+
+    fn run_map_fast(
+        &self,
+        dev: &Device,
+        inputs: &HashMap<String, Tensor>,
+    ) -> io::Result<Vec<Tensor>> {
+        self.run_map_impl(dev, inputs, |_, _, _| {}, true)
+    }
+
+    fn run_map_impl(
+        &self,
+        dev: &Device,
+        inputs: &HashMap<String, Tensor>,
+        mut observe: impl FnMut(usize, &Layer, &Tensor),
+        use_groups: bool,
+    ) -> io::Result<Vec<Tensor>> {
+        let mut slots: Vec<Option<Tensor>> = (0..self.layout.num_slots).map(|_| None).collect();
+        let mut uses = self.layout.base_uses.clone();
         for (name, dims) in &self.inputs {
+            let slot = self.layout.slot_of[name];
             match inputs.get(name) {
                 Some(t) => {
                     if &t.dims != dims {
@@ -4110,17 +4602,14 @@ impl Program {
                             t.dims, dims
                         )));
                     }
-                    vals.insert(name.clone(), t.clone());
+                    slots[slot] = Some(t.clone());
                 }
                 None => {
                     let n: usize = dims.iter().product();
-                    vals.insert(
-                        name.clone(),
-                        Tensor {
-                            dims: dims.clone(),
-                            data: vec![0.0; n],
-                        },
-                    );
+                    slots[slot] = Some(Tensor {
+                        dims: dims.clone(),
+                        data: vec![0.0; n],
+                    });
                 }
             }
         }
@@ -4129,18 +4618,19 @@ impl Program {
             *generic_guard = Some(GenericPlan::build(dev, self));
         }
         // Seed only runtime constants/initializers that a layer actually reads.
-        // Large model weights are embedded in LayerOp (Conv/MatMulW) and must
-        // not be re-decoded into f32 tensors on every inference.
         let seed_names: Vec<String> = generic_guard
             .as_ref()
             .map(|p| p.seed.clone())
             .unwrap_or_default();
         for name in &seed_names {
-            if vals.contains_key(name) {
+            let Some(&slot) = self.layout.slot_of.get(name.as_str()) else {
+                continue;
+            };
+            if slots[slot].is_some() {
                 continue;
             }
             if let Some(t) = self.constants.get(name) {
-                vals.insert(name.clone(), t.clone());
+                slots[slot] = Some(t.clone());
                 continue;
             }
             if let Some(t) = self.initializers.get(name) {
@@ -4151,16 +4641,72 @@ impl Program {
                         Err(_) => continue,
                     },
                 };
-                vals.insert(
-                    name.clone(),
-                    Tensor {
-                        dims: t.dims.clone(),
-                        data,
-                    },
-                );
+                slots[slot] = Some(Tensor {
+                    dims: t.dims.clone(),
+                    data,
+                });
             }
         }
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
+        let keep = &self.layout.keep;
+        let mut layer_idx = 0usize;
+        while layer_idx < self.layers.len() {
+            let layer = &self.layers[layer_idx];
+            if use_groups {
+                let group = generic_guard
+                    .as_ref()
+                    .and_then(|p| p.groups.get(layer_idx))
+                    .and_then(|g| g.clone());
+                if let Some(group) = group {
+                    let in_slot = self.layout.layer_inputs[layer_idx][0];
+                    let tensor = run_native_group(
+                        generic_guard.as_mut().unwrap(),
+                        dev,
+                        &group,
+                        in_slot,
+                        &mut slots,
+                    )?;
+                    let out_slot = self.layout.layer_outputs[group.end];
+                    slots[out_slot] = Some(tensor);
+                    let mut touched: Vec<usize> = Vec::new();
+                    for l in group.start..=group.end {
+                        for &s in &self.layout.layer_inputs[l] {
+                            if uses[s] > 0 {
+                                uses[s] -= 1;
+                            }
+                            touched.push(s);
+                        }
+                    }
+                    for s in touched {
+                        if uses[s] == 0 && !keep[s] && s != out_slot {
+                            slots[s] = None;
+                        }
+                    }
+                    if uses[out_slot] == 0 && !keep[out_slot] {
+                        slots[out_slot] = None;
+                    }
+                    layer_idx = group.end + 1;
+                    continue;
+                }
+            }
+            let in_slots = &self.layout.layer_inputs[layer_idx];
+            let out_slot = self.layout.layer_outputs[layer_idx];
+            macro_rules! tget {
+                ($i:expr) => {
+                    slots[in_slots[$i]]
+                        .as_ref()
+                        .ok_or_else(|| err("missing input"))?
+                };
+            }
+            macro_rules! tget_name {
+                ($name:expr) => {{
+                    let s = *self
+                        .layout
+                        .slot_of
+                        .get($name.as_str())
+                        .ok_or_else(|| err("missing input"))?;
+                    slots[s].as_ref().ok_or_else(|| err("missing input"))
+                }};
+            }
             let out_dims = self
                 .shapes
                 .get(&layer.output)
@@ -4168,7 +4714,7 @@ impl Program {
                 .ok_or_else(|| err(format!("missing shape for {}", layer.output)))?;
             let data: Vec<f32> = (|| -> io::Result<Vec<f32>> { Ok(match &layer.op {
                 LayerOp::Conv { shape, weight, bias } => {
-                    let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                    let x = tget!(0);
                     let batch = x.dims[0];
                     let in_plane = shape.in_c * shape.in_h * shape.in_w;
                     let out_plane = shape.out_c * shape.out_h() * shape.out_w();
@@ -4210,6 +4756,11 @@ impl Program {
                                     }
                                 }
                             }
+                            if let Some(&max) = self.conv_relux.get(&layer.output) {
+                                for v in &mut part {
+                                    *v = v.clamp(0.0, max);
+                                }
+                            }
                             if batch == 1 {
                                 return Ok(part);
                             }
@@ -4219,14 +4770,14 @@ impl Program {
                     }
                 }
                 LayerOp::Clip { min, max } => {
-                    let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                    let x = tget!(0);
                     cpu_kernels::clip_slice(&x.data, *min, *max)
                 }
                 LayerOp::Eltwise { op } => {
                     // Small elementwise ops run on the CPU: switching the NPU
                     // between CNA and DPU-EW families needs a ~107 ms reset.
-                    let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                    let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                    let a = tget!(0);
+                    let b = tget!(1);
                     let bop = match op {
                         EltwiseOp::Add => BinOp::Add,
                         EltwiseOp::Sub => BinOp::Sub,
@@ -4238,7 +4789,7 @@ impl Program {
                 LayerOp::GlobalAveragePool => {
                     // CPU: global average is a cheap reduction; the NPU path
                     // would need one submit per 8-channel block.
-                    let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                    let x = tget!(0);
                     let n = x.dims[0];
                     let c = x.dims[1];
                     let plane = x.dims[2] * x.dims[3];
@@ -4263,7 +4814,7 @@ impl Program {
                     alpha,
                     beta,
                 } => {
-                    let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                    let x = tget!(0);
                     if x.data.len() != *k {
                         return Err(err(format!(
                             "Gemm input len {} != k {}",
@@ -4293,46 +4844,29 @@ impl Program {
                     out
                 }
                 LayerOp::MaxPool { shape } => {
-                    let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                    let x = tget!(0);
                     let (c, h, w) = (x.dims[1], x.dims[2], x.dims[3]);
-                    let (oh, ow) = (shape.out_h, shape.out_w);
                     let (pt, _pr, _pb, pl) = shape.padding;
-                    let (kh, kw) = (shape.kernel_h, shape.kernel_w);
-                    let (sh, sw) = (shape.stride_h, shape.stride_w);
-                    let mut out = vec![f32::NEG_INFINITY; c * oh * ow];
-                    for ch in 0..c {
-                        for oy in 0..oh {
-                            for ox in 0..ow {
-                                let mut best = f32::NEG_INFINITY;
-                                for ky in 0..kh {
-                                    let iy = (oy * sh + ky) as isize - pt as isize;
-                                    if iy < 0 || iy >= h as isize {
-                                        continue;
-                                    }
-                                    for kx in 0..kw {
-                                        let ix = (ox * sw + kx) as isize - pl as isize;
-                                        if ix < 0 || ix >= w as isize {
-                                            continue;
-                                        }
-                                        let v = x.data[ch * h * w
-                                            + iy as usize * w
-                                            + ix as usize];
-                                        if v > best {
-                                            best = v;
-                                        }
-                                    }
-                                }
-                                out[(ch * oh + oy) * ow + ox] = best;
-                            }
-                        }
-                    }
-                    out
+                    cpu_kernels::maxpool_f32(
+                        &x.data,
+                        c,
+                        h,
+                        w,
+                        shape.out_h,
+                        shape.out_w,
+                        shape.kernel_h,
+                        shape.kernel_w,
+                        shape.stride_h,
+                        shape.stride_w,
+                        pt,
+                        pl,
+                    )
                 }
                 LayerOp::Concat { axis } => {
                     let tens: Vec<&Tensor> = layer
                         .inputs
                         .iter()
-                        .map(|n| vals.get(n).ok_or_else(|| err("missing input")))
+                        .map(|n| tget_name!(n))
                         .collect::<Result<Vec<_>, _>>()?;
                     let outer: usize = out_dims[..*axis].iter().product();
                     let inner: usize = out_dims[*axis + 1..].iter().product();
@@ -4353,58 +4887,58 @@ impl Program {
                 }
                 LayerOp::Cpu { kind } => match kind {
                     CpuOp::Sigmoid => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         cpu_kernels::sigmoid_slice(&x.data)
                     }
                     CpuOp::HardSigmoid { alpha, beta } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data
                             .iter()
                             .map(|&v| (alpha * v + beta).clamp(0.0, 1.0))
                             .collect()
                     }
                     CpuOp::Erf => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         cpu_kernels::erf_slice(&x.data)
                     }
                     CpuOp::Sin => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         cpu_kernels::sin_slice(&x.data)
                     }
                     CpuOp::Cos => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         cpu_kernels::cos_slice(&x.data)
                     }
                     CpuOp::Tan => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data.iter().map(|&v| v.tan()).collect()
                     }
                     CpuOp::Tanh => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data.iter().map(|&v| v.tanh()).collect()
                     }
                     CpuOp::Sqrt => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data.iter().map(|&v| v.sqrt()).collect()
                     }
                     CpuOp::Exp => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         cpu_kernels::exp_slice(&x.data)
                     }
                     CpuOp::Abs => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data.iter().map(|&v| v.abs()).collect()
                     }
                     CpuOp::Neg => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data.iter().map(|&v| -v).collect()
                     }
                     CpuOp::LeakyRelu { alpha } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         cpu_kernels::leaky_relu(&x.data, *alpha)
                     }
                     CpuOp::Softmax { axis } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let outer: usize = x.dims[..*axis].iter().product();
                         let n: usize = x.dims[*axis];
                         let inner: usize = x.dims[*axis + 1..].iter().product();
@@ -4435,7 +4969,7 @@ impl Program {
                         }
                     }
                     CpuOp::BatchNorm { g, b, m, v, eps } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let c = x.dims[1];
                         let plane = x.numel() / c;
                         let mut out = vec![0f32; x.numel()];
@@ -4453,7 +4987,7 @@ impl Program {
                         scale,
                         bias,
                     } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let outer: usize = x.dims[..*axis].iter().product();
                         let norm: usize = x.dims[*axis..].iter().product();
                         let mut out: Vec<f32> = Vec::with_capacity(x.data.len());
@@ -4587,18 +5121,18 @@ impl Program {
                             .map(|p| p.move_inputs.contains(&layer.inputs[0]))
                             .unwrap_or(false);
                         if can_move {
-                            if let Some(t) = vals.remove(&layer.inputs[0]) {
+                            if let Some(t) = slots[in_slots[0]].take() {
                                 t.data
                             } else {
                                 return Err(err("missing input"));
                             }
                         } else {
-                            let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                            let x = tget!(0);
                             x.data.clone()
                         }
                     }
                     CpuOp::Pad { pads } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let rank = x.dims.len();
                         let mut out = vec![0f32; out_dims.iter().product()];
                         let mut out_strides = vec![1usize; rank];
@@ -4623,7 +5157,7 @@ impl Program {
                         out
                     }
                     CpuOp::Slice { starts, steps, rev } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let rank = x.dims.len();
                         let mut src_strides = vec![1usize; rank];
                         for i in (0..rank.saturating_sub(1)).rev() {
@@ -4676,7 +5210,7 @@ impl Program {
                         out
                     }
                     CpuOp::Gather { axis, indices, idx_dims } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let axis_len = x.dims[*axis];
                         let outer: usize = x.dims[..*axis].iter().product();
                         let inner: usize = x.dims[*axis + 1..].iter().product();
@@ -4696,8 +5230,8 @@ impl Program {
                         out
                     }
                     CpuOp::GatherDyn { axis } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let idx_t = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
+                        let idx_t = tget!(1);
                         let axis_len = x.dims[*axis];
                         let outer: usize = x.dims[..*axis].iter().product();
                         let inner: usize = x.dims[*axis + 1..].iter().product();
@@ -4723,7 +5257,7 @@ impl Program {
                         out
                     }
                     CpuOp::GatherConst { axis, dims, table } => {
-                        let idx_t = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let idx_t = tget!(0);
                         let axis_len = dims[*axis];
                         let outer: usize = dims[..*axis].iter().product();
                         let inner: usize = dims[*axis + 1..].iter().product();
@@ -4749,8 +5283,8 @@ impl Program {
                         out
                     }
                     CpuOp::GatherElements { axis } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let idx_t = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
+                        let idx_t = tget!(1);
                         let rank = x.dims.len();
                         if rank == 2 && *axis == 1 {
                             let rows = idx_t.dims[0].min(x.dims[0]);
@@ -4806,7 +5340,7 @@ impl Program {
                         out
                     }
                     CpuOp::InstanceNorm { scale, bias, eps } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let n = x.dims[0];
                         let c = x.dims[1];
                         let plane: usize = x.dims[2..].iter().product();
@@ -4835,7 +5369,7 @@ impl Program {
                         out
                     }
                     CpuOp::ArgMax { axis, keepdims } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let outer: usize = x.dims[..*axis].iter().product();
                         let n = x.dims[*axis];
                         let inner: usize = x.dims[*axis + 1..].iter().product();
@@ -4858,8 +5392,8 @@ impl Program {
                         out
                     }
                     CpuOp::Less | CpuOp::Greater | CpuOp::GreaterOrEqual => {
-                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        let a = tget!(0);
+                        let b = tget!(1);
                         let ast = broadcast_strides_of(&a.dims, &out_dims);
                         let bst = broadcast_strides_of(&b.dims, &out_dims);
                         let total: usize = out_dims.iter().product();
@@ -4877,14 +5411,14 @@ impl Program {
                         out
                     }
                     CpuOp::Softplus => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data
                             .iter()
                             .map(|&v| if v > 20.0 { v } else { v.exp().ln_1p() })
                             .collect()
                     }
                     CpuOp::CumSum { axis, exclusive, reverse } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let outer: usize = x.dims[..*axis].iter().product();
                         let n = x.dims[*axis];
                         let inner: usize = x.dims[*axis + 1..].iter().product();
@@ -4934,7 +5468,7 @@ impl Program {
                         out
                     }
                     CpuOp::TopK { axis, k, largest, indices } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let outer: usize = x.dims[..*axis].iter().product();
                         let n = x.dims[*axis];
                         let inner: usize = x.dims[*axis + 1..].iter().product();
@@ -4958,8 +5492,8 @@ impl Program {
                         out
                     }
                     CpuOp::Mod { fmod } => {
-                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        let a = tget!(0);
+                        let b = tget!(1);
                         let ast = broadcast_strides_of(&a.dims, &out_dims);
                         let bst = broadcast_strides_of(&b.dims, &out_dims);
                         let total: usize = out_dims.iter().product();
@@ -4973,8 +5507,8 @@ impl Program {
                     }
                     CpuOp::Einsum { equation } => {
                         if equation == "bchw,bkc->bkhw" {
-                            let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                            let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                            let a = tget!(0);
+                            let b = tget!(1);
                             if a.dims.len() == 4 && b.dims.len() == 3 {
                                 let (bb, cc, hh, ww) =
                                     (a.dims[0], a.dims[1], a.dims[2], a.dims[3]);
@@ -4992,8 +5526,8 @@ impl Program {
                                 }
                             }
                         } else if equation == "bmchw,bnmc->bmhwn" {
-                            let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                            let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                            let a = tget!(0);
+                            let b = tget!(1);
                             if a.dims.len() == 5 && b.dims.len() == 4 {
                                 let (bb, mm, cc, hh, ww) = (
                                     a.dims[0],
@@ -5044,7 +5578,7 @@ impl Program {
                         let mut sizes: [usize; 256] = [1; 256];
                         let mut present = [false; 256];
                         for (p, inp) in pats.iter().zip(layer.inputs.iter()) {
-                            let t = vals.get(inp).ok_or_else(|| err("missing input"))?;
+                            let t = tget_name!(inp)?;
                             if t.dims.len() != p.chars().count() {
                                 return Err(err("Einsum rank mismatch"));
                             }
@@ -5118,9 +5652,9 @@ impl Program {
                         out
                     }
                     CpuOp::ScatterND { reduction_add } => {
-                        let data = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let indices = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
-                        let updates = vals.get(&layer.inputs[2]).ok_or_else(|| err("missing input"))?;
+                        let data = tget!(0);
+                        let indices = tget!(1);
+                        let updates = tget!(2);
                         let out_shape = &data.dims;
                         let idx_rank = indices.dims.len();
                         if idx_rank == 0 {
@@ -5166,7 +5700,7 @@ impl Program {
                         out
                     }
                     CpuOp::ResizeNearest { fy, fx } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let n = x.dims[0];
                         let c = x.dims[1];
                         let h = x.dims[2];
@@ -5188,7 +5722,7 @@ impl Program {
                         out
                     }
                     CpuOp::ResizeNearestTo { out_h, out_w, half_pixel } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let n = x.dims[0];
                         let c = x.dims[1];
                         let h = x.dims[2];
@@ -5220,7 +5754,7 @@ impl Program {
                         out
                     }
                     CpuOp::ResizeBilinear { out_h, out_w, half_pixel } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let (n, c, h, w) = (x.dims[0], x.dims[1], x.dims[2], x.dims[3]);
                         cpu_kernels::resize_bilinear(
                             &x.data, n, c, h, w, *out_h, *out_w, *half_pixel,
@@ -5239,7 +5773,7 @@ impl Program {
                         out_h,
                         out_w,
                     } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let use_npu = x.dims.len() == 4
                             && x.dims[0] == 1
                             && generic_guard
@@ -5282,8 +5816,8 @@ impl Program {
                         }
                     }
                     CpuOp::MaxEl => {
-                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        let a = tget!(0);
+                        let b = tget!(1);
                         cpu_kernels::binary_broadcast(
                             BinOp::Max,
                             &a.data,
@@ -5293,12 +5827,12 @@ impl Program {
                         )?
                     }
                     CpuOp::Square => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         cpu_kernels::square_slice(&x.data)
                     }
                     CpuOp::Pow | CpuOp::Div | CpuOp::IntDiv => {
-                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        let a = tget!(0);
+                        let b = tget!(1);
                         if matches!(kind, CpuOp::Div) {
                             return Ok(cpu_kernels::binary_broadcast(
                                 BinOp::Div,
@@ -5350,11 +5884,11 @@ impl Program {
                         }
                     }
                     CpuOp::Log => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data.iter().map(|&v| v.ln()).collect()
                     }
                     CpuOp::Expand { out_dims } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let st = broadcast_strides_of(&x.dims, &out_dims);
                         let total: usize = out_dims.iter().product();
                         let mut out = Vec::with_capacity(total);
@@ -5364,8 +5898,8 @@ impl Program {
                         out
                     }
                     CpuOp::Equal => {
-                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        let a = tget!(0);
+                        let b = tget!(1);
                         let ast = broadcast_strides_of(&a.dims, &out_dims);
                         let bst = broadcast_strides_of(&b.dims, &out_dims);
                         let total: usize = out_dims.iter().product();
@@ -5378,13 +5912,13 @@ impl Program {
                         out
                     }
                     CpuOp::Not => {
-                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let a = tget!(0);
                         a.data.iter().map(|&v| if v == 0.0 { 1.0 } else { 0.0 }).collect()
                     }
                     CpuOp::Where => {
-                        let c = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let a = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
-                        let b = vals.get(&layer.inputs[2]).ok_or_else(|| err("missing input"))?;
+                        let c = tget!(0);
+                        let a = tget!(1);
+                        let b = tget!(2);
                         let cst = broadcast_strides_of(&c.dims, &out_dims);
                         let ast = broadcast_strides_of(&a.dims, &out_dims);
                         let bst = broadcast_strides_of(&b.dims, &out_dims);
@@ -5399,7 +5933,7 @@ impl Program {
                         out
                     }
                     CpuOp::OneHot { depth, axis, off, on } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let total: usize = out_dims.iter().product();
                         let mut out = vec![*off; total];
                         let inner_stride: usize = out_dims[*axis + 1..].iter().product();
@@ -5423,7 +5957,7 @@ impl Program {
                         vec![*value; total]
                     }
                     CpuOp::Tile { repeats } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         if repeats.iter().all(|&r| r == 1) {
                             return Ok(x.data.clone());
                         }
@@ -5448,43 +5982,24 @@ impl Program {
                         out
                     }
                     CpuOp::Floor => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data.iter().map(|&v| v.floor()).collect()
                     }
                     CpuOp::Reciprocal => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data.iter().map(|&v| 1.0 / v).collect()
                     }
                     CpuOp::AvgPool { kh, kw, sh, sw, pads } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let (c, h, w) = (x.dims[1], x.dims[2], x.dims[3]);
                         let od = &out_dims;
                         let (oh, ow) = (od[2], od[3]);
-                        let (pt, pl) = (pads[0], pads[1]);
-                        let mut out = vec![0f32; c * oh * ow];
-                        for ch in 0..c {
-                            for oy in 0..oh {
-                                for ox in 0..ow {
-                                    let mut sum = 0f32;
-                                    let mut cnt = 0f32;
-                                    for ky in 0..*kh {
-                                        let iy = (oy * *sh + ky) as isize - pt as isize;
-                                        if iy < 0 || iy >= h as isize { continue; }
-                                        for kx in 0..*kw {
-                                            let ix = (ox * *sw + kx) as isize - pl as isize;
-                                            if ix < 0 || ix >= w as isize { continue; }
-                                            sum += x.data[ch * h * w + iy as usize * w + ix as usize];
-                                            cnt += 1.0;
-                                        }
-                                    }
-                                    out[ch * oh * ow + oy * ow + ox] = sum / cnt.max(1.0);
-                                }
-                            }
-                        }
-                        out
+                        cpu_kernels::avgpool_f32(
+                            &x.data, c, h, w, oh, ow, *kh, *kw, *sh, *sw, pads[0], pads[1],
+                        )
                     }
                     CpuOp::Transpose { perm } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let rank = x.dims.len();
                         let total: usize = x.dims.iter().product();
                         if perm.iter().enumerate().all(|(i, &p)| i == p) {
@@ -5630,7 +6145,7 @@ impl Program {
                     | CpuOp::ReduceSum { axes, keepdims }
                     | CpuOp::ReduceMax { axes, keepdims }
                     | CpuOp::ReduceL2 { axes, keepdims } => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         let mean = matches!(kind, CpuOp::ReduceMean { .. });
                         let is_max = matches!(kind, CpuOp::ReduceMax { .. });
                         let is_l2 = matches!(kind, CpuOp::ReduceL2 { .. });
@@ -5703,7 +6218,7 @@ impl Program {
                         cur
                     }
                     CpuOp::MatMulW { b, k, n, bias } => {
-                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let a = tget!(0);
                         let ad = &a.dims;
                         let rank = ad.len();
                         let m = ad[rank - 2];
@@ -5732,8 +6247,8 @@ impl Program {
                         out
                     }
                     CpuOp::MatMul => {
-                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        let a = tget!(0);
+                        let b = tget!(1);
                         let ad = a.dims.clone();
                         let bd = b.dims.clone();
                         let ra = ad.len();
@@ -5835,7 +6350,7 @@ impl Program {
                         }
                     }
                     CpuOp::MatMulQ8 { bq, scales, k, n, bias } => {
-                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let a = tget!(0);
                         let m = a.data.len() / *k;
                         let use_npu = generic_guard
                             .as_ref()
@@ -5867,7 +6382,7 @@ impl Program {
                         }
                     }
                     CpuOp::MatMulBiasW { b, k, n, bias, alpha, beta } => {
-                        let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let a = tget!(0);
                         let m = a.data.len() / *k;
                         let mut out = vec![0f32; m * *n];
                         cpu_kernels::matmul_f32_add(
@@ -5902,13 +6417,13 @@ impl Program {
                         .map(|p| p.move_inputs.contains(&layer.inputs[0]))
                         .unwrap_or(false);
                     if can_move {
-                        if let Some(t) = vals.remove(&layer.inputs[0]) {
+                        if let Some(t) = slots[in_slots[0]].take() {
                             t.data
                         } else {
                             return Err(err("missing input"));
                         }
                     } else {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        let x = tget!(0);
                         x.data.clone()
                     }
                 }
@@ -5924,12 +6439,25 @@ impl Program {
                 data,
             };
             observe(layer_idx, layer, &tensor);
-            vals.insert(layer.output.clone(), tensor);
+            slots[out_slot] = Some(tensor);
+            for &slot in in_slots {
+                if uses[slot] > 0 {
+                    uses[slot] -= 1;
+                }
+                if uses[slot] == 0 && !keep[slot] && slot != out_slot && slots[slot].is_some() {
+                    slots[slot] = None;
+                }
+            }
+            if uses[out_slot] == 0 && !keep[out_slot] {
+                slots[out_slot] = None;
+            }
+            layer_idx += 1;
         }
         let mut outs = Vec::with_capacity(self.outputs.len());
-        for (name, _dims) in &self.outputs {
-            let t = vals
-                .remove(name)
+        for (i, (name, _dims)) in self.outputs.iter().enumerate() {
+            let slot = self.layout.output_slots[i];
+            let t = slots[slot]
+                .take()
                 .ok_or_else(|| err(format!("output {name} was never produced")))?;
             outs.push(t);
         }
