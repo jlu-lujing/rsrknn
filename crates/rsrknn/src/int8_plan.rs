@@ -17,7 +17,7 @@ use crate::buffer::Buffer;
 use crate::device::Device;
 use crate::half;
 use crate::ioctl::{RKNPU_MEM_CACHEABLE, RKNPU_MEM_IOMMU, RKNPU_MEM_NON_CONTIGUOUS};
-use crate::ops::conv::Conv2dShape;
+use crate::ops::conv::{Conv2dShape, ConvModel};
 use crate::ops::conv_i8::{
     prepare_chained_i8_job, ChainedI8Job, ConvI8Model, DirectInputI8, I8EwAdd, I8Quant,
 };
@@ -50,12 +50,33 @@ fn quant_range(mn: f32, mx: f32) -> Option<Q> {
     if !mn.is_finite() || !mx.is_finite() || mx <= mn {
         return None;
     }
+    // The int8 affine grid must keep the zero point inside [-128, 127].
+    // Ranges that do not contain zero are expanded to include it; the old
+    // formula clamped zp and then saturated all values at one rail.
+    if mn >= 0.0 {
+        let scale = mx / 255.0;
+        if scale > 0.0 && scale.is_finite() {
+            return Some(Q { scale, zp: -128 });
+        }
+        return None;
+    }
+    if mx <= 0.0 {
+        let scale = (-mn) / 255.0;
+        if scale > 0.0 && scale.is_finite() {
+            return Some(Q { scale, zp: 127 });
+        }
+        return None;
+    }
     let scale = (mx - mn) / 255.0;
     if !(scale > 0.0) || !scale.is_finite() {
         return None;
     }
     let zp = (-128.0 - mn / scale).round().clamp(-128.0, 127.0) as i32;
     Some(Q { scale, zp })
+}
+
+fn fb_quant_range(mn: f32, mx: f32) -> Option<Q> {
+    quant_range(mn, mx)
 }
 
 fn relu6_q(max: f32) -> Q {
@@ -170,6 +191,97 @@ enum PlanVal {
     F32 { len: usize },
 }
 
+#[derive(Debug, Clone)]
+enum FbInput {
+    Native { val: NativeVal, dims: Vec<usize> },
+    Const { data: Arc<Vec<f32>>, dims: Vec<usize> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FbBin {
+    Add,
+    Sub,
+    Mul,
+    Max,
+}
+
+#[derive(Debug, Clone)]
+enum FbOp {
+    Lut(Arc<[u8; 256]>),
+    Binary(FbBin),
+    AvgPool {
+        kh: usize,
+        kw: usize,
+        sh: usize,
+        sw: usize,
+        pads: [usize; 4],
+    },
+    ResizeBilinear {
+        out_h: usize,
+        out_w: usize,
+        half_pixel: bool,
+    },
+    Reduce {
+        mean: bool,
+        axis: usize,
+        keepdims: bool,
+    },
+    GlobalAvgPool,
+    Concat {
+        axis: usize,
+    },
+    Conv1x1 {
+        weight: Arc<Vec<f32>>,
+        bias: Arc<Vec<f32>>,
+    },
+    ConvF16 {
+        shape: Conv2dShape,
+        weight: Arc<Vec<u16>>,
+        bias: Arc<Vec<f32>>,
+    },
+    ConvCached {
+        idx: usize,
+    },
+}
+
+struct FbConvCache {
+    models: Vec<ConvModel>,
+    chunk: usize,
+    out_c: usize,
+    in_h: usize,
+    in_w: usize,
+    bias: Vec<f32>,
+}
+
+impl FbConvCache {
+    fn run(&mut self, dev: &Device, data: &[f32]) -> io::Result<Vec<f32>> {
+        let pixels = self.in_h * self.in_w;
+        let out_c = self.out_c;
+        let mut out = vec![0f32; out_c * pixels];
+        let mut ic0 = 0usize;
+        for m in self.models.iter_mut() {
+            let c_in = m.shape.in_c;
+            let slice = &data[ic0 * pixels..(ic0 + c_in) * pixels];
+            m.fill_from_nchw_f32(slice, self.in_h, self.in_w, None)?;
+            m.submit_with_sync(dev, true)?;
+            let part = m.read_out_f32();
+            for (o, v) in out.iter_mut().zip(part.iter()) {
+                *o += *v;
+            }
+            ic0 += c_in;
+        }
+        for oc in 0..out_c {
+            if let Some(&bv) = self.bias.get(oc) {
+                let row = &mut out[oc * pixels..(oc + 1) * pixels];
+                for v in row {
+                    *v += bv;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 struct AddBuf {
     buffer: Buffer,
     c: usize,
@@ -281,6 +393,17 @@ enum Step {
         n: usize,
         alpha: f32,
     },
+    Fallback {
+        op: Arc<FbOp>,
+        inputs: Vec<FbInput>,
+        out: usize,
+        c: usize,
+        h: usize,
+        w: usize,
+        q: Q,
+        name: Arc<str>,
+        orig_cpu: Option<Arc<crate::program::CpuOp>>,
+    },
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -294,7 +417,7 @@ unsafe fn add_atoms16_neon(
     ma: f32,
     mb: f32,
     cc: f32,
-) {
+) { unsafe {
     use std::arch::aarch64::*;
     let vma = vdupq_n_f32(ma);
     let vmb = vdupq_n_f32(mb);
@@ -334,7 +457,7 @@ unsafe fn add_atoms16_neon(
         let out = vcombine_s8(lo, hi);
         vst1q_s8(d.add(off) as *mut i8, out);
     }
-}
+}}
 
 
 #[cfg(target_arch = "aarch64")]
@@ -349,7 +472,7 @@ unsafe fn add_atoms16_i16_neon(
     qb: i16,
     kc: i32,
     shift: u32,
-) {
+) { unsafe {
     use std::arch::aarch64::*;
     let vqa = vdup_n_s16(qa);
     let vqb = vdup_n_s16(qb);
@@ -404,7 +527,7 @@ unsafe fn add_atoms16_i16_neon(
         let hi = vqmovn_s16(vcombine_s16(p2, p3));
         vst1q_s8(d.add(off) as *mut i8, vcombine_s8(lo, hi));
     }
-}
+}}
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -417,7 +540,7 @@ unsafe fn add_atoms16_fast_neon(
     ma: i16,
     mb: i16,
     cc: i16,
-) {
+) { unsafe {
     use std::arch::aarch64::*;
     let vma = vdupq_n_s16(ma);
     let vmb = vdupq_n_s16(mb);
@@ -441,7 +564,7 @@ unsafe fn add_atoms16_fast_neon(
         let o8 = vcombine_s8(vqmovn_s16(rl), vqmovn_s16(rh));
         vst1q_s8(d.add(off) as *mut i8, o8);
     }
-}
+}}
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -453,7 +576,7 @@ unsafe fn requant_atoms16_i16_neon(
     ma: i16,
     ca: i32,
     shift: u32,
-) {
+) { unsafe {
     use std::arch::aarch64::*;
     let vma = vdup_n_s16(ma);
     let vca = vdupq_n_s32(ca);
@@ -480,7 +603,7 @@ unsafe fn requant_atoms16_i16_neon(
         let hi = vqmovn_s16(vcombine_s16(p2, p3));
         vst1q_s8(d.add(off) as *mut i8, vcombine_s8(lo, hi));
     }
-}
+}}
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -491,7 +614,7 @@ unsafe fn requant_atoms16_fast_neon(
     plane: usize,
     ma: i16,
     ca: i16,
-) {
+) { unsafe {
     use std::arch::aarch64::*;
     let vma = vdupq_n_s16(ma);
     let vca = vdupq_n_s16(ca);
@@ -505,7 +628,7 @@ unsafe fn requant_atoms16_fast_neon(
         let o8 = vcombine_s8(vqmovn_s16(rl), vqmovn_s16(rh));
         vst1q_s8(d.add(off) as *mut i8, o8);
     }
-}
+}}
 
 fn debug_compare(name: &str, got: &[f32]) {
     if let Ok(dir) = std::env::var("RSRCNN_INT8_DUMP_GOT") {
@@ -543,6 +666,420 @@ fn debug_compare(name: &str, got: &[f32]) {
     eprintln!("dbg {name}: cos={cos:.5} maxd={maxd:.4} got=[{gmin:.3},{gmax:.3}] ref=[{wmin:.3},{wmax:.3}]");
 }
 
+#[cfg(target_arch = "aarch64")]
+fn fb_tr4_f32(
+    r0: std::arch::aarch64::float32x4_t,
+    r1: std::arch::aarch64::float32x4_t,
+    r2: std::arch::aarch64::float32x4_t,
+    r3: std::arch::aarch64::float32x4_t,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let t0 = vtrn1q_f32(r0, r1);
+        let t1 = vtrn2q_f32(r0, r1);
+        let t2 = vtrn1q_f32(r2, r3);
+        let t3 = vtrn2q_f32(r2, r3);
+        let u0 = vreinterpretq_f32_f64(vtrn1q_f64(
+            vreinterpretq_f64_f32(t0),
+            vreinterpretq_f64_f32(t2),
+        ));
+        let u2 = vreinterpretq_f32_f64(vtrn2q_f64(
+            vreinterpretq_f64_f32(t0),
+            vreinterpretq_f64_f32(t2),
+        ));
+        let u1 = vreinterpretq_f32_f64(vtrn1q_f64(
+            vreinterpretq_f64_f32(t1),
+            vreinterpretq_f64_f32(t3),
+        ));
+        let u3 = vreinterpretq_f32_f64(vtrn2q_f64(
+            vreinterpretq_f64_f32(t1),
+            vreinterpretq_f64_f32(t3),
+        ));
+        (u0, u1, u2, u3)
+    }
+}
+
+fn fb_dequant_nchw(raw: &[u8], c: usize, plane: usize, q: Q, out: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            use std::arch::aarch64::*;
+            let groups = c.div_ceil(16);
+            let off = -(q.zp as f32) * q.scale;
+            let vscale = vdupq_n_f32(q.scale);
+            let voff = vdupq_n_f32(off);
+            const TILE: usize = 512;
+            const STR: usize = TILE + 8;
+            let mut tmp = vec![0f32; 16 * STR];
+            for g in 0..groups {
+                let nch = (c - g * 16).min(16);
+                let gbase = g * plane * 16;
+                let rawp = raw.as_ptr().add(gbase);
+                let mut p0 = 0usize;
+                while p0 < plane {
+                    let cnt = (plane - p0).min(TILE);
+                    let mut lp = 0usize;
+                    while lp + 4 <= cnt {
+                        macro_rules! cv {
+                            ($k:expr) => {{
+                                let b = vld1q_u8(rawp.add((p0 + lp + $k) * 16));
+                                let sv = vreinterpretq_s8_u8(b);
+                                let l16 = vmovl_s8(vget_low_s8(sv));
+                                let h16 = vmovl_s8(vget_high_s8(sv));
+                                let i0 = vmovl_s16(vget_low_s16(l16));
+                                let i1 = vmovl_s16(vget_high_s16(l16));
+                                let i2 = vmovl_s16(vget_low_s16(h16));
+                                let i3 = vmovl_s16(vget_high_s16(h16));
+                                [
+                                    vfmaq_f32(voff, vcvtq_f32_s32(i0), vscale),
+                                    vfmaq_f32(voff, vcvtq_f32_s32(i1), vscale),
+                                    vfmaq_f32(voff, vcvtq_f32_s32(i2), vscale),
+                                    vfmaq_f32(voff, vcvtq_f32_s32(i3), vscale),
+                                ]
+                            }};
+                        }
+                        let a0 = cv!(0);
+                        let a1 = cv!(1);
+                        let a2 = cv!(2);
+                        let a3 = cv!(3);
+                        let tp = tmp.as_mut_ptr();
+                        for qg in 0..4 {
+                            let (c0, c1, c2, c3) =
+                                fb_tr4_f32(a0[qg], a1[qg], a2[qg], a3[qg]);
+                            let base_ch = qg * 4;
+                            vst1q_f32(tp.add(base_ch * STR + lp), c0);
+                            vst1q_f32(tp.add((base_ch + 1) * STR + lp), c1);
+                            vst1q_f32(tp.add((base_ch + 2) * STR + lp), c2);
+                            vst1q_f32(tp.add((base_ch + 3) * STR + lp), c3);
+                        }
+                        lp += 4;
+                    }
+                    while lp < cnt {
+                        let pp = p0 + lp;
+                        for lane in 0..nch {
+                            tmp[lane * STR + lp] =
+                                (raw[gbase + pp * 16 + lane] as i8 as f32 - q.zp as f32)
+                                    * q.scale;
+                        }
+                        lp += 1;
+                    }
+                    for lane in 0..nch {
+                        out[(g * 16 + lane) * plane + p0..(g * 16 + lane) * plane + p0 + cnt]
+                            .copy_from_slice(&tmp[lane * STR..lane * STR + cnt]);
+                    }
+                    p0 += cnt;
+                }
+            }
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let groups = c.div_ceil(16);
+        for g in 0..groups {
+            let nch = (c - g * 16).min(16);
+            for lane in 0..nch {
+                let ch = g * 16 + lane;
+                for pp in 0..plane {
+                    out[ch * plane + pp] =
+                        (raw[(g * plane + pp) * 16 + lane] as i8 as f32 - q.zp as f32)
+                            * q.scale;
+                }
+            }
+        }
+    }
+}
+
+fn fb_encode_nchw(data: &[f32], c: usize, plane: usize, q: Q, dst: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            use std::arch::aarch64::*;
+            let groups = c.div_ceil(16);
+            let inv = 1.0f32 / q.scale;
+            let vinv = vdupq_n_f32(inv);
+            let vzp = vdupq_n_f32(q.zp as f32);
+            let pad_val = -(q.zp as f32) * q.scale;
+            const TILE: usize = 512;
+            const STR: usize = TILE + 8;
+            let mut tmp = vec![0f32; 16 * STR];
+            for g in 0..groups {
+                let nch = (c - g * 16).min(16);
+                let gbase = g * plane * 16;
+                let dstp = dst.as_mut_ptr().add(gbase);
+                let mut p0 = 0usize;
+                while p0 < plane {
+                    let cnt = (plane - p0).min(TILE);
+                    for lane in 0..nch {
+                        tmp[lane * STR..lane * STR + cnt].copy_from_slice(
+                            &data[(g * 16 + lane) * plane + p0
+                                ..(g * 16 + lane) * plane + p0 + cnt],
+                        );
+                    }
+                    for lane in nch..16 {
+                        tmp[lane * STR..lane * STR + cnt].fill(pad_val);
+                    }
+                    let mut lp = 0usize;
+                    while lp + 4 <= cnt {
+                        let mut py = [[0u8; 16]; 4];
+                        for qg in 0..4 {
+                            let ch0 = qg * 4;
+                            let v0 = vld1q_f32(tmp.as_ptr().add(ch0 * STR + lp));
+                            let v1 = vld1q_f32(tmp.as_ptr().add((ch0 + 1) * STR + lp));
+                            let v2 = vld1q_f32(tmp.as_ptr().add((ch0 + 2) * STR + lp));
+                            let v3 = vld1q_f32(tmp.as_ptr().add((ch0 + 3) * STR + lp));
+                            let (r0, r1, r2, r3) = fb_tr4_f32(v0, v1, v2, v3);
+                            macro_rules! put {
+                                ($r:expr, $pix:expr) => {{
+                                    let sv = vfmaq_f32(vzp, $r, vinv);
+                                    let iv = vcvtnq_s32_f32(sv);
+                                    let i16v = vqmovn_s32(iv);
+                                    let i16x8 = vcombine_s16(i16v, vdup_n_s16(0));
+                                    let i8v = vqmovn_s16(i16x8);
+                                    let low = vget_lane_u32(vreinterpret_u32_s8(i8v), 0);
+                                    py[$pix][qg * 4..qg * 4 + 4]
+                                        .copy_from_slice(&low.to_le_bytes());
+                                }};
+                            }
+                            put!(r0, 0);
+                            put!(r1, 1);
+                            put!(r2, 2);
+                            put!(r3, 3);
+                        }
+                        for pix in 0..4 {
+                            vst1q_u8(
+                                dstp.add((p0 + lp + pix) * 16),
+                                vld1q_u8(py[pix].as_ptr()),
+                            );
+                        }
+                        lp += 4;
+                    }
+                    while lp < cnt {
+                        let pp = p0 + lp;
+                        for lane in 0..16 {
+                            let v = tmp[lane * STR + lp];
+                            let qv = (v * inv + q.zp as f32).round().clamp(-128.0, 127.0)
+                                as i8 as u8;
+                            dst[gbase + pp * 16 + lane] = qv;
+                        }
+                        lp += 1;
+                    }
+                    p0 += cnt;
+                }
+            }
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let groups = c.div_ceil(16);
+        let inv = 1.0f32 / q.scale;
+        for g in 0..groups {
+            let nch = (c - g * 16).min(16);
+            for pp in 0..plane {
+                for lane in 0..nch {
+                    let v = data[(g * 16 + lane) * plane + pp];
+                    let qv = (v * inv + q.zp as f32).round().clamp(-128.0, 127.0)
+                        as i8 as u8;
+                    dst[(g * plane + pp) * 16 + lane] = qv;
+                }
+                for lane in nch..16 {
+                    dst[(g * plane + pp) * 16 + lane] = 0;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn fb_avgpool_i8(
+    raw: &[u8],
+    src: &NativeVal,
+    oh: usize,
+    ow: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    pt: usize,
+    pl: usize,
+    qout: Q,
+    dst: &mut [u8],
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let (c, h, w) = (src.c, src.h, src.w);
+        let plane_in = h * w;
+        let groups = c.div_ceil(16);
+        let ratio = src.q.scale / qout.scale;
+        let off = qout.zp as f32 - src.q.zp as f32 * ratio;
+        let voff = vdupq_n_f32(off);
+        for g in 0..groups {
+            let src_g = raw.as_ptr().add(g * plane_in * 16);
+            let dst_g = dst.as_mut_ptr().add(g * oh * ow * 16);
+            for oy in 0..oh {
+                let y0 = (oy * sh) as isize - pt as isize;
+                let ky_lo = (-y0).max(0) as usize;
+                let ky_hi = (h as isize - y0).clamp(0, kh as isize) as usize;
+                for ox in 0..ow {
+                    let x0 = (ox * sw) as isize - pl as isize;
+                    let kx_lo = (-x0).max(0) as usize;
+                    let kx_hi = (w as isize - x0).clamp(0, kw as isize) as usize;
+                    let cnt = ((ky_hi.saturating_sub(ky_lo))
+                        * (kx_hi.saturating_sub(kx_lo)))
+                    .max(1);
+                    let mut lo16 = vdupq_n_s16(0);
+                    let mut hi16 = vdupq_n_s16(0);
+                    for ky in ky_lo..ky_hi {
+                        let iy = (y0 + ky as isize) as usize;
+                        for kx in kx_lo..kx_hi {
+                            let ix = (x0 + kx as isize) as usize;
+                            let v = vld1q_s8(src_g.add((iy * w + ix) * 16) as *const i8);
+                            lo16 = vaddw_s8(lo16, vget_low_s8(v));
+                            hi16 = vaddw_s8(hi16, vget_high_s8(v));
+                        }
+                    }
+                    let vfac = vdupq_n_f32(ratio / cnt as f32);
+                    let l0 = vmovl_s16(vget_low_s16(lo16));
+                    let l1 = vmovl_s16(vget_high_s16(lo16));
+                    let h0 = vmovl_s16(vget_low_s16(hi16));
+                    let h1 = vmovl_s16(vget_high_s16(hi16));
+                    let f0 = vfmaq_f32(voff, vcvtq_f32_s32(l0), vfac);
+                    let f1 = vfmaq_f32(voff, vcvtq_f32_s32(l1), vfac);
+                    let f2 = vfmaq_f32(voff, vcvtq_f32_s32(h0), vfac);
+                    let f3 = vfmaq_f32(voff, vcvtq_f32_s32(h1), vfac);
+                    let p0 = vqmovn_s32(vcvtnq_s32_f32(f0));
+                    let p1 = vqmovn_s32(vcvtnq_s32_f32(f1));
+                    let p2 = vqmovn_s32(vcvtnq_s32_f32(f2));
+                    let p3 = vqmovn_s32(vcvtnq_s32_f32(f3));
+                    let lo = vqmovn_s16(vcombine_s16(p0, p1));
+                    let hi = vqmovn_s16(vcombine_s16(p2, p3));
+                    vst1q_s8(
+                        dst_g.add((oy * ow + ox) * 16) as *mut i8,
+                        vcombine_s8(lo, hi),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn fb_resize_bilinear_i8(
+    raw: &[u8],
+    src: &NativeVal,
+    oh: usize,
+    ow: usize,
+    half_pixel: bool,
+    qout: Q,
+    dst: &mut [u8],
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let (c, h, w) = (src.c, src.h, src.w);
+        let groups = c.div_ceil(16);
+        let ratio = src.q.scale / qout.scale;
+        let off = qout.zp as f32 - src.q.zp as f32 * ratio;
+        let vratio = vdupq_n_f32(ratio);
+        let voff = vdupq_n_f32(off);
+        let mut x0s = vec![0usize; ow];
+        let mut x1s = vec![0usize; ow];
+        let mut wxs = vec![0f32; ow];
+        let wl = w.saturating_sub(1);
+        for ox in 0..ow {
+            let fx = if half_pixel {
+                (ox as f64 + 0.5) * w as f64 / ow as f64 - 0.5
+            } else {
+                ox as f64 * w as f64 / ow as f64
+            };
+            let fx = fx.clamp(0.0, wl as f64);
+            let x0 = fx.floor() as usize;
+            x0s[ox] = x0;
+            x1s[ox] = (x0 + 1).min(wl);
+            wxs[ox] = (fx - x0 as f64) as f32;
+        }
+        let mut y0s = vec![0usize; oh];
+        let mut y1s = vec![0usize; oh];
+        let mut wys = vec![0f32; oh];
+        let hl = h.saturating_sub(1);
+        for oy in 0..oh {
+            let fy = if half_pixel {
+                (oy as f64 + 0.5) * h as f64 / oh as f64 - 0.5
+            } else {
+                oy as f64 * h as f64 / oh as f64
+            };
+            let fy = fy.clamp(0.0, hl as f64);
+            let y0 = fy.floor() as usize;
+            y0s[oy] = y0;
+            y1s[oy] = (y0 + 1).min(hl);
+            wys[oy] = (fy - y0 as f64) as f32;
+        }
+        let plane_in = h * w;
+        let mut tmp = vec![0f32; groups * h * ow * 16];
+        for g in 0..groups {
+            let src_g = raw.as_ptr().add(g * plane_in * 16);
+            for y in 0..h {
+                for ox in 0..ow {
+                    let b0 = vld1q_s8(src_g.add((y * w + x0s[ox]) * 16) as *const i8);
+                    let b1 = vld1q_s8(src_g.add((y * w + x1s[ox]) * 16) as *const i8);
+                    macro_rules! to_f32x4 {
+                        ($sv:expr) => {{
+                            let l16 = vmovl_s8(vget_low_s8($sv));
+                            let h16 = vmovl_s8(vget_high_s8($sv));
+                            [
+                                vcvtq_f32_s32(vmovl_s16(vget_low_s16(l16))),
+                                vcvtq_f32_s32(vmovl_s16(vget_high_s16(l16))),
+                                vcvtq_f32_s32(vmovl_s16(vget_low_s16(h16))),
+                                vcvtq_f32_s32(vmovl_s16(vget_high_s16(h16))),
+                            ]
+                        }};
+                    }
+                    let a = to_f32x4!(b0);
+                    let b = to_f32x4!(b1);
+                    let wx = vdupq_n_f32(wxs[ox]);
+                    let tp = tmp.as_mut_ptr().add(((g * h + y) * ow + ox) * 16);
+                    for q4 in 0..4 {
+                        let v = vfmaq_f32(a[q4], vsubq_f32(b[q4], a[q4]), wx);
+                        vst1q_f32(tp.add(q4 * 4), v);
+                    }
+                }
+            }
+        }
+        for g in 0..groups {
+            let dst_g = dst.as_mut_ptr().add(g * oh * ow * 16);
+            for oy in 0..oh {
+                let wy = vdupq_n_f32(wys[oy]);
+                for ox in 0..ow {
+                    let tp0 = tmp.as_ptr().add(((g * h + y0s[oy]) * ow + ox) * 16);
+                    let tp1 = tmp.as_ptr().add(((g * h + y1s[oy]) * ow + ox) * 16);
+                    let mut f = [vdupq_n_f32(0.0); 4];
+                    for q4 in 0..4 {
+                        let a = vld1q_f32(tp0.add(q4 * 4));
+                        let b = vld1q_f32(tp1.add(q4 * 4));
+                        let v = vfmaq_f32(a, vsubq_f32(b, a), wy);
+                        f[q4] = vfmaq_f32(voff, v, vratio);
+                    }
+                    let p0 = vqmovn_s32(vcvtnq_s32_f32(f[0]));
+                    let p1 = vqmovn_s32(vcvtnq_s32_f32(f[1]));
+                    let p2 = vqmovn_s32(vcvtnq_s32_f32(f[2]));
+                    let p3 = vqmovn_s32(vcvtnq_s32_f32(f[3]));
+                    let lo = vqmovn_s16(vcombine_s16(p0, p1));
+                    let hi = vqmovn_s16(vcombine_s16(p2, p3));
+                    vst1q_s8(
+                        dst_g.add((oy * ow + ox) * 16) as *mut i8,
+                        vcombine_s8(lo, hi),
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn output_to_f32(
     raw: &[u8],
     c: usize,
@@ -553,6 +1090,10 @@ fn output_to_f32(
     data: &mut [f32],
 ) {
     let plane = h * w;
+    if !sigmoid {
+        fb_dequant_nchw(raw, c, plane, q, &mut data[..c * plane]);
+        return;
+    }
     let mut lut = [0f32; 256];
     for (i, slot) in lut.iter_mut().enumerate() {
         let qv = i as u8 as i8 as f32;
@@ -562,7 +1103,7 @@ fn output_to_f32(
         }
         *slot = v;
     }
-    let groups = (c + 15) / 16;
+    let groups = c.div_ceil(16);
     let mut tile = [0u8; 512];
     for g in 0..groups {
         let nch = (c - g * 16).min(16);
@@ -647,6 +1188,109 @@ pub struct Int8Plan {
     output_slots: Vec<Vec<f32>>,
     input_q: Q,
     gap_scratch: Vec<f32>,
+    fb_convs: Vec<FbConvCache>,
+}
+
+fn fb_resolve_input(
+    name: &str,
+    vals: &HashMap<String, PlanVal>,
+    prog: &Program,
+) -> Option<FbInput> {
+    if let Some(PlanVal::Native(v)) = vals.get(name) {
+        let dims = prog
+            .shapes
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| vec![1, v.c, v.h, v.w]);
+        return Some(FbInput::Native { val: *v, dims });
+    }
+    if let Some(t) = prog.constants.get(name) {
+        return Some(FbInput::Const {
+            data: Arc::new(t.data.clone()),
+            dims: t.dims.clone(),
+        });
+    }
+    if let Some(t) = prog.initializers.get(name) {
+        let data = t.as_f32().ok()?;
+        return Some(FbInput::Const {
+            data: Arc::new(data),
+            dims: t.dims.clone(),
+        });
+    }
+    None
+}
+
+fn fb_out_c_h_w(dims: &[usize]) -> Option<(usize, usize, usize)> {
+    match dims {
+        [1, c, h, w] => Some((*c, *h, *w)),
+        [c, h, w] => Some((*c, *h, *w)),
+        _ => None,
+    }
+}
+
+fn fb_add_step(
+    dev: &Device,
+    add_bufs: &mut Vec<AddBuf>,
+    steps: &mut Vec<Step>,
+    out: &str,
+    dims: &[usize],
+    qout: Q,
+    op: FbOp,
+    inputs: Vec<FbInput>,
+    data_flags: u32,
+) -> Option<NativeVal> {
+    let (c, h, w) = fb_out_c_h_w(dims)?;
+    if c == 0 || h == 0 || w == 0 {
+        return None;
+    }
+    let out_ws = h * w;
+    let c1_alloc = (c.div_ceil(64) * 64 / 16).max(1);
+    let mut buffer = dev.alloc(c1_alloc * out_ws * 16 + 65536, data_flags).ok()?;
+    for x in buffer.as_mut_slice().iter_mut() {
+        *x = 0;
+    }
+    buffer.sync_to_device().ok()?;
+    let out_idx = add_bufs.len();
+    add_bufs.push(AddBuf {
+        buffer,
+        c,
+        out_ws,
+        c1_alloc,
+        q: qout,
+        np_dirty: false,
+    });
+    steps.push(Step::Fallback {
+        op: Arc::new(op),
+        inputs,
+        out: out_idx,
+        c,
+        h,
+        w,
+        q: qout,
+        name: Arc::from(out),
+        orig_cpu: None,
+    });
+    Some(NativeVal {
+        base: Base::Add(out_idx),
+        c,
+        h,
+        w,
+        out_ws,
+        c1_alloc,
+        q: qout,
+    })
+}
+
+fn fb_make_lut(qin: Q, qout: Q, f: impl Fn(f32) -> f32) -> Arc<[u8; 256]> {
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let xi = i as u8 as i8 as f32;
+        let x = (xi - qin.zp as f32) * qin.scale;
+        let y = f(x);
+        let q = (y / qout.scale + qout.zp as f32).round().clamp(-128.0, 127.0) as i8 as u8;
+        *slot = q;
+    }
+    Arc::new(lut)
 }
 
 impl Int8Plan {
@@ -695,8 +1339,8 @@ impl Int8Plan {
             if !matches!(l.op, LayerOp::Conv { .. }) {
                 continue;
             }
-            if let LayerOp::Clip { min, max } = &n.op {
-                if *min == 0.0 && *max > 0.0 {
+            if let LayerOp::Clip { min, max } = &n.op
+                && *min == 0.0 && *max > 0.0 {
                     let uses = prog
                         .layers
                         .iter()
@@ -706,7 +1350,6 @@ impl Int8Plan {
                         clip_after.insert(i, i + 1);
                     }
                 }
-            }
         }
 
         // ReLU immediately after an int8 CPU Add can be fused into the Add's
@@ -718,8 +1361,8 @@ impl Int8Plan {
             if !matches!(l.op, LayerOp::Eltwise { op } if matches!(op, crate::ops::eltwise::EltwiseOp::Add)) {
                 continue;
             }
-            if let LayerOp::Clip { min, max } = &n.op {
-                if *min == 0.0 && *max > 0.0 && n.inputs.len() == 1 && n.inputs[0] == l.output {
+            if let LayerOp::Clip { min, max } = &n.op
+                && *min == 0.0 && *max > 0.0 && n.inputs.len() == 1 && n.inputs[0] == l.output {
                     let uses = prog
                         .layers
                         .iter()
@@ -729,7 +1372,6 @@ impl Int8Plan {
                         add_clip_after.insert(i, i + 1);
                     }
                 }
-            }
         }
 
         // BN followed directly by ReLU/Clip fuses into the BatchNorm step's
@@ -746,8 +1388,8 @@ impl Int8Plan {
             ) {
                 continue;
             }
-            if let LayerOp::Clip { min, max } = &n.op {
-                if *min == 0.0 && *max > 0.0 && n.inputs.len() == 1 && n.inputs[0] == l.output {
+            if let LayerOp::Clip { min, max } = &n.op
+                && *min == 0.0 && *max > 0.0 && n.inputs.len() == 1 && n.inputs[0] == l.output {
                     let uses = prog
                         .layers
                         .iter()
@@ -757,7 +1399,6 @@ impl Int8Plan {
                         bn_clip_after.insert(i, i + 1);
                     }
                 }
-            }
         }
 
         // For NCHW channel Concat whose inputs are produced by convs (possibly
@@ -793,7 +1434,7 @@ impl Int8Plan {
                     if !ok || convs.is_empty() {
                         continue;
                     }
-                    let (&(mn, mx)) = match ranges.get(&l.output) {
+                    let &(mn, mx) = match ranges.get(&l.output) {
                         Some(r) => r,
                         None => continue,
                     };
@@ -850,10 +1491,9 @@ impl Int8Plan {
                             && !shape.is_depthwise()
                             && shape.kh == 1
                             && shape.kw == 1
-                        {
-                            if let Some(nl) = prog.layers.get(li + 1) {
-                                if let LayerOp::Eltwise { op } = &nl.op {
-                                    if matches!(op, crate::ops::eltwise::EltwiseOp::Add)
+                            && let Some(nl) = prog.layers.get(li + 1)
+                                && let LayerOp::Eltwise { op } = &nl.op
+                                    && matches!(op, crate::ops::eltwise::EltwiseOp::Add)
                                         && nl.inputs.len() == 2
                                         && nl.inputs.iter().any(|x| x == &layer.output)
                                     {
@@ -870,19 +1510,14 @@ impl Int8Plan {
                                             .iter()
                                             .find(|x| *x != &layer.output)
                                             .cloned();
-                                        if only_this_use {
-                                            if let Some(one) = other {
-                                                if native_shapes.get(&one)
+                                        if only_this_use
+                                            && let Some(one) = other
+                                                && native_shapes.get(&one)
                                                     == Some(&out_shape)
                                                 {
                                                     fused_add_conv.insert(li + 1, li);
                                                 }
-                                            }
-                                        }
                                     }
-                                }
-                            }
-                        }
                         let prev = owner.get(&layer.inputs[0]).copied();
                         conv_prev.insert(li, prev);
                         conv_order.push(li);
@@ -946,15 +1581,14 @@ impl Int8Plan {
                         }
                     }
                     _ => {
-                        if matches!(layer.op, LayerOp::Eltwise { .. }) {
-                            if let Some(sh) = layer
+                        if matches!(layer.op, LayerOp::Eltwise { .. })
+                            && let Some(sh) = layer
                                 .inputs
                                 .iter()
                                 .find_map(|n| native_shapes.get(n).copied())
                             {
                                 native_shapes.insert(layer.output.clone(), sh);
                             }
-                        }
                         if open.len() >= 2 {
                             chains.push(std::mem::take(&mut open));
                         } else {
@@ -1016,8 +1650,8 @@ impl Int8Plan {
                             }
                             _ => None,
                         };
-                        if let Some((sa, sb)) = shapes {
-                            if conv_prev.get(&b).copied().flatten() == Some(a)
+                        if let Some((sa, sb)) = shapes
+                            && conv_prev.get(&b).copied().flatten() == Some(a)
                                 && !sa.is_depthwise()
                                 && sa.kh == 1
                                 && sa.kw == 1
@@ -1026,7 +1660,6 @@ impl Int8Plan {
                             {
                                 forced_channel_chains.push(vec![a, b]);
                             }
-                        }
                     }
                 }
             } else {
@@ -1408,11 +2041,11 @@ impl Int8Plan {
                     .copied()
                     .find(|li| !fused_a_layers.contains(li));
                 if let Some(first_layer) = first_visible {
-                    let stem_ok = matches!(prog.layers.get(0).map(|l| &l.op), Some(LayerOp::Conv { .. }))
+                    let stem_ok = matches!(prog.layers.first().map(|l| &l.op), Some(LayerOp::Conv { .. }))
                         && conv_prev.get(&first_layer).copied().flatten() == Some(0);
-                    if stem_ok {
-                        if let (Some(stem_sh), Some(first_sh)) = (
-                            match prog.layers.get(0).map(|l| &l.op) {
+                    if stem_ok
+                        && let (Some(stem_sh), Some(first_sh)) = (
+                            match prog.layers.first().map(|l| &l.op) {
                                 Some(LayerOp::Conv { shape, .. }) => Some(*shape),
                                 _ => None,
                             },
@@ -1476,7 +2109,6 @@ impl Int8Plan {
                                 }
                             }
                         }
-                    }
                 }
             }
             chains = viable;
@@ -1564,7 +2196,7 @@ impl Int8Plan {
                     continue;
                 }
                 let out_ws = hh * ww;
-                let c1_alloc = ((total_c + 63) / 64 * 64 / 16).max(1);
+                let c1_alloc = (total_c.div_ceil(64) * 64 / 16).max(1);
                 let Ok(mut buffer) = dev.alloc(
                     c1_alloc * out_ws * 16 + 65536,
                     data_flags,
@@ -1600,6 +2232,7 @@ impl Int8Plan {
         }
 
         let mut models: Vec<ConvI8Model> = Vec::new();
+        let mut fb_convs: Vec<FbConvCache> = Vec::new();
         let mut gemms: Vec<GemmModel> = Vec::new();
         let mut gemm_i8: Vec<ConvI8Model> = Vec::new();
         let mut steps: Vec<Step> = Vec::new();
@@ -1670,8 +2303,16 @@ impl Int8Plan {
                             bias_owned = Some(fb);
                             (&shape_owned, &weight_owned, bias_owned.as_deref())
                         } else {
-                            (&*shape, &weight[..], bias.as_deref())
+                            (shape, &weight[..], bias.as_deref())
                         };
+                    let in_native: Option<NativeVal> = if in_name == &input_name {
+                        None
+                    } else {
+                        match vals.get(in_name)? {
+                            PlanVal::Native(v) => Some(*v),
+                            _ => return None,
+                        }
+                    };
                     let (base_opt, fill, in_val_q, in_c, in_h, in_w) =
                         if in_name == &input_name {
                             (None, true, input_q, shape.in_c, shape.in_h, shape.in_w)
@@ -1699,9 +2340,9 @@ impl Int8Plan {
                     let mut ew_fuse: Option<(usize, Option<usize>, NativeVal, I8EwAdd)> = None;
                     if !shape.is_depthwise() && !forced_conv_q.contains_key(&li) {
                         let mut cand: Option<(usize, Option<usize>, String)> = None;
-                        if !clip_after.contains_key(&li) {
-                            if let Some(nl) = prog.layers.get(li + 1) {
-                                if matches!(
+                        if !clip_after.contains_key(&li)
+                            && let Some(nl) = prog.layers.get(li + 1)
+                                && matches!(
                                     nl.op,
                                     LayerOp::Eltwise { op }
                                         if matches!(op, crate::ops::eltwise::EltwiseOp::Add)
@@ -1710,13 +2351,11 @@ impl Int8Plan {
                                 {
                                     cand = Some((li + 1, None, out.clone()));
                                 }
-                            }
-                        }
-                        if cand.is_none() {
-                            if let Some(&ci) = clip_after.get(&li) {
+                        if cand.is_none()
+                            && let Some(&ci) = clip_after.get(&li) {
                                 let clip = &prog.layers[ci];
-                                if let LayerOp::Clip { min, max } = &clip.op {
-                                    if *min == 0.0
+                                if let LayerOp::Clip { min, max } = &clip.op
+                                    && *min == 0.0
                                         && *max > 0.0
                                         && clip.inputs.len() == 1
                                         && clip.inputs[0] == out
@@ -1737,9 +2376,9 @@ impl Int8Plan {
                                                     .any(|x| x == &clip.output)
                                             })
                                             .count();
-                                        if conv_uses == 1 && clip_uses == 1 {
-                                            if let Some(al) = prog.layers.get(ci + 1) {
-                                                if matches!(
+                                        if conv_uses == 1 && clip_uses == 1
+                                            && let Some(al) = prog.layers.get(ci + 1)
+                                                && matches!(
                                                     al.op,
                                                     LayerOp::Eltwise { op }
                                                         if matches!(
@@ -1758,12 +2397,8 @@ impl Int8Plan {
                                                         clip.output.clone(),
                                                     ));
                                                 }
-                                            }
-                                        }
                                     }
-                                }
                             }
-                        }
                         if let Some((add_li, conv_clip_li, main_out)) = cand {
                             let add_layer = &prog.layers[add_li];
                             let only_this_use = prog.layers.iter().all(|ll| {
@@ -1779,10 +2414,10 @@ impl Int8Plan {
                                 .iter()
                                 .find(|x| *x != &main_out)
                                 .cloned();
-                            if only_this_use {
-                                if let Some(one) = other_name {
-                                    if let Some(PlanVal::Native(ov)) = vals.get(&one) {
-                                        if ov.c == shape.out_c
+                            if only_this_use
+                                && let Some(one) = other_name
+                                    && let Some(PlanVal::Native(ov)) = vals.get(&one)
+                                        && ov.c == shape.out_c
                                             && ov.h == shape.out_h()
                                             && ov.w == shape.out_w()
                                             && ov.out_ws == shape.out_h() * shape.out_w()
@@ -1830,9 +2465,6 @@ impl Int8Plan {
                                             };
                                             ew_fuse = Some((add_li, add_clip_li, *ov, ew));
                                         }
-                                    }
-                                }
-                            }
                         }
                     }
                     let q_out = if let Some(&q) = forced_conv_q.get(&li) {
@@ -1841,11 +2473,10 @@ impl Int8Plan {
                         }
                         q
                     } else if let Some((add_li, add_clip_li, _ov, ew)) = ew_fuse {
-                        if ew.relu_before {
-                            if let Some(&ci) = clip_after.get(&li) {
+                        if ew.relu_before
+                            && let Some(&ci) = clip_after.get(&li) {
                                 fused_clips.insert(ci);
                             }
-                        }
                         if let Some(ci) = add_clip_li {
                             fused_clips.insert(ci);
                             if let LayerOp::Clip { max, .. } = &prog.layers[ci].op {
@@ -1958,7 +2589,7 @@ impl Int8Plan {
                     let preserve_order =
                         row_bands.is_some() || preserve_order_layers.contains(&li);
                     let ext_out = conv_ext_out.get(&li).copied();
-                    let model = ConvI8Model::new_with_plan_ext(
+                    let model_res = ConvI8Model::new_with_plan_ext(
                         dev, shape, &wq, &bias_q, q, Some(&w_scales),
                         direct, nt_opt, single_sc, ew_add_opt, argb_ok, None, single_sc,
                         row_bands.clone(), preserve_order, ext_out,
@@ -1972,8 +2603,216 @@ impl Int8Plan {
                             direct, nt_opt, single_sc, ew_add_opt, false, None, false,
                             None, false, ext_out,
                         )
-                    })
-                    .ok()?;
+                    });
+                    let model = match model_res {
+                        Ok(m) => m,
+                        Err(e) => {
+                            if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
+                                eprintln!("model {out} build failed: {e}");
+                            }
+                            let is_1x1 = shape.kh == 1
+                                && shape.kw == 1
+                                && shape.groups == 1
+                                && shape.stride_h == 1
+                                && shape.stride_w == 1
+                                && shape.pad_top == 0
+                                && shape.pad_left == 0
+                                && shape.pad_bottom == 0
+                                && shape.pad_right == 0;
+                            if is_1x1 && in_native.is_some() {
+                                let v = in_native.unwrap();
+                                let qout = if let Some(&ci) = clip_after.get(&li) {
+                                    if let LayerOp::Clip { max, .. } = prog.layers[ci].op {
+                                        fused_clips.insert(ci);
+                                        if let Some(&(mn, mx)) =
+                                            ranges.get(&prog.layers[ci].output)
+                                        {
+                                            let hi = mx.min(max);
+                                            if hi > mn {
+                                                fb_quant_range(mn, hi).unwrap_or_else(|| {
+                                                    Q {
+                                                        scale: 6.0 / 255.0,
+                                                        zp: -128,
+                                                    }
+                                                })
+                                            } else {
+                                                Q {
+                                                    scale: 6.0 / 255.0,
+                                                    zp: -128,
+                                                }
+                                            }
+                                        } else {
+                                            Q {
+                                                scale: 6.0 / 255.0,
+                                                zp: -128,
+                                            }
+                                        }
+                                    } else {
+                                        let (mn, mx) = *ranges.get(&out)?;
+                                        quant_range(mn, mx)?
+                                    }
+                                } else {
+                                    let (mn, mx) = *ranges.get(&out)?;
+                                    quant_range(mn, mx)?
+                                };
+                                let dims = prog.shapes.get(&out)?.clone();
+                                let idims = prog
+                                    .shapes
+                                    .get(&layer.inputs[0])
+                                    .cloned()
+                                    .unwrap_or_else(|| vec![1, v.c, v.h, v.w]);
+                                let wf: Vec<f32> =
+                                    weight.iter().map(|&u| half::to_f32(u)).collect();
+                                let bf: Vec<f32> =
+                                    bias.map(|b| b.to_vec()).unwrap_or_default();
+                                let nv = fb_add_step(
+                                    dev,
+                                    &mut add_bufs,
+                                    &mut steps,
+                                    &out,
+                                    &dims,
+                                    qout,
+                                    FbOp::Conv1x1 {
+                                        weight: Arc::new(wf),
+                                        bias: Arc::new(bf),
+                                    },
+                                    vec![FbInput::Native { val: v, dims: idims }],
+                                    data_flags,
+                                )?;
+                                vals.insert(out.clone(), PlanVal::Native(nv));
+                                if let Some(&ci) = clip_after.get(&li) {
+                                    vals.insert(
+                                        prog.layers[ci].output.clone(),
+                                        PlanVal::Native(nv),
+                                    );
+                                }
+                                continue;
+                            }
+                            if in_native.is_some() {
+                                let v = in_native.unwrap();
+                                let qout = if let Some(&ci) = clip_after.get(&li) {
+                                    if let LayerOp::Clip { max, .. } = prog.layers[ci].op {
+                                        fused_clips.insert(ci);
+                                        if let Some(&(mn, mx)) =
+                                            ranges.get(&prog.layers[ci].output)
+                                        {
+                                            let hi = mx.min(max);
+                                            if hi > mn {
+                                                fb_quant_range(mn, hi).unwrap_or_else(|| {
+                                                    Q { scale: 6.0 / 255.0, zp: -128 }
+                                                })
+                                            } else {
+                                                Q { scale: 6.0 / 255.0, zp: -128 }
+                                            }
+                                        } else {
+                                            Q { scale: 6.0 / 255.0, zp: -128 }
+                                        }
+                                    } else {
+                                        let (mn, mx) = *ranges.get(&out)?;
+                                        quant_range(mn, mx)?
+                                    }
+                                } else {
+                                    let (mn, mx) = *ranges.get(&out)?;
+                                    quant_range(mn, mx)?
+                                };
+                                let dims = prog.shapes.get(&out)?.clone();
+                                let idims = prog
+                                    .shapes
+                                    .get(&layer.inputs[0])
+                                    .cloned()
+                                    .unwrap_or_else(|| vec![1, v.c, v.h, v.w]);
+                                let bf: Vec<f32> =
+                                    bias.map(|b| b.to_vec()).unwrap_or_default();
+                                let mut cached_idx: Option<usize> = None;
+                                if shape.groups == 1 {
+                                    let total_ic = shape.in_c;
+                                    let taps = shape.kh * shape.kw;
+                                    let mut chunk = total_ic;
+                                    loop {
+                                        let mut cms: Vec<ConvModel> = Vec::new();
+                                        let mut ok = true;
+                                        let mut ic0 = 0usize;
+                                        while ic0 < total_ic {
+                                            let c = chunk.min(total_ic - ic0);
+                                            let sub = Conv2dShape {
+                                                in_c: c,
+                                                ..*shape
+                                            };
+                                            if !crate::ops::conv::conv_model_eligible(&sub) {
+                                                ok = false;
+                                                break;
+                                            }
+                                            let mut ws =
+                                                vec![0u16; shape.out_c * c * taps];
+                                            for oc in 0..shape.out_c {
+                                                let src =
+                                                    (oc * total_ic + ic0) * taps;
+                                                let dst = oc * c * taps;
+                                                ws[dst..dst + c * taps].copy_from_slice(
+                                                    &weight[src..src + c * taps],
+                                                );
+                                            }
+                                            match ConvModel::new_fused(
+                                                dev, sub, &ws, None, None,
+                                            ) {
+                                                Ok(m) => cms.push(m),
+                                                Err(_) => {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            ic0 += c;
+                                        }
+                                        if ok && !cms.is_empty() {
+                                            cached_idx = Some(fb_convs.len());
+                                            fb_convs.push(FbConvCache {
+                                                models: cms,
+                                                chunk,
+                                                out_c: shape.out_c,
+                                                in_h: shape.in_h,
+                                                in_w: shape.in_w,
+                                                bias: bf.clone(),
+                                            });
+                                            break;
+                                        }
+                                        if chunk <= 1 {
+                                            break;
+                                        }
+                                        chunk = chunk.div_ceil(2);
+                                    }
+                                }
+                                let op = if let Some(idx) = cached_idx {
+                                    FbOp::ConvCached { idx }
+                                } else {
+                                    FbOp::ConvF16 {
+                                        shape: *shape,
+                                        weight: Arc::new(weight.to_vec()),
+                                        bias: Arc::new(bf),
+                                    }
+                                };
+                                let nv = fb_add_step(
+                                    dev,
+                                    &mut add_bufs,
+                                    &mut steps,
+                                    &out,
+                                    &dims,
+                                    qout,
+                                    op,
+                                    vec![FbInput::Native { val: v, dims: idims }],
+                                    data_flags,
+                                )?;
+                                vals.insert(out.clone(), PlanVal::Native(nv));
+                                if let Some(&ci) = clip_after.get(&li) {
+                                    vals.insert(
+                                        prog.layers[ci].output.clone(),
+                                        PlanVal::Native(nv),
+                                    );
+                                }
+                                continue;
+                            }
+                            return None;
+                        }
+                    };
                     if std::env::var("RSRCNN_INT8_DEBUG").is_ok() {
                         let bands: Vec<_> = (0..model.n_tasks())
                             .map(|j| model.job_band(j))
@@ -2024,14 +2863,13 @@ impl Int8Plan {
                             );
                         }
                     }
-                    if let Some(&ci) = clip_after.get(&li) {
-                        if ci == li + 1 {
+                    if let Some(&ci) = clip_after.get(&li)
+                        && ci == li + 1 {
                             vals.insert(
                                 prog.layers[ci].output.clone(),
                                 PlanVal::Native(nv),
                             );
                         }
-                    }
                 }
                 LayerOp::MaxPool { shape } => {
                     let v = match vals.get(&layer.inputs[0])? {
@@ -2042,7 +2880,7 @@ impl Int8Plan {
                     let out_h = sh.out_h;
                     let out_w = sh.out_w;
                     let out_ws = out_h * out_w;
-                    let c1_alloc = ((v.c + 63) / 64 * 64 / 16).max(1);
+                    let c1_alloc = (v.c.div_ceil(64) * 64 / 16).max(1);
                     let mut buffer = dev
                         .alloc(c1_alloc * out_ws * 16 + 65536, data_flags)
                         .ok()?;
@@ -2092,6 +2930,53 @@ impl Int8Plan {
                     );
                 }
                 LayerOp::Concat { axis } => {
+                    let fast_concat = if *axis == 1 && layer.inputs.len() >= 2 {
+                        let mut hw: Option<(usize, usize)> = None;
+                        let mut ok = true;
+                        for inp in &layer.inputs {
+                            match vals.get(inp) {
+                                Some(PlanVal::Native(v)) if v.c % 16 == 0 => {
+                                    if let Some(x) = hw {
+                                        if x != (v.h, v.w) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    } else {
+                                        hw = Some((v.h, v.w));
+                                    }
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        ok && hw.is_some()
+                    } else {
+                        false
+                    };
+                    if !fast_concat {
+                        let mut fbins = Vec::with_capacity(layer.inputs.len());
+                        for inp in &layer.inputs {
+                            fbins.push(fb_resolve_input(inp, &vals, prog)?);
+                        }
+                        let (mn, mx) = *ranges.get(&out)?;
+                        let qout = fb_quant_range(mn, mx)?;
+                        let dims = prog.shapes.get(&out)?.clone();
+                        let nv = fb_add_step(
+                            dev,
+                            &mut add_bufs,
+                            &mut steps,
+                            &out,
+                            &dims,
+                            qout,
+                            FbOp::Concat { axis: *axis },
+                            fbins,
+                            data_flags,
+                        )?;
+                        vals.insert(out, PlanVal::Native(nv));
+                        continue;
+                    }
                     if *axis != 1 || layer.inputs.len() < 2 {
                         return None;
                     }
@@ -2146,7 +3031,7 @@ impl Int8Plan {
                         quant_range(mn, mx)?
                     };
                     let out_ws = hh * ww;
-                    let c1_alloc = ((total_c + 63) / 64 * 64 / 16).max(1);
+                    let c1_alloc = (total_c.div_ceil(64) * 64 / 16).max(1);
                     let mut buffer = dev
                         .alloc(c1_alloc * out_ws * 16 + 65536, data_flags)
                         .ok()?;
@@ -2185,8 +3070,74 @@ impl Int8Plan {
                         }),
                     );
                 }
-                LayerOp::Clip { .. } => return None,
+                LayerOp::Clip { min, max } => {
+                    let v = match vals.get(&layer.inputs[0])? {
+                        PlanVal::Native(v) => *v,
+                        _ => return None,
+                    };
+                    let (mn, mx) = *ranges.get(&out)?;
+                    let qout = fb_quant_range(mn, mx)?;
+                    let dims = prog.shapes.get(&out)?.clone();
+                    let idims = prog
+                        .shapes
+                        .get(&layer.inputs[0])
+                        .cloned()
+                        .unwrap_or_else(|| vec![1, v.c, v.h, v.w]);
+                    let lut = fb_make_lut(v.q, qout, |x| x.clamp(*min, *max));
+                    let nv = fb_add_step(
+                        dev,
+                        &mut add_bufs,
+                        &mut steps,
+                        &out,
+                        &dims,
+                        qout,
+                        FbOp::Lut(lut),
+                        vec![FbInput::Native { val: v, dims: idims }],
+                        data_flags,
+                    )?;
+                    vals.insert(out, PlanVal::Native(nv));
+                }
                 LayerOp::Eltwise { op } => {
+                    let fast_add = matches!(op, crate::ops::eltwise::EltwiseOp::Add)
+                        && layer.inputs.len() == 2
+                        && match (
+                            vals.get(&layer.inputs[0]),
+                            vals.get(&layer.inputs[1]),
+                        ) {
+                            (Some(PlanVal::Native(a)), Some(PlanVal::Native(b))) => {
+                                (a.c, a.h, a.w) == (b.c, b.h, b.w)
+                            }
+                            _ => false,
+                        };
+                    if !fast_add {
+                        if layer.inputs.len() != 2 {
+                            return None;
+                        }
+                        let fbi0 = fb_resolve_input(&layer.inputs[0], &vals, prog)?;
+                        let fbi1 = fb_resolve_input(&layer.inputs[1], &vals, prog)?;
+                        let (mn, mx) = *ranges.get(&out)?;
+                        let qout = fb_quant_range(mn, mx)?;
+                        let dims = prog.shapes.get(&out)?.clone();
+                        let bin = match op {
+                            crate::ops::eltwise::EltwiseOp::Add => FbBin::Add,
+                            crate::ops::eltwise::EltwiseOp::Sub => FbBin::Sub,
+                            crate::ops::eltwise::EltwiseOp::Mul => FbBin::Mul,
+                            crate::ops::eltwise::EltwiseOp::Max => FbBin::Max,
+                        };
+                        let nv = fb_add_step(
+                            dev,
+                            &mut add_bufs,
+                            &mut steps,
+                            &out,
+                            &dims,
+                            qout,
+                            FbOp::Binary(bin),
+                            vec![fbi0, fbi1],
+                            data_flags,
+                        )?;
+                        vals.insert(out, PlanVal::Native(nv));
+                        continue;
+                    }
                     if !matches!(op, crate::ops::eltwise::EltwiseOp::Add) {
                         return None;
                     }
@@ -2225,7 +3176,7 @@ impl Int8Plan {
                     let h = a.h;
                     let w = a.w;
                     let out_ws = h * w;
-                    let c1_alloc = ((c + 63) / 64 * 64 / 16).max(1);
+                    let c1_alloc = (c.div_ceil(64) * 64 / 16).max(1);
                     let mut buffer = dev
                         .alloc(c1_alloc * out_ws * 16 + 65536, data_flags)
                         .ok()?;
@@ -2285,15 +3236,42 @@ impl Int8Plan {
                         PlanVal::Native(v) => *v,
                         _ => return None,
                     };
-                    steps.push(Step::Gap {
-                        src: v.base,
-                        c: v.c,
-                        h: v.h,
-                        w: v.w,
-                        q: v.q,
-                        name: Arc::from(out.as_str()),
+                    let needs_native = prog.layers.iter().any(|ll| {
+                        matches!(ll.op, LayerOp::Conv { .. })
+                            && ll.inputs.iter().any(|x| x == &out)
                     });
-                    vals.insert(out, PlanVal::F32 { len: v.c });
+                    if needs_native {
+                        let (mn, mx) = *ranges.get(&out)?;
+                        let qout = fb_quant_range(mn, mx)?;
+                        let dims = prog.shapes.get(&out)?.clone();
+                        let idims = prog
+                            .shapes
+                            .get(&layer.inputs[0])
+                            .cloned()
+                            .unwrap_or_else(|| vec![1, v.c, v.h, v.w]);
+                        let nv = fb_add_step(
+                            dev,
+                            &mut add_bufs,
+                            &mut steps,
+                            &out,
+                            &dims,
+                            qout,
+                            FbOp::GlobalAvgPool,
+                            vec![FbInput::Native { val: v, dims: idims }],
+                            data_flags,
+                        )?;
+                        vals.insert(out, PlanVal::Native(nv));
+                    } else {
+                        steps.push(Step::Gap {
+                            src: v.base,
+                            c: v.c,
+                            h: v.h,
+                            w: v.w,
+                            q: v.q,
+                            name: Arc::from(out.as_str()),
+                        });
+                        vals.insert(out, PlanVal::F32 { len: v.c });
+                    }
                 }
                 LayerOp::Reshape { dims } => {
                     match vals.get(&layer.inputs[0])? {
@@ -2325,10 +3303,10 @@ impl Int8Plan {
                     let mut built_i8 = false;
                     if *alpha != 0.0 && *k > 0 && *n > 0 {
                         let in_name = &layer.inputs[0];
-                        if let Some(&(mn, mx)) = ranges.get(in_name) {
-                            if let Some(qin) = quant_range(mn, mx) {
-                                if let Some(&(omn, omx)) = ranges.get(&out) {
-                                    if let Some(qout) = quant_range(omn, omx) {
+                        if let Some(&(mn, mx)) = ranges.get(in_name)
+                            && let Some(qin) = quant_range(mn, mx)
+                                && let Some(&(omn, omx)) = ranges.get(&out)
+                                    && let Some(qout) = quant_range(omn, omx) {
                                         let mut w_nk = vec![0u16; n * k];
                                         for i in 0..*k {
                                             for o in 0..*n {
@@ -2398,9 +3376,6 @@ impl Int8Plan {
                                             built_i8 = true;
                                         }
                                     }
-                                }
-                            }
-                        }
                     }
                     if !built_i8 {
                         let gm = GemmModel::new(dev, *n, *k, weight_t).ok()?;
@@ -2483,23 +3458,46 @@ impl Int8Plan {
                             PlanVal::Native(v) => *v,
                             _ => return None,
                         };
-                        let oi = *output_index.get(&out)?;
-                        deferred_output_steps.push(Step::Output {
-                            src: src.base,
-                            out_idx: oi,
-                            c: src.c,
-                            h: src.h,
-                            w: src.w,
-                            q: src.q,
-                            sigmoid: true,
-                        });
-                        planned_outputs.insert(oi);
-                        vals.insert(
-                            out,
-                            PlanVal::F32 {
-                                len: src.c * src.h * src.w,
-                            },
-                        );
+                        if let Some(&oi) = output_index.get(&out) {
+                            deferred_output_steps.push(Step::Output {
+                                src: src.base,
+                                out_idx: oi,
+                                c: src.c,
+                                h: src.h,
+                                w: src.w,
+                                q: src.q,
+                                sigmoid: true,
+                            });
+                            planned_outputs.insert(oi);
+                            vals.insert(
+                                out,
+                                PlanVal::F32 {
+                                    len: src.c * src.h * src.w,
+                                },
+                            );
+                        } else {
+                            let (mn, mx) = *ranges.get(&out)?;
+                            let qout = fb_quant_range(mn, mx)?;
+                            let dims = prog.shapes.get(&out)?.clone();
+                            let idims = prog
+                                .shapes
+                                .get(&layer.inputs[0])
+                                .cloned()
+                                .unwrap_or_else(|| vec![1, src.c, src.h, src.w]);
+                            let lut = fb_make_lut(src.q, qout, |x| 1.0 / (1.0 + (-x).exp()));
+                            let nv = fb_add_step(
+                                dev,
+                                &mut add_bufs,
+                                &mut steps,
+                                &out,
+                                &dims,
+                                qout,
+                                FbOp::Lut(lut),
+                                vec![FbInput::Native { val: src, dims: idims }],
+                                data_flags,
+                            )?;
+                            vals.insert(out, PlanVal::Native(nv));
+                        }
                     }
                     crate::program::CpuOp::BatchNorm { g, b, m, v, eps } => {
                         let src = match vals.get(&layer.inputs[0])? {
@@ -2527,7 +3525,7 @@ impl Int8Plan {
                         let h = src.h;
                         let w = src.w;
                         let out_ws = h * w;
-                        let c1_alloc = ((c + 63) / 64 * 64 / 16).max(1);
+                        let c1_alloc = (c.div_ceil(64) * 64 / 16).max(1);
                         let step_name = if let Some(&ci) = bn_clip_after.get(&li) {
                             prog.layers[ci].output.clone()
                         } else {
@@ -2670,7 +3668,7 @@ impl Int8Plan {
                             q: qout,
                             np_dirty: false,
                         });
-                        let groups = (c + 15) / 16;
+                        let groups = c.div_ceil(16);
                         let mut mul = vec![0f32; groups * 16];
                         let mut add = vec![0f32; groups * 16];
                         let mut max_mul = 0f32;
@@ -2740,6 +3738,146 @@ impl Int8Plan {
                                 PlanVal::Native(nv),
                             );
                         }
+                    }
+                    crate::program::CpuOp::LeakyRelu { alpha } => {
+                        let v = match vals.get(&layer.inputs[0])? {
+                            PlanVal::Native(v) => *v,
+                            _ => return None,
+                        };
+                        let (mn, mx) = *ranges.get(&out)?;
+                        let qout = fb_quant_range(mn, mx)?;
+                        let dims = prog.shapes.get(&out)?.clone();
+                        let idims = prog
+                            .shapes
+                            .get(&layer.inputs[0])
+                            .cloned()
+                            .unwrap_or_else(|| vec![1, v.c, v.h, v.w]);
+                        let lut = fb_make_lut(v.q, qout, |x| {
+                            if x < 0.0 {
+                                x * *alpha
+                            } else {
+                                x
+                            }
+                        });
+                        let nv = fb_add_step(
+                            dev,
+                            &mut add_bufs,
+                            &mut steps,
+                            &out,
+                            &dims,
+                            qout,
+                            FbOp::Lut(lut),
+                            vec![FbInput::Native { val: v, dims: idims }],
+                            data_flags,
+                        )?;
+                        vals.insert(out, PlanVal::Native(nv));
+                    }
+                    crate::program::CpuOp::AvgPool { kh, kw, sh, sw, pads } => {
+                        let v = match vals.get(&layer.inputs[0])? {
+                            PlanVal::Native(v) => *v,
+                            _ => return None,
+                        };
+                        if pads.len() != 4 {
+                            return None;
+                        }
+                        let (mn, mx) = *ranges.get(&out)?;
+                        let qout = fb_quant_range(mn, mx)?;
+                        let dims = prog.shapes.get(&out)?.clone();
+                        let idims = prog
+                            .shapes
+                            .get(&layer.inputs[0])
+                            .cloned()
+                            .unwrap_or_else(|| vec![1, v.c, v.h, v.w]);
+                        let nv = fb_add_step(
+                            dev,
+                            &mut add_bufs,
+                            &mut steps,
+                            &out,
+                            &dims,
+                            qout,
+                            FbOp::AvgPool {
+                                kh: *kh,
+                                kw: *kw,
+                                sh: *sh,
+                                sw: *sw,
+                                pads: [pads[0], pads[1], pads[2], pads[3]],
+                            },
+                            vec![FbInput::Native { val: v, dims: idims }],
+                            data_flags,
+                        )?;
+                        vals.insert(out, PlanVal::Native(nv));
+                    }
+                    crate::program::CpuOp::ResizeBilinear {
+                        out_h,
+                        out_w,
+                        half_pixel,
+                    } => {
+                        let v = match vals.get(&layer.inputs[0])? {
+                            PlanVal::Native(v) => *v,
+                            _ => return None,
+                        };
+                        let (mn, mx) = *ranges.get(&out)?;
+                        let qout = fb_quant_range(mn, mx)?;
+                        let dims = prog.shapes.get(&out)?.clone();
+                        let idims = prog
+                            .shapes
+                            .get(&layer.inputs[0])
+                            .cloned()
+                            .unwrap_or_else(|| vec![1, v.c, v.h, v.w]);
+                        let nv = fb_add_step(
+                            dev,
+                            &mut add_bufs,
+                            &mut steps,
+                            &out,
+                            &dims,
+                            qout,
+                            FbOp::ResizeBilinear {
+                                out_h: *out_h,
+                                out_w: *out_w,
+                                half_pixel: *half_pixel,
+                            },
+                            vec![FbInput::Native { val: v, dims: idims }],
+                            data_flags,
+                        )?;
+                        vals.insert(out, PlanVal::Native(nv));
+                    }
+                    crate::program::CpuOp::ReduceMean { axes, keepdims }
+                    | crate::program::CpuOp::ReduceMax { axes, keepdims } => {
+                        let mean = matches!(
+                            kind,
+                            crate::program::CpuOp::ReduceMean { .. }
+                        );
+                        if axes.len() != 1 || axes[0] != 1 || !*keepdims {
+                            return None;
+                        }
+                        let v = match vals.get(&layer.inputs[0])? {
+                            PlanVal::Native(v) => *v,
+                            _ => return None,
+                        };
+                        let (mn, mx) = *ranges.get(&out)?;
+                        let qout = fb_quant_range(mn, mx)?;
+                        let dims = prog.shapes.get(&out)?.clone();
+                        let idims = prog
+                            .shapes
+                            .get(&layer.inputs[0])
+                            .cloned()
+                            .unwrap_or_else(|| vec![1, v.c, v.h, v.w]);
+                        let nv = fb_add_step(
+                            dev,
+                            &mut add_bufs,
+                            &mut steps,
+                            &out,
+                            &dims,
+                            qout,
+                            FbOp::Reduce {
+                                mean,
+                                axis: 1,
+                                keepdims: true,
+                            },
+                            vec![FbInput::Native { val: v, dims: idims }],
+                            data_flags,
+                        )?;
+                        vals.insert(out, PlanVal::Native(nv));
                     }
                     _ => return None,
                 },
@@ -2912,6 +4050,7 @@ impl Int8Plan {
             output_slots,
             input_q,
             gap_scratch: Vec::new(),
+            fb_convs,
         })
     }
 
@@ -2924,7 +4063,7 @@ impl Int8Plan {
                 if !ab.np_dirty {
                     return Ok(());
                 }
-                let bytes = ((ab.c + 15) / 16) * ab.out_ws * 16;
+                let bytes = ab.c.div_ceil(16) * ab.out_ws * 16;
                 ab.buffer.sync_from_device_range(0, bytes)
             }
         }
@@ -3246,9 +4385,9 @@ impl Int8Plan {
                     let ma = qa.scale * inv_out;
                     let mb = qb.scale * inv_out;
                     let cc = out_zp - a_off * ma - b_off * mb;
-                    let as_ = qa.scale;
-                    let bs_ = qb.scale;
-                    let c1 = (c + 15) / 16;
+                    let _as_ = qa.scale;
+                    let _bs_ = qb.scale;
+                    let c1 = c.div_ceil(16);
                     // Fixed-point NEON fast path: coefficients in Q14 i16 and a
                     // matching i32 constant. Falls back to f32 when the scale
                     // ratio does not fit i16.
@@ -3345,7 +4484,7 @@ impl Int8Plan {
                         }
                     }
                     let loop_end = std::time::Instant::now();
-                    let c1r = (c + 15) / 16;
+                    let c1r = c.div_ceil(16);
                     ab.buffer.sync_to_device_range(0, c1r * plane * 16)?;
                     if timing { t_add += loop_end - t1; t_sync += loop_end.elapsed(); }
                     if timing && verbose {
@@ -3382,7 +4521,7 @@ impl Int8Plan {
                         Base::Conv(i) => self.models[i].out_raw().as_ptr(),
                         Base::Add(i) => self.add_bufs[i].buffer.as_slice().as_ptr(),
                     };
-                    let groups = (c + 15) / 16;
+                    let groups = c.div_ceil(16);
                     let ab = &mut self.add_bufs[out];
                     let dst_ptr = ab.buffer.as_mut_slice().as_mut_ptr();
                     #[cfg(target_arch = "aarch64")]
@@ -3533,7 +4672,7 @@ impl Int8Plan {
                         Base::Conv(i) => self.models[i].out_raw().as_ptr(),
                         Base::Add(i) => self.add_bufs[i].buffer.as_slice().as_ptr(),
                     };
-                    let groups = (c + 15) / 16;
+                    let groups = c.div_ceil(16);
                     let out_ws = out_h * out_w;
                     let in_ws = h * w;
                     let dst_slice = self.add_bufs[out].buffer.as_mut_slice();
@@ -3927,7 +5066,7 @@ impl Int8Plan {
                     let out_w = in_w * fx;
                     let out_ws = out_h * out_w;
                     let in_ws = in_h * in_w;
-                    let groups = (c + 15) / 16;
+                    let groups = c.div_ceil(16);
                     let ab = &mut self.add_bufs[out];
                     let dst_ptr = ab.buffer.as_mut_slice().as_mut_ptr();
                     unsafe {
@@ -4077,7 +5216,7 @@ impl Int8Plan {
                         Base::Add(i) => self.add_bufs[i].buffer.as_slice(),
                     };
                     let plane = h * w;
-                    let c1 = (c + 15) / 16;
+                    let c1 = c.div_ceil(16);
                     let mut out = std::mem::take(&mut self.gap_scratch);
                     out.clear();
                     out.resize(c, 0.0);
@@ -4188,6 +5327,339 @@ impl Int8Plan {
                     let old = std::mem::replace(&mut f32_buf, out);
                     self.gap_scratch = old;
                 }
+                Step::Fallback {
+                    op,
+                    inputs,
+                    out,
+                    c,
+                    h,
+                    w,
+                    q: qout,
+                    name,
+                    orig_cpu: _,
+                } => {
+                    let tm0 = std::time::Instant::now();
+                    let plane = h * w;
+                    let groups = c.div_ceil(16);
+                    let bytes = groups * plane * 16;
+                    let direct_quant = cfg!(target_arch = "aarch64")
+                        && matches!(
+                            op.as_ref(),
+                            FbOp::AvgPool { .. } | FbOp::ResizeBilinear { .. }
+                        )
+                        && matches!(inputs.first(), Some(FbInput::Native { .. }));
+                    if direct_quant {
+                        #[cfg(target_arch = "aarch64")]
+                        unsafe {
+                            let FbInput::Native { val, .. } = &inputs[0] else {
+                                unreachable!()
+                            };
+                            self.sync_base(dev, val.base)?;
+                            let in_bytes = val.c.div_ceil(16) * val.h * val.w * 16;
+                            let src_ptr: *const u8 = match val.base {
+                                Base::Conv(i) => self.models[i].out_raw().as_ptr(),
+                                Base::Add(i) => self.add_bufs[i].buffer.as_slice().as_ptr(),
+                            };
+                            let src_slice =
+                                std::slice::from_raw_parts(src_ptr, in_bytes);
+                            let dst_slice =
+                                &mut self.add_bufs[out].buffer.as_mut_slice()[..bytes];
+                            match op.as_ref() {
+                                FbOp::AvgPool { kh, kw, sh, sw, pads } => {
+                                    fb_avgpool_i8(
+                                        src_slice, val, h, w, *kh, *kw, *sh, *sw,
+                                        pads[0], pads[1], qout, dst_slice,
+                                    );
+                                }
+                                FbOp::ResizeBilinear {
+                                    out_h,
+                                    out_w,
+                                    half_pixel,
+                                } => {
+                                    fb_resize_bilinear_i8(
+                                        src_slice, val, *out_h, *out_w, *half_pixel,
+                                        qout, dst_slice,
+                                    );
+                                }
+                                _ => unreachable!(),
+                            }
+                            self.add_bufs[out]
+                                .buffer
+                                .sync_to_device_range(0, bytes)?;
+                        }
+                    } else if let FbOp::Lut(lut) = op.as_ref() {
+                        let FbInput::Native { val, .. } = &inputs[0] else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "int8 lut fallback expects native input",
+                            ));
+                        };
+                        self.sync_base(dev, val.base)?;
+                        let src_owned: Option<Vec<u8>> = match val.base {
+                            Base::Add(i) => {
+                                Some(self.add_bufs[i].buffer.as_slice()[..bytes].to_vec())
+                            }
+                            Base::Conv(_) => None,
+                        };
+                        let src_ptr: *const u8 = match val.base {
+                            Base::Conv(i) => self.models[i].out_raw().as_ptr(),
+                            Base::Add(_) => src_owned.as_deref().unwrap().as_ptr(),
+                        };
+                        let dst_ptr = self.add_bufs[out].buffer.as_mut_slice().as_mut_ptr();
+                        for i in 0..bytes {
+                            unsafe {
+                                *dst_ptr.add(i) = *lut.get_unchecked(*src_ptr.add(i) as usize);
+                            }
+                        }
+                        self.add_bufs[out].buffer.sync_to_device_range(0, bytes)?;
+                    } else {
+                        let mut datas: Vec<(Vec<f32>, Vec<usize>)> =
+                            Vec::with_capacity(inputs.len());
+                        for inp in inputs {
+                            match inp {
+                                FbInput::Const { data, dims } => {
+                                    datas.push((data.as_ref().clone(), dims.clone()));
+                                }
+                                FbInput::Native { val, dims } => {
+                                    self.sync_base(dev, val.base)?;
+                                    let ci = val.c;
+                                    let pi = val.h * val.w;
+                                    let gi = ci.div_ceil(16);
+                                    let nb = gi * pi * 16;
+                                    let src_owned: Option<Vec<u8>> = match val.base {
+                                        Base::Add(i) => Some(
+                                            self.add_bufs[i].buffer.as_slice()[..nb].to_vec(),
+                                        ),
+                                        Base::Conv(_) => None,
+                                    };
+                                    let raw: &[u8] = match val.base {
+                                        Base::Conv(i) => self.models[i].out_raw(),
+                                        Base::Add(_) => src_owned.as_deref().unwrap(),
+                                    };
+                                    let mut data = vec![0f32; ci * pi];
+                                    fb_dequant_nchw(raw, ci, pi, val.q, &mut data);
+                                    datas.push((data, dims.clone()));
+                                }
+                            }
+                        }
+                        let outdata: Vec<f32> = match op.as_ref() {
+                            FbOp::Lut(_) => unreachable!(),
+                            FbOp::Binary(bin) => {
+                                let (a, ad) = &datas[0];
+                                let (b, bd) = &datas[1];
+                                let bop = match bin {
+                                    FbBin::Add => crate::cpu_kernels::BinOp::Add,
+                                    FbBin::Sub => crate::cpu_kernels::BinOp::Sub,
+                                    FbBin::Mul => crate::cpu_kernels::BinOp::Mul,
+                                    FbBin::Max => crate::cpu_kernels::BinOp::Max,
+                                };
+                                crate::cpu_kernels::binary_broadcast(bop, a, ad, b, bd)?
+                            }
+                            FbOp::AvgPool { kh, kw, sh, sw, pads } => {
+                                let (data, dims) = &datas[0];
+                                if dims.len() != 4 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "avgpool fallback expects 4D input",
+                                    ));
+                                }
+                                crate::cpu_kernels::avgpool_f32(
+                                    data, dims[1], dims[2], dims[3], h, w, *kh, *kw, *sh,
+                                    *sw, pads[0], pads[1],
+                                )
+                            }
+                            FbOp::ResizeBilinear { out_h, out_w, half_pixel } => {
+                                let (data, dims) = &datas[0];
+                                let n = dims.first().copied().unwrap_or(1);
+                                let ci = dims.get(1).copied().unwrap_or(1);
+                                let hi = dims.get(2).copied().unwrap_or(1);
+                                let wi = dims.get(3).copied().unwrap_or(1);
+                                crate::cpu_kernels::resize_bilinear(
+                                    data, n, ci, hi, wi, *out_h, *out_w, *half_pixel,
+                                )
+                            }
+                            FbOp::Reduce { mean, axis, .. } => {
+                                let (data, dims) = &datas[0];
+                                if *axis != 1 || dims.len() != 4 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "reduce fallback expects 4D axis1",
+                                    ));
+                                }
+                                let (ci, p) = (dims[1], dims[2] * dims[3]);
+                                let mut o = vec![f32::NEG_INFINITY; p];
+                                if *mean {
+                                    o.fill(0.0);
+                                    for ch in 0..ci {
+                                        for q in 0..p {
+                                            o[q] += data[ch * p + q];
+                                        }
+                                    }
+                                    for v in &mut o {
+                                        *v /= ci.max(1) as f32;
+                                    }
+                                } else {
+                                    for ch in 0..ci {
+                                        for q in 0..p {
+                                            let v = data[ch * p + q];
+                                            if v > o[q] {
+                                                o[q] = v;
+                                            }
+                                        }
+                                    }
+                                }
+                                o
+                            }
+                            FbOp::GlobalAvgPool => {
+                                let (data, dims) = &datas[0];
+                                if dims.len() != 4 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "gap fallback expects 4D input",
+                                    ));
+                                }
+                                let (ci, p) = (dims[1], dims[2] * dims[3]);
+                                let mut o = vec![0f32; ci];
+                                for ch in 0..ci {
+                                    let mut s = 0f32;
+                                    for q in 0..p {
+                                        s += data[ch * p + q];
+                                    }
+                                    o[ch] = s / p.max(1) as f32;
+                                }
+                                o
+                            }
+                            FbOp::Conv1x1 { weight, bias } => {
+                                let (data, dims) = &datas[0];
+                                if dims.len() != 4 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "conv1x1 fallback expects 4D input",
+                                    ));
+                                }
+                                let (in_c, hi, wi) = (dims[1], dims[2], dims[3]);
+                                let pixels = hi * wi;
+                                let out_c = c;
+                                if w != wi || h != hi || weight.len() < out_c * in_c {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "conv1x1 fallback shape mismatch",
+                                    ));
+                                }
+                                let mut o = vec![0f32; out_c * pixels];
+                                crate::cpu_kernels::matmul_f32_add(
+                                    &weight[..out_c * in_c],
+                                    data,
+                                    &mut o,
+                                    out_c,
+                                    in_c,
+                                    pixels,
+                                );
+                                for oc in 0..out_c {
+                                    if let Some(&bv) = bias.get(oc) {
+                                        let row = &mut o[oc * pixels..(oc + 1) * pixels];
+                                        for v in row {
+                                            *v += bv;
+                                        }
+                                    }
+                                }
+                                o
+                            }
+                            FbOp::ConvCached { idx } => {
+                                let (data, dims) = &datas[0];
+                                if dims.len() != 4 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "cached conv fallback expects 4D input",
+                                    ));
+                                }
+                                let cache = &mut self.fb_convs[*idx];
+                                cache.run(dev, data)?
+                            }
+                            FbOp::ConvF16 { shape, weight, bias } => {
+                                let (data, dims) = &datas[0];
+                                if dims.len() != 4 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "convf16 fallback expects 4D input",
+                                    ));
+                                }
+                                let in16: Vec<u16> = data
+                                    .iter()
+                                    .map(|&v| crate::half::from_f32(v))
+                                    .collect();
+                                let mut part =
+                                    crate::ops::conv::conv2d_f16(dev, *shape, &in16, weight)?;
+                                let out_c = shape.out_c;
+                                if !bias.is_empty() && out_c > 0 {
+                                    let atoms = part.len() / out_c;
+                                    for oc in 0..out_c {
+                                        if let Some(&bv) = bias.get(oc) {
+                                            let row = &mut part[oc * atoms..(oc + 1) * atoms];
+                                            for v in row {
+                                                *v += bv;
+                                            }
+                                        }
+                                    }
+                                }
+                                part
+                            }
+                            FbOp::Concat { axis } => {
+                                if *axis != 1 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "concat fallback expects axis1",
+                                    ));
+                                }
+                                let mut o = Vec::new();
+                                for (data, _) in &datas {
+                                    o.extend_from_slice(data);
+                                }
+                                o
+                            }
+                        };
+                        if outdata.len() < c * plane {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "int8 fallback output length mismatch",
+                            ));
+                        }
+                        if std::env::var("RSRCNN_FB_DEBUG").is_ok() {
+                            let mn = outdata.iter().cloned().fold(f32::INFINITY, f32::min);
+                            let mx = outdata.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                            let dims_s: Vec<_> =
+                                datas.iter().map(|d| d.1.clone()).collect();
+                            eprintln!(
+                                "fb {name}: in={dims_s:?} out=[{mn:.4},{mx:.4}] q=({:.6},{})",
+                                qout.scale, qout.zp
+                            );
+                        }
+                        let ab = &mut self.add_bufs[out];
+                        let dst = ab.buffer.as_mut_slice();
+                        if dst.len() < bytes {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "int8 fallback buffer too small",
+                            ));
+                        }
+                        fb_encode_nchw(&outdata, c, plane, qout, dst);
+                        ab.buffer.sync_to_device_range(0, bytes)?;
+                    }
+                    if timing {
+                        let e = tm0.elapsed();
+                        t_misc += e;
+                        if verbose {
+                            eprintln!("  i8 fallback {name}: {e:?}");
+                        }
+                    }
+                    if debug_dump {
+                        let ab = &self.add_bufs[out];
+                        let raw = ab.buffer.as_slice();
+                        let mut vf = vec![0f32; c * plane];
+                        fb_dequant_nchw(raw, c, plane, qout, &mut vf);
+                        debug_compare(&name, &vf);
+                    }
+                }
                 Step::F32Pass => {}
                 Step::GemmI8 {
                     model,
@@ -4273,13 +5745,12 @@ impl Int8Plan {
                 t_all.elapsed()
             );
         }
-        if let Some(bufs) = out_bufs.as_deref_mut() {
-            if self.single_f32 {
-                if let Some(t) = bufs.get_mut(0) {
+        if let Some(bufs) = out_bufs {
+            if self.single_f32
+                && let Some(t) = bufs.get_mut(0) {
                     t.dims = self.output_dims[0].clone();
                     t.data = f32_buf;
                 }
-            }
             return Ok(Vec::new());
         }
         if self.single_f32 {

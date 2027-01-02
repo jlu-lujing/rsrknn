@@ -1722,6 +1722,109 @@ pub(crate) fn avgpool_f32(
     pt: usize,
     pl: usize,
 ) -> Vec<f32> {
+    if kh == 3 && kw == 3 && sh == 2 && sw == 2 && pt == 1 && pl == 1 && w >= 2 && ow > 0 && oh > 0 {
+        // Fast 3x3/stride2/pad1 path: horizontal sums per row, then
+        // vectorised vertical sums with precomputed x-window counts.
+        let mut invx = vec![0f32; ow];
+        for ox in 0..ow {
+            let ix = (ox * 2) as isize - 1;
+            let mut cnt = 0usize;
+            for k in 0..3 {
+                let q = ix + k as isize;
+                if q >= 0 && q < w as isize {
+                    cnt += 1;
+                }
+            }
+            invx[ox] = 1.0 / cnt.max(1) as f32;
+        }
+        let ox_end = ((w - 2) / 2 + 1).min(ow);
+        let mut hsum = vec![0f32; h * ow];
+        let mut out = vec![0f32; c * oh * ow];
+        for ch in 0..c {
+            for y in 0..h {
+                let row = &x[(ch * h + y) * w..(ch * h + y + 1) * w];
+                let hs = &mut hsum[y * ow..(y + 1) * ow];
+                for ox in 0..ow {
+                    if ox >= 1 && ox < ox_end {
+                        let i = ox * 2 - 1;
+                        hs[ox] = row[i] + row[i + 1] + row[i + 2];
+                    } else {
+                        let ix = (ox * 2) as isize - 1;
+                        let mut s = 0f32;
+                        for k in 0..3 {
+                            let q = ix + k as isize;
+                            if q >= 0 && q < w as isize {
+                                s += row[q as usize];
+                            }
+                        }
+                        hs[ox] = s;
+                    }
+                }
+            }
+            for oy in 0..oh {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let outp = out.as_mut_ptr().add((ch * oh + oy) * ow);
+                    std::ptr::write_bytes(outp, 0u8, ow * 4);
+                    let mut yc = 0f32;
+                    for ky in 0..3 {
+                        let iy = (oy * 2) as isize + ky as isize - 1;
+                        if iy < 0 || iy >= h as isize {
+                            continue;
+                        }
+                        yc += 1.0;
+                        let hp = hsum.as_ptr().add(iy as usize * ow);
+                        let mut i = 0usize;
+                        while i + 4 <= ow {
+                            let a = vld1q_f32(outp.add(i));
+                            let b = vld1q_f32(hp.add(i));
+                            vst1q_f32(outp.add(i), vaddq_f32(a, b));
+                            i += 4;
+                        }
+                        while i < ow {
+                            *outp.add(i) += *hp.add(i);
+                            i += 1;
+                        }
+                    }
+                    let invy = 1.0 / yc.max(1.0);
+                    let mut i = 0usize;
+                    while i + 4 <= ow {
+                        let a = vld1q_f32(outp.add(i));
+                        let iv = vld1q_f32(invx.as_ptr().add(i));
+                        vst1q_f32(
+                            outp.add(i),
+                            vmulq_f32(vmulq_f32(a, iv), vdupq_n_f32(invy)),
+                        );
+                        i += 4;
+                    }
+                    while i < ow {
+                        *outp.add(i) *= invx[i] * invy;
+                        i += 1;
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let base = (ch * oh + oy) * ow;
+                    let mut yc = 0f32;
+                    for ky in 0..3 {
+                        let iy = (oy * 2) as isize + ky as isize - 1;
+                        if iy < 0 || iy >= h as isize {
+                            continue;
+                        }
+                        yc += 1.0;
+                        for ox in 0..ow {
+                            out[base + ox] += hsum[iy as usize * ow + ox];
+                        }
+                    }
+                    for ox in 0..ow {
+                        out[base + ox] *= invx[ox] / yc.max(1.0);
+                    }
+                }
+            }
+        }
+        return out;
+    }
     let mut out = vec![0f32; c * oh * ow];
     let mut hsum = vec![0f32; h * ow];
     let mut hcnt = vec![0f32; h * ow];
