@@ -279,9 +279,24 @@ struct CvtPlan {
     in_w: usize,
 }
 
+struct NpuTile {
+    model: Box<ConvModel>,
+    row0: usize,
+    rows: usize,
+    col0: usize,
+}
+
+struct NpuMatMul {
+    m: usize,
+    k: usize,
+    n: usize,
+    tiles: Vec<NpuTile>,
+}
+
 struct GenericPlan {
     convs: Vec<Option<Box<ConvModel>>>,
     cvts: Vec<Option<CvtPlan>>,
+    npu_mm: Vec<Option<NpuMatMul>>,
     small_gems: Vec<Option<Vec<f32>>>,
     seed: Vec<String>,
     move_inputs: HashSet<String>,
@@ -296,7 +311,7 @@ impl std::fmt::Debug for GenericPlan {
 impl GenericPlan {
     fn build(dev: &Device, prog: &Program) -> GenericPlan {
         let layers = &prog.layers;
-        let convs = layers
+        let convs: Vec<Option<Box<ConvModel>>> = layers
             .iter()
             .map(|layer| match &layer.op {
                 LayerOp::Conv { shape, weight, bias } if conv_model_eligible(shape) => {
@@ -447,6 +462,152 @@ impl GenericPlan {
                 })
             })
             .collect();
+        let npu_mm_enabled = std::env::var("RSRCNN_NO_NPU_MM").is_err();
+        let npu_mm: Vec<Option<NpuMatMul>> = layers
+            .iter()
+            .map(|layer| {
+                if !npu_mm_enabled {
+                    return None;
+                }
+                let LayerOp::Cpu {
+                    kind: CpuOp::MatMulQ8 { bq, scales, k, n, bias },
+                } = &layer.op
+                else {
+                    return None;
+                };
+                let in_dims = prog.shapes.get(&layer.inputs[0])?;
+                if in_dims.len() < 2 || *in_dims.last()? != *k {
+                    return None;
+                }
+                let m: usize = in_dims[..in_dims.len() - 1].iter().product();
+                if m == 0 || *k == 0 || *n == 0 {
+                    return None;
+                }
+                let mac = m.saturating_mul(*k).saturating_mul(*n);
+                if mac < 50_000_000 {
+                    return None;
+                }
+                let _ = bias;
+                // Choose a safe row-tile width for the ConvModel CBUF budget.
+                let mut tile_w = m.min(128);
+                loop {
+                    let probe_shape = Conv2dShape {
+                        in_c: *k,
+                        in_h: 1,
+                        in_w: tile_w,
+                        out_c: 16.min(*n),
+                        kh: 1,
+                        kw: 1,
+                        groups: 1,
+                        stride_h: 1,
+                        stride_w: 1,
+                        pad_top: 0,
+                        pad_left: 0,
+                        pad_bottom: 0,
+                        pad_right: 0,
+                    };
+                    if conv_model_eligible(&probe_shape) || tile_w <= 1 {
+                        break;
+                    }
+                    tile_w /= 2;
+                }
+                if !conv_model_eligible(&Conv2dShape {
+                    in_c: *k,
+                    in_h: 1,
+                    in_w: tile_w,
+                    out_c: 16.min(*n),
+                    kh: 1,
+                    kw: 1,
+                    groups: 1,
+                    stride_h: 1,
+                    stride_w: 1,
+                    pad_top: 0,
+                    pad_left: 0,
+                    pad_bottom: 0,
+                    pad_right: 0,
+                }) {
+                    return None;
+                }
+                let col_chunk = 4096usize.min(*n);
+                let kg = k.div_ceil(4);
+                let mut tiles: Vec<NpuTile> = Vec::new();
+                let mut col0 = 0usize;
+                while col0 < *n {
+                    let cols = col_chunk.min(*n - col0);
+                    let mut w16 = vec![0u16; cols * *k];
+                    for oc_l in 0..cols {
+                        let oc = col0 + oc_l;
+                        let sc = scales.get(oc).copied().unwrap_or(0.0);
+                        let jg = oc / 4;
+                        let lane = oc % 4;
+                        let dst = oc_l * *k;
+                        for g in 0..kg {
+                            let b = (jg * kg + g) * 16 + lane * 4;
+                            for t in 0..4 {
+                                let ic = g * 4 + t;
+                                if ic >= *k {
+                                    break;
+                                }
+                                w16[dst + ic] = from_f32(*bq.get(b + t).unwrap_or(&0) as f32 * sc);
+                            }
+                        }
+                    }
+                    let bias_chunk: Option<Vec<f32>> = bias
+                        .as_ref()
+                        .map(|b| (0..cols).map(|i| b.get(col0 + i).copied().unwrap_or(0.0)).collect());
+                    let mut row0 = 0usize;
+                    let mut ok = true;
+                    while row0 < m {
+                        let rows = tile_w.min(m - row0);
+                        let shape = Conv2dShape {
+                            in_c: *k,
+                            in_h: 1,
+                            in_w: rows,
+                            out_c: cols,
+                            kh: 1,
+                            kw: 1,
+                            groups: 1,
+                            stride_h: 1,
+                            stride_w: 1,
+                            pad_top: 0,
+                            pad_left: 0,
+                            pad_bottom: 0,
+                            pad_right: 0,
+                        };
+                        let model = match ConvModel::new_fused(
+                            dev,
+                            shape,
+                            &w16,
+                            bias_chunk.as_deref(),
+                            None,
+                        ) {
+                            Ok(m) => Box::new(m),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        };
+                        tiles.push(NpuTile {
+                            model,
+                            row0,
+                            rows,
+                            col0,
+                        });
+                        row0 += rows;
+                    }
+                    if !ok {
+                        return None;
+                    }
+                    col0 += cols;
+                }
+                Some(NpuMatMul {
+                    m,
+                    k: *k,
+                    n: *n,
+                    tiles,
+                })
+            })
+            .collect();
         let small_gems = layers
             .iter()
             .map(|layer| match &layer.op {
@@ -458,9 +619,15 @@ impl GenericPlan {
                 _ => None,
             })
             .collect();
+        if std::env::var("RSRCNN_GENERIC_DEBUG").is_ok() {
+            let n_conv = convs.iter().filter(|c| c.is_some()).count();
+            let n_cvt = cvts.iter().filter(|c| c.is_some()).count();
+            eprintln!("generic plan: convs cached {n_conv}, cvts cached {n_cvt}");
+        }
         GenericPlan {
             convs,
             cvts,
+            npu_mm,
             small_gems,
             seed,
             move_inputs,
@@ -4005,20 +4172,28 @@ impl Program {
                     let batch = x.dims[0];
                     let in_plane = shape.in_c * shape.in_h * shape.in_w;
                     let out_plane = shape.out_c * shape.out_h() * shape.out_w();
-                    let mut out = Vec::with_capacity(batch * out_plane);
                     let cached = generic_guard
                         .as_mut()
                         .and_then(|p| p.convs.get_mut(layer_idx))
                         .and_then(|c| c.as_mut());
                     if let Some(cm) = cached {
-                        for bi in 0..batch {
-                            let src = &x.data[bi * in_plane..(bi + 1) * in_plane];
-                            cm.fill_from_nchw_f32(src, shape.in_h, shape.in_w, None)?;
+                        if batch == 1 {
+                            cm.fill_from_nchw_f32(&x.data, shape.in_h, shape.in_w, None)?;
                             cm.submit_with_sync(dev, true)?;
-                            let part = cm.read_out_f32();
-                            out.extend_from_slice(&part);
+                            cm.read_out_f32()
+                        } else {
+                            let mut out = Vec::with_capacity(batch * out_plane);
+                            for bi in 0..batch {
+                                let src = &x.data[bi * in_plane..(bi + 1) * in_plane];
+                                cm.fill_from_nchw_f32(src, shape.in_h, shape.in_w, None)?;
+                                cm.submit_with_sync(dev, true)?;
+                                let part = cm.read_out_f32();
+                                out.extend_from_slice(&part);
+                            }
+                            out
                         }
                     } else {
+                        let mut out = Vec::with_capacity(batch * out_plane);
                         for bi in 0..batch {
                             let inp16: Vec<u16> = x.data[bi * in_plane..(bi + 1) * in_plane]
                                 .iter()
@@ -4035,10 +4210,13 @@ impl Program {
                                     }
                                 }
                             }
+                            if batch == 1 {
+                                return Ok(part);
+                            }
                             out.extend_from_slice(&part);
                         }
+                        out
                     }
-                    out
                 }
                 LayerOp::Clip { min, max } => {
                     let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
@@ -5659,8 +5837,34 @@ impl Program {
                     CpuOp::MatMulQ8 { bq, scales, k, n, bias } => {
                         let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                         let m = a.data.len() / *k;
-                        let b = bias.as_deref().unwrap_or(&[]);
-                        cpu_kernels::matmul_q8(&a.data, m, bq, scales, *k, *n, b)
+                        let use_npu = generic_guard
+                            .as_ref()
+                            .and_then(|p| p.npu_mm.get(layer_idx))
+                            .and_then(|m| m.as_ref())
+                            .map(|mm| mm.m == m && mm.k == *k && mm.n == *n)
+                            .unwrap_or(false);
+                        if use_npu {
+                            let mm = generic_guard
+                                .as_mut()
+                                .and_then(|p| p.npu_mm.get_mut(layer_idx))
+                                .and_then(|m| m.as_mut())
+                                .unwrap();
+                            let mut out = vec![0f32; mm.m * mm.n];
+                            for tile in mm.tiles.iter_mut() {
+                                tile.model
+                                    .fill_from_rows_f32(&a.data, mm.m, mm.k, tile.row0, tile.rows)?;
+                                tile.model.submit_with_sync(dev, true)?;
+                                tile.model.read_out_rows_f32_into(
+                                    &mut out[tile.row0 * mm.n..],
+                                    mm.n,
+                                    tile.col0,
+                                )?;
+                            }
+                            out
+                        } else {
+                            let b = bias.as_deref().unwrap_or(&[]);
+                            cpu_kernels::matmul_q8(&a.data, m, bq, scales, *k, *n, b)
+                        }
                     }
                     CpuOp::MatMulBiasW { b, k, n, bias, alpha, beta } => {
                         let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;

@@ -884,7 +884,6 @@ pub(crate) fn matmul_q8(
     n: usize,
     bias: &[f32],
 ) -> Vec<f32> {
-    let ng = n.div_ceil(4);
     let kg = k.div_ceil(4);
     let mut out: Vec<f32> = Vec::with_capacity(m * n);
     unsafe {
@@ -975,9 +974,35 @@ pub(crate) fn matmul_q8(
         }
     }
     #[cfg(target_arch = "aarch64")]
-    if n % 4 == 0 && std::arch::is_aarch64_feature_detected!("dotprod") {
+    if n >= 4 && std::arch::is_aarch64_feature_detected!("dotprod") {
+        let ng4 = n / 4;
         unsafe {
-            q8_rows_dotprod(&arep, &sas, m, bq, scales, bias, &mut out, kg, ng, n);
+            q8_rows_dotprod(&arep, &sas, m, bq, scales, bias, &mut out, kg, ng4, n);
+        }
+        if ng4 * 4 < n {
+            for r in 0..m {
+                let sa = sas[r];
+                if sa == 0.0 {
+                    continue;
+                }
+                let abase = r * kg * 16;
+                for j in ng4 * 4..n {
+                    let jg = j / 4;
+                    let lane = j % 4;
+                    let mut acc = 0i32;
+                    for g in 0..kg {
+                        let b = (jg * kg + g) * 16 + lane * 4;
+                        for t in 0..4 {
+                            acc += bq[b + t] as i32 * arep[abase + g * 16 + t] as i32;
+                        }
+                    }
+                    let mut v = acc as f32 * (sa * scales[j]);
+                    if j < bias.len() {
+                        v += bias[j];
+                    }
+                    out[r * n + j] = v;
+                }
+            }
         }
         return out;
     }

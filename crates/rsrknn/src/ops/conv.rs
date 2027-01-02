@@ -2442,6 +2442,60 @@ unsafe fn store_rgb_f16_row(dst: *mut u16, r: *const f32, g: *const f32, b: *con
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
+unsafe fn transpose4x4_conv(
+    r0: std::arch::aarch64::float32x4_t,
+    r1: std::arch::aarch64::float32x4_t,
+    r2: std::arch::aarch64::float32x4_t,
+    r3: std::arch::aarch64::float32x4_t,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let t0 = vtrn1q_f32(r0, r1);
+        let t1 = vtrn2q_f32(r0, r1);
+        let t2 = vtrn1q_f32(r2, r3);
+        let t3 = vtrn2q_f32(r2, r3);
+        let u0 = vreinterpretq_f32_f64(vtrn1q_f64(
+            vreinterpretq_f64_f32(t0),
+            vreinterpretq_f64_f32(t2),
+        ));
+        let u2 = vreinterpretq_f32_f64(vtrn2q_f64(
+            vreinterpretq_f64_f32(t0),
+            vreinterpretq_f64_f32(t2),
+        ));
+        let u1 = vreinterpretq_f32_f64(vtrn1q_f64(
+            vreinterpretq_f64_f32(t1),
+            vreinterpretq_f64_f32(t3),
+        ));
+        let u3 = vreinterpretq_f32_f64(vtrn2q_f64(
+            vreinterpretq_f64_f32(t1),
+            vreinterpretq_f64_f32(t3),
+        ));
+        (u0, u1, u2, u3)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_f16x8_as_f32x2(
+    src: *const u16,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let h = vreinterpretq_f16_u16(vld1q_u16(src));
+        (vcvt_f32_f16(vget_low_f16(h)), vcvt_high_f32_f16(h))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
 unsafe fn f32x8_to_f16x8(src: *const f32, dst: *mut u16) {
     unsafe {
         std::arch::asm!(
@@ -3211,45 +3265,85 @@ impl ConvModel {
                 let c2 = sl.c2;
                 let local_c_max = (self.in_c - sl.src_c0).min(sl.c1 * c2);
                 let c1_local = local_c_max.div_ceil(c2.max(1));
+                let pad_l = sl.pad_left.max(0) as usize;
                 for c1i in 0..c1_local {
                     let cbase = c1i * c2;
                     let lanes = (local_c_max - cbase).min(c2);
                     let dst_c1 = sl.off / 2 + c1i * sl.ih_p * sl.width_stride * c2;
                     for hh in hh_start..hh_end {
                         let oy = (sl.y_base + hh as isize) as usize;
-                        for ox in 0..w {
-                            let ww = ox + sl.pad_left.max(0) as usize;
+                        let mut ox = 0usize;
+                        #[cfg(target_arch = "aarch64")]
+                        if lanes == 8 && c2 == 8 && clamp.is_none() {
+                            unsafe {
+                                use std::arch::aarch64::*;
+                                let row_src_base =
+                                    (sl.src_c0 + cbase) * plane + oy * w;
+                                while ox + 4 <= w && ox + pad_l + 4 <= sl.width_stride {
+                                    let sp = src.as_ptr().add(row_src_base + ox);
+                                    let c0 = vld1q_f32(sp);
+                                    let c1v = vld1q_f32(sp.add(plane));
+                                    let c2v = vld1q_f32(sp.add(2 * plane));
+                                    let c3v = vld1q_f32(sp.add(3 * plane));
+                                    let c4v = vld1q_f32(sp.add(4 * plane));
+                                    let c5v = vld1q_f32(sp.add(5 * plane));
+                                    let c6v = vld1q_f32(sp.add(6 * plane));
+                                    let c7v = vld1q_f32(sp.add(7 * plane));
+                                    let (l0, l1, l2, l3) =
+                                        transpose4x4_conv(c0, c1v, c2v, c3v);
+                                    let (h0, h1, h2, h3) =
+                                        transpose4x4_conv(c4v, c5v, c6v, c7v);
+                                    let ww = ox + pad_l;
+                                    let dbase = dst_c1 + (hh * sl.width_stride + ww) * c2;
+                                    let d = words.as_mut_ptr().add(dbase);
+                                    vst1q_u16(
+                                        d,
+                                        vreinterpretq_u16_f16(vcvt_high_f16_f32(
+                                            vcvt_f16_f32(l0),
+                                            h0,
+                                        )),
+                                    );
+                                    vst1q_u16(
+                                        d.add(8),
+                                        vreinterpretq_u16_f16(vcvt_high_f16_f32(
+                                            vcvt_f16_f32(l1),
+                                            h1,
+                                        )),
+                                    );
+                                    vst1q_u16(
+                                        d.add(16),
+                                        vreinterpretq_u16_f16(vcvt_high_f16_f32(
+                                            vcvt_f16_f32(l2),
+                                            h2,
+                                        )),
+                                    );
+                                    vst1q_u16(
+                                        d.add(24),
+                                        vreinterpretq_u16_f16(vcvt_high_f16_f32(
+                                            vcvt_f16_f32(l3),
+                                            h3,
+                                        )),
+                                    );
+                                    ox += 4;
+                                }
+                            }
+                        }
+                        while ox < w {
+                            let ww = ox + pad_l;
                             if ww >= sl.width_stride {
+                                ox += 1;
                                 continue;
                             }
                             let didx = dst_c1 + (hh * sl.width_stride + ww) * c2;
-                            if lanes == 8 && c2 == 8 {
-                                let mut tmp = [0f32; 8];
-                                for l in 0..8 {
-                                    let mut v = src[(sl.src_c0 + cbase + l) * plane + oy * w + ox];
-                                    if let Some((lo, hi)) = clamp {
-                                        v = v.clamp(lo, hi);
-                                    }
-                                    tmp[l] = v;
+                            for l in 0..lanes {
+                                let mut v =
+                                    src[(sl.src_c0 + cbase + l) * plane + oy * w + ox];
+                                if let Some((lo, hi)) = clamp {
+                                    v = v.clamp(lo, hi);
                                 }
-                                #[cfg(target_arch = "aarch64")]
-                                unsafe {
-                                    f32x8_to_f16x8(tmp.as_ptr(), words.as_mut_ptr().add(didx));
-                                }
-                                #[cfg(not(target_arch = "aarch64"))]
-                                for l in 0..8 {
-                                    words[didx + l] = half::from_f32(tmp[l]);
-                                }
-                            } else {
-                                for l in 0..lanes {
-                                    let mut v =
-                                        src[(sl.src_c0 + cbase + l) * plane + oy * w + ox];
-                                    if let Some((lo, hi)) = clamp {
-                                        v = v.clamp(lo, hi);
-                                    }
-                                    words[didx + l] = half::from_f32(v);
-                                }
+                                words[didx + l] = half::from_f32(v);
                             }
+                            ox += 1;
                         }
                     }
                 }
@@ -3536,7 +3630,18 @@ impl ConvModel {
                         if lanes == 8 {
                             #[cfg(target_arch = "aarch64")]
                             unsafe {
-                                f16x8_to_f32x8(src, tmp.as_mut_ptr());
+                                use std::arch::aarch64::*;
+                                let h = vreinterpretq_f16_u16(vld1q_u16(src));
+                                let lo = vcvt_f32_f16(vget_low_f16(h));
+                                let hi = vcvt_high_f32_f16(h);
+                                tmp[0] = vgetq_lane_f32(lo, 0);
+                                tmp[1] = vgetq_lane_f32(lo, 1);
+                                tmp[2] = vgetq_lane_f32(lo, 2);
+                                tmp[3] = vgetq_lane_f32(lo, 3);
+                                tmp[4] = vgetq_lane_f32(hi, 0);
+                                tmp[5] = vgetq_lane_f32(hi, 1);
+                                tmp[6] = vgetq_lane_f32(hi, 2);
+                                tmp[7] = vgetq_lane_f32(hi, 3);
                             }
                             #[cfg(not(target_arch = "aarch64"))]
                             for (l, t) in tmp.iter_mut().enumerate() {
@@ -3570,6 +3675,135 @@ impl ConvModel {
         out
     }
 
+    /// Fill this 1x1 ConvModel from a row-major `[rows][k]` activation region
+    /// (`src` holds `src_rows` rows starting at `row0`, each of width `k`).
+    pub fn fill_from_rows_f32(
+        &mut self,
+        src: &[f32],
+        src_rows: usize,
+        k: usize,
+        row0: usize,
+        rows: usize,
+    ) -> io::Result<()> {
+        if self.shape.in_h != 1
+            || self.shape.in_w != rows
+            || self.shape.in_c != k
+            || src_rows < row0 + rows
+            || src.len() < src_rows * k
+            || self.slices.len() != 1
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fill_from_rows_f32: shape mismatch",
+            ));
+        }
+        let sl = self.slices[0].clone();
+        let all = self.in_buf.as_mut_slice();
+        let words: &mut [u16] =
+            unsafe { std::slice::from_raw_parts_mut(all.as_mut_ptr() as *mut u16, all.len() / 2) };
+        let c2 = sl.c2;
+        let c1_actual = k.div_ceil(c2);
+        let srcp = src.as_ptr();
+        for cbi in 0..c1_actual {
+            let cbase = cbi * c2;
+            let lanes = c2.min(k - cbase);
+            let base_dst = sl.off / 2 + cbi * sl.ih_p * sl.width_stride * c2;
+            let mut x = 0usize;
+            while x < rows {
+                if lanes == 8 && c2 == 8 {
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        let sp = srcp.add((row0 + x) * k + cbase);
+                        let v0 = vld1q_f32(sp);
+                        let v1 = vld1q_f32(sp.add(4));
+                        let h = vcvt_high_f16_f32(vcvt_f16_f32(v0), v1);
+                        vst1q_u16(
+                            words.as_mut_ptr().add(base_dst + x * c2),
+                            vreinterpretq_u16_f16(h),
+                        );
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    for l in 0..lanes {
+                        words[base_dst + x * c2 + l] =
+                            half::from_f32(unsafe { *srcp.add((row0 + x) * k + cbase + l) });
+                    }
+                } else {
+                    for l in 0..lanes {
+                        words[base_dst + x * c2 + l] =
+                            half::from_f32(src[(row0 + x) * k + cbase + l]);
+                    }
+                }
+                x += 1;
+            }
+        }
+        if self.cacheable {
+            self.in_buf.sync_to_device()?;
+        }
+        Ok(())
+    }
+
+    /// Read this 1x1 ConvModel's fp16 output (`[out_c][1][rows]`) into a
+    /// row-major `[rows][out_stride]` f32 matrix at column offset `col0`.
+    pub fn read_out_rows_f32_into(
+        &self,
+        out: &mut [f32],
+        out_stride: usize,
+        col0: usize,
+    ) -> io::Result<()> {
+        let rows = self.out_w;
+        let out_c = self.out_c;
+        if self.out_h != 1 || out.len() < rows * out_stride || col0 + out_c > out_stride {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read_out_rows_f32_into: shape mismatch",
+            ));
+        }
+        if !self.hw_out_fp16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read_out_rows_f32_into: expected fp16 output",
+            ));
+        }
+        let raw = self.out_buf.as_slice();
+        let rawp = raw.as_ptr() as *const u16;
+        let out_ptr = out.as_mut_ptr();
+        let c2 = self.out_c2;
+        let c1n = out_c.div_ceil(c2);
+        for x in 0..rows {
+            for cbi in 0..c1n {
+                let cbase = cbi * c2;
+                let lanes = c2.min(out_c - cbase);
+                let atom = cbi * self.out_ws * c2 + x * c2;
+                let dst = unsafe { out_ptr.add(x * out_stride + col0 + cbase) };
+                if lanes == 8 && c2 == 8 {
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        let h = vreinterpretq_f16_u16(vld1q_u16(rawp.add(atom)));
+                        let lo = vcvt_f32_f16(vget_low_f16(h));
+                        let hi = vcvt_high_f32_f16(h);
+                        vst1q_f32(dst, lo);
+                        vst1q_f32(dst.add(4), hi);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    for l in 0..8 {
+                        unsafe {
+                            *dst.add(l) = half::to_f32(*rawp.add(atom + l));
+                        }
+                    }
+                } else {
+                    for l in 0..lanes {
+                        unsafe {
+                            *dst.add(l) = half::to_f32(*rawp.add(atom + l));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn read_out_f32(&self) -> Vec<f32> {
         let raw = self.out_buf.as_slice();
         let plane = self.out_h * self.out_w;
@@ -3588,24 +3822,71 @@ impl ConvModel {
             for y in 0..self.out_h {
                 let atom_row = cstate + y * self.out_w * c2;
                 let pos_row = y * self.out_w;
+                #[cfg(target_arch = "aarch64")]
+                if self.hw_out_fp16 && lanes == 8 {
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        let mut x = 0usize;
+                        while x + 4 <= self.out_w {
+                            let row = (raw_ptr as *const u16).add(atom_row + x * 8);
+                            let (l0, h0) = load_f16x8_as_f32x2(row);
+                            let (l1, h1) = load_f16x8_as_f32x2(row.add(8));
+                            let (l2, h2) = load_f16x8_as_f32x2(row.add(16));
+                            let (l3, h3) = load_f16x8_as_f32x2(row.add(24));
+                            let (c0, c1v, c2v, c3v) = transpose4x4_conv(l0, l1, l2, l3);
+                            let (c4, c5, c6, c7) = transpose4x4_conv(h0, h1, h2, h3);
+                            let b = out_ptr.add(cbase * plane + pos_row + x);
+                            vst1q_f32(b, c0);
+                            vst1q_f32(b.add(plane), c1v);
+                            vst1q_f32(b.add(2 * plane), c2v);
+                            vst1q_f32(b.add(3 * plane), c3v);
+                            vst1q_f32(b.add(4 * plane), c4);
+                            vst1q_f32(b.add(5 * plane), c5);
+                            vst1q_f32(b.add(6 * plane), c6);
+                            vst1q_f32(b.add(7 * plane), c7);
+                            x += 4;
+                        }
+                        while x < self.out_w {
+                            let src = (raw_ptr as *const u16).add(atom_row + x * 8);
+                            let (lo, hi) = load_f16x8_as_f32x2(src);
+                            let pos = pos_row + x;
+                            *out_ptr.add(cbase * plane + pos) = vgetq_lane_f32(lo, 0);
+                            *out_ptr.add((cbase + 1) * plane + pos) = vgetq_lane_f32(lo, 1);
+                            *out_ptr.add((cbase + 2) * plane + pos) = vgetq_lane_f32(lo, 2);
+                            *out_ptr.add((cbase + 3) * plane + pos) = vgetq_lane_f32(lo, 3);
+                            *out_ptr.add((cbase + 4) * plane + pos) = vgetq_lane_f32(hi, 0);
+                            *out_ptr.add((cbase + 5) * plane + pos) = vgetq_lane_f32(hi, 1);
+                            *out_ptr.add((cbase + 6) * plane + pos) = vgetq_lane_f32(hi, 2);
+                            *out_ptr.add((cbase + 7) * plane + pos) = vgetq_lane_f32(hi, 3);
+                            x += 1;
+                        }
+                    }
+                    continue;
+                }
                 for x in 0..self.out_w {
                     let atom = atom_row + x * c2;
                     let pos = pos_row + x;
                     if self.hw_out_fp16 {
                         let src = unsafe { (raw_ptr as *const u16).add(atom) };
                         if lanes == 8 {
-                            let mut tmp = [0f32; 8];
                             #[cfg(target_arch = "aarch64")]
                             unsafe {
-                                f16x8_to_f32x8(src, tmp.as_mut_ptr());
+                                use std::arch::aarch64::*;
+                                let (lo, hi) = load_f16x8_as_f32x2(src);
+                                *out_ptr.add(cbase * plane + pos) = vgetq_lane_f32(lo, 0);
+                                *out_ptr.add((cbase + 1) * plane + pos) = vgetq_lane_f32(lo, 1);
+                                *out_ptr.add((cbase + 2) * plane + pos) = vgetq_lane_f32(lo, 2);
+                                *out_ptr.add((cbase + 3) * plane + pos) = vgetq_lane_f32(lo, 3);
+                                *out_ptr.add((cbase + 4) * plane + pos) = vgetq_lane_f32(hi, 0);
+                                *out_ptr.add((cbase + 5) * plane + pos) = vgetq_lane_f32(hi, 1);
+                                *out_ptr.add((cbase + 6) * plane + pos) = vgetq_lane_f32(hi, 2);
+                                *out_ptr.add((cbase + 7) * plane + pos) = vgetq_lane_f32(hi, 3);
                             }
                             #[cfg(not(target_arch = "aarch64"))]
-                            for (l, t) in tmp.iter_mut().enumerate() {
-                                *t = half::to_f32(unsafe { *src.add(l) });
-                            }
                             for l in 0..8 {
                                 unsafe {
-                                    *out_ptr.add((cbase + l) * plane + pos) = tmp[l];
+                                    *out_ptr.add((cbase + l) * plane + pos) =
+                                        half::to_f32(*src.add(l));
                                 }
                             }
                         } else {
