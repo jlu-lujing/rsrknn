@@ -629,6 +629,73 @@ pub struct DirectInput {
     pub plane_stride_atoms: usize,
 }
 
+/// Parameters for the fused Paddle affine HardSwish epilogue applied while
+/// copying a producer's native fp16 output into a consumer conv's input.
+#[derive(Clone, Copy, Debug)]
+pub struct HSwishAct {
+    pub mul_in: f32,
+    pub add_in: f32,
+    pub shift: f32,
+    pub lo: f32,
+    pub hi: f32,
+    pub div: f32,
+    pub mul_out: f32,
+    pub add_out: f32,
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn hswish_u16_slice(src: &[u16], dst: &mut [u16], p: HSwishAct) {
+    use std::arch::aarch64::*;
+    let n = src.len().min(dst.len());
+    unsafe {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let va = vdupq_n_f32(p.mul_in);
+        let vb = vdupq_n_f32(p.add_in);
+        let vs = vdupq_n_f32(p.shift);
+        let vlo = vdupq_n_f32(p.lo);
+        let vhi = vdupq_n_f32(p.hi);
+        let vinv = vdupq_n_f32(1.0 / p.div);
+        let vc = vdupq_n_f32(p.mul_out);
+        let vd = vdupq_n_f32(p.add_out);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let h = vreinterpretq_f16_u16(vld1q_u16(sp.add(i)));
+            let x0 = vcvt_f32_f16(vget_low_f16(h));
+            let x1 = vcvt_high_f32_f16(h);
+            let v0 = vaddq_f32(vmulq_f32(x0, va), vb);
+            let v1 = vaddq_f32(vmulq_f32(x1, va), vb);
+            let t0 = vminq_f32(vmaxq_f32(vaddq_f32(v0, vs), vlo), vhi);
+            let t1 = vminq_f32(vmaxq_f32(vaddq_f32(v1, vs), vlo), vhi);
+            let r0 = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v0, t0), vinv), vc), vd);
+            let r1 = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v1, t1), vinv), vc), vd);
+            let out = vcvt_high_f16_f32(vcvt_f16_f32(r0), r1);
+            vst1q_u16(dp.add(i), vreinterpretq_u16_f16(out));
+            i += 8;
+        }
+        while i < n {
+            let x = half::to_f32(*sp.add(i));
+            let v = x * p.mul_in + p.add_in;
+            let t = (v + p.shift).clamp(p.lo, p.hi);
+            let y = ((v * t) * (1.0 / p.div)) * p.mul_out + p.add_out;
+            *dp.add(i) = half::from_f32(y);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn hswish_u16_slice(src: &[u16], dst: &mut [u16], p: HSwishAct) {
+    let n = src.len().min(dst.len());
+    for i in 0..n {
+        let x = half::to_f32(src[i]);
+        let v = x * p.mul_in + p.add_in;
+        let t = (v + p.shift).clamp(p.lo, p.hi);
+        let y = ((v * t) * (1.0 / p.div)) * p.mul_out + p.add_out;
+        dst[i] = half::from_f32(y);
+    }
+}
+
 /// External fp16 activation surface added in the DPU EW stage after the conv
 /// (and its bias/BN epilogue). `dma` points at the first pixel of the task's
 /// output tile; `plane_stride_atoms` is the C1-plane stride of the tensor in
@@ -3178,8 +3245,9 @@ impl ConvModel {
             };
             let surf_override = direct.map(|d| {
                 // Row stride = real in_w atoms; hardware's surface step is
-                // (plane_stride - 4 rows) (cf. dma_strides).
-                (d.plane_stride_atoms.saturating_sub(4 * s.in_w)) as u32
+                // (plane_stride - 4 rows), wrapped to 28 bits below 4 rows
+                // (cf. dma_strides' negative surface stride for h < 4).
+                ((d.plane_stride_atoms as i64 - 4 * s.in_w as i64) as u32) & 0x0fff_ffff
             });
             let regs = make_conv2d_regs_fused(
                 &sub,
@@ -3543,6 +3611,34 @@ impl ConvModel {
         clamp: Option<(f32, f32)>,
         leaky: Option<f32>,
     ) -> io::Result<()> {
+        self.fill_from_native_core(src, src_h, src_w, src_ws, bias, clamp, leaky, None)
+    }
+
+    /// Like [`fill_from_native`](Self::fill_from_native), applying a fused
+    /// affine HardSwish epilogue to each copied fp16 value.
+    pub fn fill_from_native_hswish(
+        &mut self,
+        src: &[u16],
+        src_h: usize,
+        src_w: usize,
+        src_ws: usize,
+        p: HSwishAct,
+    ) -> io::Result<()> {
+        self.fill_from_native_core(src, src_h, src_w, src_ws, None, None, None, Some(p))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_from_native_core(
+        &mut self,
+        src: &[u16],
+        src_h: usize,
+        src_w: usize,
+        src_ws: usize,
+        bias: Option<&[f32]>,
+        clamp: Option<(f32, f32)>,
+        leaky: Option<f32>,
+        hswish: Option<HSwishAct>,
+    ) -> io::Result<()> {
         if src_w != self.in_w || src_h != self.in_h {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3553,16 +3649,15 @@ impl ConvModel {
             ));
         }
         let tl0 = std::time::Instant::now();
-        let actual_ws = src.len() / (src_ws.max(1) * 8).max(1);
         let src_c1 = if src_ws > 0 {
             src.len() / (src_ws * 8)
         } else {
             0
         };
-        let _ = actual_ws;
         let all = self.in_buf.as_mut_slice();
         let words: &mut [u16] =
             unsafe { std::slice::from_raw_parts_mut(all.as_mut_ptr() as *mut u16, all.len() / 2) };
+        let plain = bias.is_none() && clamp.is_none() && leaky.is_none() && hswish.is_none();
         for sl in &self.slices {
             if sl.use_nhwc || sl.c2 != 8 {
                 return Err(io::Error::new(
@@ -3572,13 +3667,49 @@ impl ConvModel {
             }
             let dst = &mut words[sl.off / 2..sl.off / 2 + sl.len];
             let src_block0 = sl.src_c0 / 8;
-            let plain = bias.is_none() && clamp.is_none() && leaky.is_none();
-            // Valid row range of this slice in the source tensor.
             let hh_start = (-sl.y_base).max(0) as usize;
             let hh_end = (src_h as isize - sl.y_base).clamp(0, sl.ih_p as isize) as usize;
             if hh_start >= hh_end {
                 continue;
             }
+            let apply = |srow: &[u16], drow: &mut [u16], base_c: usize| {
+                if let Some(p) = hswish {
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        hswish_u16_slice(srow, drow, p);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    hswish_u16_slice(srow, drow, p);
+                } else if plain {
+                    drow.copy_from_slice(srow);
+                } else if leaky.is_some() {
+                    epilogue_u16_slice(srow, drow, base_c, bias, clamp, leaky);
+                } else {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let mut b8 = [0u16; 8];
+                        if let Some(b) = bias {
+                            for l in 0..8 {
+                                let c = base_c + l;
+                                if c < b.len() {
+                                    b8[l] = half::from_f32(b[c]);
+                                }
+                            }
+                        }
+                        let (lo_h, hi_h) = match clamp {
+                            Some((lo, hi)) => (half::from_f32(lo), half::from_f32(hi)),
+                            None => (0xfc00u16, 0x7c00u16),
+                        };
+                        unsafe {
+                            epilogue_u16_row_h(srow, drow, b8, lo_h, hi_h);
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        epilogue_u16_slice(srow, drow, base_c, bias, clamp, leaky);
+                    }
+                }
+            };
             let colpad = sl.pad_left != 0 || sl.width_stride != src_w;
             if !colpad {
                 // Rows are contiguous within each block: one pass per block.
@@ -3597,38 +3728,7 @@ impl ConvModel {
                     }
                     let srow = &src[src_off..src_off + n];
                     let drow = &mut dst[dst_off..dst_off + n];
-                    if plain {
-                        drow.copy_from_slice(srow);
-                    } else if leaky.is_some() {
-                        let base_c = sl.src_c0 + bb * 8;
-                        epilogue_u16_slice(srow, drow, base_c, bias, clamp, leaky);
-                    } else {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            let base_c = sl.src_c0 + bb * 8;
-                            let mut b8 = [0u16; 8];
-                            if let Some(b) = bias {
-                                for l in 0..8 {
-                                    let c = base_c + l;
-                                    if c < b.len() {
-                                        b8[l] = half::from_f32(b[c]);
-                                    }
-                                }
-                            }
-                            let (lo_h, hi_h) = match clamp {
-                                Some((lo, hi)) => (half::from_f32(lo), half::from_f32(hi)),
-                                None => (0xfc00u16, 0x7c00u16),
-                            };
-                            unsafe {
-                                epilogue_u16_row_h(srow, drow, b8, lo_h, hi_h);
-                            }
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            let base_c = sl.src_c0 + bb * 8;
-                            epilogue_u16_slice(srow, drow, base_c, bias, clamp, leaky);
-                        }
-                    }
+                    apply(srow, drow, sl.src_c0 + bb * 8);
                 }
                 continue;
             }
@@ -3650,38 +3750,7 @@ impl ConvModel {
                     }
                     let srow = &src[src_off..src_off + n];
                     let drow = &mut dst[dst_off..dst_off + n];
-                    if plain {
-                        drow.copy_from_slice(srow);
-                    } else if leaky.is_some() {
-                        let base_c = sl.src_c0 + bb * 8;
-                        epilogue_u16_slice(srow, drow, base_c, bias, clamp, leaky);
-                    } else {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            let base_c = sl.src_c0 + bb * 8;
-                            let mut b8 = [0u16; 8];
-                            if let Some(b) = bias {
-                                for l in 0..8 {
-                                    let c = base_c + l;
-                                    if c < b.len() {
-                                        b8[l] = half::from_f32(b[c]);
-                                    }
-                                }
-                            }
-                            let (lo_h, hi_h) = match clamp {
-                                Some((lo, hi)) => (half::from_f32(lo), half::from_f32(hi)),
-                                None => (0xfc00u16, 0x7c00u16),
-                            };
-                            unsafe {
-                                epilogue_u16_row_h(srow, drow, b8, lo_h, hi_h);
-                            }
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            let base_c = sl.src_c0 + bb * 8;
-                            epilogue_u16_slice(srow, drow, base_c, bias, clamp, leaky);
-                        }
-                    }
+                    apply(srow, drow, sl.src_c0 + bb * 8);
                 }
             }
         }

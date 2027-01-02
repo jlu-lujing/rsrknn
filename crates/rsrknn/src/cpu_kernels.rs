@@ -711,6 +711,132 @@ pub(crate) fn clip_slice(x: &[f32], lo: f32, hi: f32) -> Vec<f32> {
     out
 }
 
+/// Fused Paddle HardSwish block:
+/// `y = ((x * mul_in + add_in) * clamp(x * mul_in + add_in + shift, lo, hi) / div) * mul_out + add_out`.
+/// Evaluated with the same per-operation fp32 rounding order as the unfused
+/// scalar ops (reciprocal multiply for the constant divisor).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hardswish_affine(
+    x: &[f32],
+    mul_in: f32,
+    add_in: f32,
+    shift: f32,
+    lo: f32,
+    hi: f32,
+    div: f32,
+    mul_out: f32,
+    add_out: f32,
+) -> Vec<f32> {
+    let n = x.len();
+    let mut out = vec![0f32; n];
+    let inv_div = 1.0 / div;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let p = x.as_ptr();
+        let q = out.as_mut_ptr();
+        let va = vdupq_n_f32(mul_in);
+        let vb = vdupq_n_f32(add_in);
+        let vs = vdupq_n_f32(shift);
+        let vlo = vdupq_n_f32(lo);
+        let vhi = vdupq_n_f32(hi);
+        let vinv = vdupq_n_f32(inv_div);
+        let vc = vdupq_n_f32(mul_out);
+        let vd = vdupq_n_f32(add_out);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let x0 = vld1q_f32(p.add(i));
+            let x1 = vld1q_f32(p.add(i + 4));
+            let x2 = vld1q_f32(p.add(i + 8));
+            let x3 = vld1q_f32(p.add(i + 12));
+            let v0 = vaddq_f32(vmulq_f32(x0, va), vb);
+            let v1 = vaddq_f32(vmulq_f32(x1, va), vb);
+            let v2 = vaddq_f32(vmulq_f32(x2, va), vb);
+            let v3 = vaddq_f32(vmulq_f32(x3, va), vb);
+            let t0 = vminq_f32(vmaxq_f32(vaddq_f32(v0, vs), vlo), vhi);
+            let t1 = vminq_f32(vmaxq_f32(vaddq_f32(v1, vs), vlo), vhi);
+            let t2 = vminq_f32(vmaxq_f32(vaddq_f32(v2, vs), vlo), vhi);
+            let t3 = vminq_f32(vmaxq_f32(vaddq_f32(v3, vs), vlo), vhi);
+            let r0 = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v0, t0), vinv), vc), vd);
+            let r1 = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v1, t1), vinv), vc), vd);
+            let r2 = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v2, t2), vinv), vc), vd);
+            let r3 = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v3, t3), vinv), vc), vd);
+            vst1q_f32(q.add(i), r0);
+            vst1q_f32(q.add(i + 4), r1);
+            vst1q_f32(q.add(i + 8), r2);
+            vst1q_f32(q.add(i + 12), r3);
+            i += 16;
+        }
+        while i + 4 <= n {
+            let v = vaddq_f32(vmulq_f32(vld1q_f32(p.add(i)), va), vb);
+            let t = vminq_f32(vmaxq_f32(vaddq_f32(v, vs), vlo), vhi);
+            let r = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v, t), vinv), vc), vd);
+            vst1q_f32(q.add(i), r);
+            i += 4;
+        }
+        while i < n {
+            let v = *p.add(i) * mul_in + add_in;
+            let t = (v + shift).clamp(lo, hi);
+            *q.add(i) = ((v * t) * inv_div) * mul_out + add_out;
+            i += 1;
+        }
+        return out;
+    }
+    #[allow(unreachable_code)]
+    for (o, &xv) in out.iter_mut().zip(x.iter()) {
+        let v = xv * mul_in + add_in;
+        let t = (v + shift).clamp(lo, hi);
+        *o = ((v * t) * inv_div) * mul_out + add_out;
+    }
+    out
+}
+
+/// Constant-zero ONNX Pad with contiguous inner-dimension row copies.
+pub(crate) fn pad_zero_f32(
+    x: &[f32],
+    dims: &[usize],
+    pads: &[usize],
+    out_dims: &[usize],
+) -> Vec<f32> {
+    let rank = dims.len();
+    let total_out: usize = out_dims.iter().product();
+    let mut out = vec![0f32; total_out];
+    if rank == 0 || x.is_empty() {
+        return out;
+    }
+    let outer = dims[..rank - 1].iter().product::<usize>().max(1);
+    let inner = dims[rank - 1];
+    let inner_pad = pads[rank - 1];
+    let mut src_st = vec![1usize; rank];
+    let mut dst_st = vec![1usize; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        src_st[i] = src_st[i + 1] * dims[i + 1];
+        dst_st[i] = dst_st[i + 1] * out_dims[i + 1];
+    }
+    if rank == 1 {
+        out[inner_pad..inner_pad + inner].copy_from_slice(x);
+        return out;
+    }
+    let mut cnt = vec![0usize; rank - 1];
+    for _ in 0..outer {
+        let mut sb = 0usize;
+        let mut db = inner_pad;
+        for d in 0..rank - 1 {
+            sb += cnt[d] * src_st[d];
+            db += (cnt[d] + pads[d]) * dst_st[d];
+        }
+        out[db..db + inner].copy_from_slice(&x[sb..sb + inner]);
+        for d in (0..rank - 1).rev() {
+            cnt[d] += 1;
+            if cnt[d] < dims[d] {
+                break;
+            }
+            cnt[d] = 0;
+        }
+    }
+    out
+}
+
 pub(crate) fn leaky_relu(x: &[f32], alpha: f32) -> Vec<f32> {
     let n = x.len();
     let mut out = vec![0f32; n];
