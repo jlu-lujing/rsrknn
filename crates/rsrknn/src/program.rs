@@ -60,7 +60,7 @@ fn make_matmul_weight_op(bf: Vec<f32>, k: usize, n: usize, bias: Option<Vec<f32>
     let q8_min: usize = std::env::var("RSRCNN_MATMUL_Q8_MIN")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(32768);
+        .unwrap_or(8192);
     if k.saturating_mul(n) >= q8_min {
         let (bq, scales) = cpu_kernels::q8_pack_weight(&bf, k, n);
         CpuOp::MatMulQ8 {
@@ -290,8 +290,10 @@ impl GenericPlan {
         let convs = layers
             .iter()
             .map(|layer| match &layer.op {
-                LayerOp::Conv { shape, weight, .. } if conv_model_eligible(shape) => {
-                    ConvModel::new(dev, *shape, weight).ok().map(Box::new)
+                LayerOp::Conv { shape, weight, bias } if conv_model_eligible(shape) => {
+                    ConvModel::new_fused(dev, *shape, weight, bias.as_deref(), None)
+                        .ok()
+                        .map(Box::new)
                 }
                 _ => None,
             })
@@ -3891,17 +3893,7 @@ impl Program {
                             let src = &x.data[bi * in_plane..(bi + 1) * in_plane];
                             cm.fill_from_nchw_f32(src, shape.in_h, shape.in_w, None)?;
                             cm.submit_with_sync(dev, true)?;
-                            let mut part = cm.read_out_f32();
-                            if let Some(b) = bias {
-                                let out_c = shape.out_c;
-                                let atoms = part.len() / out_c;
-                                for c in 0..out_c {
-                                    let bv = b[c];
-                                    for a in 0..atoms {
-                                        part[c * atoms + a] += bv;
-                                    }
-                                }
-                            }
+                            let part = cm.read_out_f32();
                             out.extend_from_slice(&part);
                         }
                     } else {
@@ -4280,8 +4272,20 @@ impl Program {
                         out
                     }
                     CpuOp::Identity => {
-                        let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        x.data.clone()
+                        let can_move = generic_guard
+                            .as_ref()
+                            .map(|p| p.move_inputs.contains(&layer.inputs[0]))
+                            .unwrap_or(false);
+                        if can_move {
+                            if let Some(t) = vals.remove(&layer.inputs[0]) {
+                                t.data
+                            } else {
+                                return Err(err("missing input"));
+                            }
+                        } else {
+                            let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                            x.data.clone()
+                        }
                     }
                     CpuOp::Pad { pads } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
@@ -4391,7 +4395,11 @@ impl Program {
                         let mut out = Vec::with_capacity(outer * idx_total * inner);
                         for o in 0..outer {
                             for &iv in &idx_t.data {
-                                let mut ii = iv.round() as i64;
+                                let mut ii = if iv >= 0.0 {
+                                    (iv + 0.5) as i64
+                                } else {
+                                    (iv - 0.5) as i64
+                                };
                                 if ii < 0 {
                                     ii += axis_len as i64;
                                 }
@@ -4413,7 +4421,11 @@ impl Program {
                         let mut out = Vec::with_capacity(outer * idx_total * inner);
                         for o in 0..outer {
                             for &iv in &idx_t.data {
-                                let mut ii = iv.round() as i64;
+                                let mut ii = if iv >= 0.0 {
+                                    (iv + 0.5) as i64
+                                } else {
+                                    (iv - 0.5) as i64
+                                };
                                 if ii < 0 {
                                     ii += axis_len as i64;
                                 }
@@ -4430,6 +4442,28 @@ impl Program {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                         let idx_t = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
                         let rank = x.dims.len();
+                        if rank == 2 && *axis == 1 {
+                            let rows = idx_t.dims[0].min(x.dims[0]);
+                            let cols = idx_t.dims[1];
+                            let xcols = x.dims[1];
+                            let mut out = Vec::with_capacity(rows * cols);
+                            for r in 0..rows {
+                                let ib = r * xcols;
+                                let ob = r * cols;
+                                for c in 0..cols {
+                                    let iv = idx_t.data[ob + c];
+                                    let gi = if iv >= 0.0 {
+                                        (iv + 0.5) as i64
+                                    } else {
+                                        (iv - 0.5) as i64
+                                    };
+                                    let gi = if gi < 0 { gi + xcols as i64 } else { gi };
+                                    let gi = gi.clamp(0, xcols.saturating_sub(1) as i64) as usize;
+                                    out.push(x.data[ib + gi]);
+                                }
+                            }
+                            return Ok(out);
+                        }
                         let mut dst_st = vec![1usize; rank];
                         let mut src_st = vec![1usize; rank];
                         for i in (0..rank.saturating_sub(1)).rev() {

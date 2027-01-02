@@ -2440,6 +2440,48 @@ unsafe fn store_rgb_f16_row(dst: *mut u16, r: *const f32, g: *const f32, b: *con
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn f32x8_to_f16x8(src: *const f32, dst: *mut u16) {
+    unsafe {
+        std::arch::asm!(
+            ".arch_extension fp16",
+            "ldr q1, [{s}]",
+            "ldr q2, [{s}, #16]",
+            "fcvtn v0.4h, v1.4s",
+            "fcvtn2 v0.8h, v2.4s",
+            "str q0, [{d}]",
+            s = in(reg) src,
+            d = in(reg) dst,
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn f16x8_to_f32x8(src: *const u16, dst: *mut f32) {
+    unsafe {
+        std::arch::asm!(
+            ".arch_extension fp16",
+            "ldr q0, [{s}]",
+            "fcvtl v1.4s, v0.4h",
+            "fcvtl2 v2.4s, v0.8h",
+            "str q1, [{d}]",
+            "str q2, [{d}, #16]",
+            s = in(reg) src,
+            d = in(reg) dst,
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            options(nostack),
+        );
+    }
+}
+
 impl ConvModel {
     /// Build the model: pack weights, allocate persistent buffers, build the
     /// register program and task descriptors.
@@ -3167,23 +3209,47 @@ impl ConvModel {
                 }
             } else {
                 let c2 = sl.c2;
-                for hh in hh_start..hh_end {
-                    let oy = (sl.y_base + hh as isize) as usize;
-                    for ox in 0..w {
-                        let ww = ox + sl.pad_left.max(0) as usize;
-                        if ww >= sl.width_stride {
-                            continue;
-                        }
-                        let dst_base = (hh * sl.width_stride + ww) * c2;
-                        let local_c_max = (self.in_c - sl.src_c0).min(sl.c1 * c2);
-                        for c in 0..local_c_max {
-                            let sc = sl.src_c0 + c;
-                            let mut v = src[sc * plane + oy * w + ox];
-                            if let Some((lo, hi)) = clamp {
-                                v = v.clamp(lo, hi);
+                let local_c_max = (self.in_c - sl.src_c0).min(sl.c1 * c2);
+                let c1_local = local_c_max.div_ceil(c2.max(1));
+                for c1i in 0..c1_local {
+                    let cbase = c1i * c2;
+                    let lanes = (local_c_max - cbase).min(c2);
+                    let dst_c1 = sl.off / 2 + c1i * sl.ih_p * sl.width_stride * c2;
+                    for hh in hh_start..hh_end {
+                        let oy = (sl.y_base + hh as isize) as usize;
+                        for ox in 0..w {
+                            let ww = ox + sl.pad_left.max(0) as usize;
+                            if ww >= sl.width_stride {
+                                continue;
                             }
-                            let idx = (c / c2) * sl.ih_p * sl.width_stride * c2 + dst_base + (c % c2);
-                            dst[idx] = half::from_f32(v);
+                            let didx = dst_c1 + (hh * sl.width_stride + ww) * c2;
+                            if lanes == 8 && c2 == 8 {
+                                let mut tmp = [0f32; 8];
+                                for l in 0..8 {
+                                    let mut v = src[(sl.src_c0 + cbase + l) * plane + oy * w + ox];
+                                    if let Some((lo, hi)) = clamp {
+                                        v = v.clamp(lo, hi);
+                                    }
+                                    tmp[l] = v;
+                                }
+                                #[cfg(target_arch = "aarch64")]
+                                unsafe {
+                                    f32x8_to_f16x8(tmp.as_ptr(), words.as_mut_ptr().add(didx));
+                                }
+                                #[cfg(not(target_arch = "aarch64"))]
+                                for l in 0..8 {
+                                    words[didx + l] = half::from_f32(tmp[l]);
+                                }
+                            } else {
+                                for l in 0..lanes {
+                                    let mut v =
+                                        src[(sl.src_c0 + cbase + l) * plane + oy * w + ox];
+                                    if let Some((lo, hi)) = clamp {
+                                        v = v.clamp(lo, hi);
+                                    }
+                                    words[didx + l] = half::from_f32(v);
+                                }
+                            }
                         }
                     }
                 }
@@ -3441,29 +3507,54 @@ impl ConvModel {
         let plane = self.out_h * self.out_w;
         let c2 = self.out_c2;
         let c1n = self.out_c.div_ceil(c2);
-        let mut out = vec![0f32; self.out_c * plane];
+        let mut out: Vec<f32> = Vec::with_capacity(self.out_c * plane);
+        unsafe {
+            out.set_len(self.out_c * plane);
+        }
+        let raw_ptr = raw.as_ptr();
+        let out_ptr = out.as_mut_ptr();
         for c1 in 0..c1n {
             let lanes = c2.min(self.out_c - c1 * c2);
-            let cbase = c1 * self.out_ws * c2;
+            let cbase = c1 * c2;
+            let cstate = c1 * self.out_ws * c2;
             for y in 0..self.out_h {
-                let atom_row = cbase + y * self.out_w * c2;
+                let atom_row = cstate + y * self.out_w * c2;
+                let pos_row = y * self.out_w;
                 for x in 0..self.out_w {
                     let atom = atom_row + x * c2;
-                    let pos = y * self.out_w + x;
+                    let pos = pos_row + x;
                     if self.hw_out_fp16 {
-                        let w16 = unsafe {
-                            std::slice::from_raw_parts(raw.as_ptr() as *const u16, raw.len() / 2)
-                        };
-                        for lane in 0..lanes {
-                            out[(c1 * c2 + lane) * plane + pos] = half::to_f32(w16[atom + lane]);
+                        let src = unsafe { (raw_ptr as *const u16).add(atom) };
+                        if lanes == 8 {
+                            let mut tmp = [0f32; 8];
+                            #[cfg(target_arch = "aarch64")]
+                            unsafe {
+                                f16x8_to_f32x8(src, tmp.as_mut_ptr());
+                            }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            for (l, t) in tmp.iter_mut().enumerate() {
+                                *t = half::to_f32(unsafe { *src.add(l) });
+                            }
+                            for l in 0..8 {
+                                unsafe {
+                                    *out_ptr.add((cbase + l) * plane + pos) = tmp[l];
+                                }
+                            }
+                        } else {
+                            for l in 0..lanes {
+                                unsafe {
+                                    *out_ptr.add((cbase + l) * plane + pos) =
+                                        half::to_f32(*src.add(l));
+                                }
+                            }
                         }
                     } else {
-                        let w32 = unsafe {
-                            std::slice::from_raw_parts(raw.as_ptr() as *const u32, raw.len() / 4)
-                        };
-                        for lane in 0..lanes {
-                            out[(c1 * c2 + lane) * plane + pos] =
-                                f32::from_bits(w32[atom + lane]);
+                        let src = unsafe { (raw_ptr as *const u32).add(atom) };
+                        for l in 0..lanes {
+                            unsafe {
+                                *out_ptr.add((cbase + l) * plane + pos) =
+                                    f32::from_bits(*src.add(l));
+                            }
                         }
                     }
                 }
