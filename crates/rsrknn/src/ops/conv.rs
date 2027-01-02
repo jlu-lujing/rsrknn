@@ -803,7 +803,6 @@ pub fn make_conv2d_regs_fused(
         p.is_depthwise,
     );
     let out_channel_field = p.out_channel_field as u32;
-    let effective_align_out = p.out_channel_field + 1;
     let out_precision: u32 = if hw_out_fp16 { 2 } else { 5 };
     let size_e: u32 = if hw_out_fp16 { 1 } else { 3 };
     let bs_size_e: u32 = if p.is_depthwise { 3 } else { size_e };
@@ -949,7 +948,7 @@ pub fn make_conv2d_regs_fused(
         e(
             T_DPU,
             DPU_SURFACE_ADD,
-            ((out_stride * 2.max(effective_align_out / 16)) as u32) << 4,
+            ((out_stride * 2) as u32) << 4,
         ),
     ];
 
@@ -3393,12 +3392,27 @@ impl ConvModel {
             let w32_bytes = block32 * s.kh * s.kw * aligned_in_c * FP16_BYTES;
             let weight_budget =
                 (RK_CBUF_BANKS - est_data_bank(&s) as usize) * CBUF_BANK_SIZE;
-            let mut oc_block = if s.out_c > 16 && w32_bytes <= weight_budget {
+            // Flat 1xW MatMul-shaped 1x1 convs benefit from much larger
+            // output-channel blocks: every task re-reads the whole input
+            // feature map from memory, so a wider weight block that still
+            // fits the remaining CBUF banks cuts input traffic and task
+            // count sharply.
+            let flat_1x1 = s.groups == 1 && s.kh == 1 && s.kw == 1 && s.in_h == 1;
+            let mut oc_block = if flat_1x1 {
+                let per_oc_bytes = aligned_in_c * FP16_BYTES * s.kh * s.kw;
+                let fit = (weight_budget / per_oc_bytes.max(1) / 16) * 16;
+                let want: usize = std::env::var("RSRCNN_CONV_OC_BLOCK")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&v: &usize| v >= 16)
+                    .unwrap_or(256);
+                want.min(fit.max(16)).max(16)
+            } else if s.out_c > 16 && w32_bytes <= weight_budget {
                 32
             } else {
                 16
             };
-            if !pg.use_nhwc && s.out_c > 16 {
+            if !pg.use_nhwc && s.out_c > 16 && !flat_1x1 {
                 let eval_candidate = |ocb: usize| -> Option<(usize, usize)> {
                     let tile_oc = ocb.min(s.out_c);
                     let taps = s.kh * s.kw;
@@ -4966,6 +4980,137 @@ impl ConvModel {
                     }
                 }
                 cbi += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a column slice `[src_col0, src_col0+cols)` of this 1x1 ConvModel
+    /// fp16 output into rows starting at `dst_row0`, writing to
+    /// `out[dst_row0 + x][dst_col + c]` with row stride `out_stride`.
+    /// `src_col0` and `cols` must be multiples of the 8-channel atom width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_out_col_slice_f32_into(
+        &self,
+        out: &mut [f32],
+        out_stride: usize,
+        dst_row0: usize,
+        dst_col: usize,
+        src_col0: usize,
+        cols: usize,
+    ) -> io::Result<()> {
+        let rows = self.out_w;
+        if self.out_h != 1
+            || !self.hw_out_fp16
+            || cols == 0
+            || src_col0 + cols > self.out_c
+            || self.out_c2 != 8
+            || src_col0 % 8 != 0
+            || cols % 8 != 0
+            || dst_col + cols > out_stride
+            || out.len() < (dst_row0 + rows) * out_stride
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read_out_col_slice_f32_into: shape mismatch",
+            ));
+        }
+        let raw = self.out_buf.as_slice();
+        let rawp = raw.as_ptr() as *const u16;
+        let out_ptr = out.as_mut_ptr();
+        let c2 = self.out_c2;
+        let cbi0 = src_col0 / c2;
+        let c1n = cols / c2;
+        let out_base = dst_row0 * out_stride + dst_col;
+        for x in 0..rows {
+            for ci in 0..c1n {
+                let cbi = cbi0 + ci;
+                let atom = cbi * self.out_ws * c2 + x * c2;
+                let dst = unsafe { out_ptr.add(out_base + x * out_stride + ci * c2) };
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let h = vreinterpretq_f16_u16(vld1q_u16(rawp.add(atom)));
+                    let lo = vcvt_f32_f16(vget_low_f16(h));
+                    let hi = vcvt_high_f32_f16(h);
+                    vst1q_f32(dst, lo);
+                    vst1q_f32(dst.add(4), hi);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for l in 0..8 {
+                    unsafe {
+                        *dst.add(l) = half::to_f32(*rawp.add(atom + l));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a 1x1 ConvModel fp16 output tile into a head-major layout
+    /// `[heads][m_total][head_dim]`. Source columns `[src_col0, src_col0+cols)`
+    /// are interpreted as local channels `0..cols` split into `heads` groups of
+    /// `head_dim` channels (`cols == heads * head_dim`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_out_head_layout_f32_into(
+        &self,
+        out: &mut [f32],
+        m_total: usize,
+        dst_row0: usize,
+        src_col0: usize,
+        cols: usize,
+        heads: usize,
+        head_dim: usize,
+    ) -> io::Result<()> {
+        let rows = self.out_w;
+        if self.out_h != 1
+            || !self.hw_out_fp16
+            || self.out_c2 != 8
+            || head_dim % 8 != 0
+            || heads == 0
+            || cols != heads * head_dim
+            || src_col0 % 8 != 0
+            || src_col0 + cols > self.out_c
+            || dst_row0 + rows > m_total
+            || out.len() < heads * m_total * head_dim
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read_out_head_layout_f32_into: shape mismatch",
+            ));
+        }
+        let raw = self.out_buf.as_slice();
+        let rawp = raw.as_ptr() as *const u16;
+        let out_ptr = out.as_mut_ptr();
+        let cbi0 = src_col0 / 8;
+        let blocks_per_head = head_dim / 8;
+        for hh in 0..heads {
+            let cbi_head = cbi0 + hh * blocks_per_head;
+            let head_base = hh * m_total * head_dim;
+            for x in 0..rows {
+                let dst_row = unsafe {
+                    out_ptr.add(head_base + (dst_row0 + x) * head_dim)
+                };
+                for bi in 0..blocks_per_head {
+                    let cbi = cbi_head + bi;
+                    let atom = cbi * self.out_ws * 8 + x * 8;
+                    let dst = unsafe { dst_row.add(bi * 8) };
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        let h = vreinterpretq_f16_u16(vld1q_u16(rawp.add(atom)));
+                        let lo = vcvt_f32_f16(vget_low_f16(h));
+                        let hi = vcvt_high_f32_f16(h);
+                        vst1q_f32(dst, lo);
+                        vst1q_f32(dst.add(4), hi);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    for l in 0..8 {
+                        unsafe {
+                            *dst.add(l) = half::to_f32(*rawp.add(atom + l));
+                        }
+                    }
+                }
             }
         }
         Ok(())

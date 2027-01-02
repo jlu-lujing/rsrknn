@@ -193,108 +193,556 @@ fn erf_scalar(x: f32) -> f32 {
     sign * (1.0 - 1.0 / p16)
 }
 
-pub(crate) fn softmax_last(x: &[f32], rows: usize, n: usize) -> Vec<f32> {
-    let mut out = vec![0f32; rows * n];
+#[inline]
+fn softmax_row_inplace(row: &mut [f32]) {
+    let n = row.len();
     if n == 0 {
-        return out;
+        return;
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
-        let xp = x.as_ptr();
-        let op = out.as_mut_ptr();
-        for r in 0..rows {
-            let p = xp.add(r * n);
-            let q = op.add(r * n);
-            let mut m0 = vdupq_n_f32(f32::NEG_INFINITY);
-            let mut m1 = m0;
-            let mut m2 = m0;
-            let mut m3 = m0;
-            let mut i = 0usize;
-            while i + 16 <= n {
-                m0 = vmaxq_f32(m0, vld1q_f32(p.add(i)));
-                m1 = vmaxq_f32(m1, vld1q_f32(p.add(i + 4)));
-                m2 = vmaxq_f32(m2, vld1q_f32(p.add(i + 8)));
-                m3 = vmaxq_f32(m3, vld1q_f32(p.add(i + 12)));
-                i += 16;
+        let p = row.as_mut_ptr();
+        // Max reduction over 4 independent vectors to hide latency.
+        let mut m0 = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut m1 = m0;
+        let mut m2 = m0;
+        let mut m3 = m0;
+        let mut i = 0usize;
+        while i + 16 <= n {
+            m0 = vmaxq_f32(m0, vld1q_f32(p.add(i)));
+            m1 = vmaxq_f32(m1, vld1q_f32(p.add(i + 4)));
+            m2 = vmaxq_f32(m2, vld1q_f32(p.add(i + 8)));
+            m3 = vmaxq_f32(m3, vld1q_f32(p.add(i + 12)));
+            i += 16;
+        }
+        m0 = vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3));
+        let mut m = vmaxvq_f32(m0);
+        while i + 4 <= n {
+            m = m.max(vmaxvq_f32(vld1q_f32(p.add(i))));
+            i += 4;
+        }
+        while i < n {
+            let v = *p.add(i);
+            if v > m {
+                m = v;
             }
-            while i + 4 <= n {
-                m0 = vmaxq_f32(m0, vld1q_f32(p.add(i)));
-                i += 4;
-            }
-            let mut m = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
-            while i < n {
-                m = m.max(*p.add(i));
-                i += 1;
-            }
-            let mv = vdupq_n_f32(m);
-            let mut s0 = vdupq_n_f32(0.0);
-            let mut s1 = vdupq_n_f32(0.0);
-            i = 0;
-            while i + 8 <= n {
-                let e0 = exp_vec(vsubq_f32(vld1q_f32(p.add(i)), mv));
-                let e1 = exp_vec(vsubq_f32(vld1q_f32(p.add(i + 4)), mv));
-                vst1q_f32(q.add(i), e0);
-                vst1q_f32(q.add(i + 4), e1);
-                s0 = vaddq_f32(s0, e0);
-                s1 = vaddq_f32(s1, e1);
-                i += 8;
-            }
-            while i + 4 <= n {
-                let e = exp_vec(vsubq_f32(vld1q_f32(p.add(i)), mv));
-                vst1q_f32(q.add(i), e);
-                s0 = vaddq_f32(s0, e);
-                i += 4;
-            }
-            let mut sum = vaddvq_f32(vaddq_f32(s0, s1));
-            while i < n {
-                let e = fast_exp(*p.add(i) - m);
-                *q.add(i) = e;
-                sum += e;
-                i += 1;
-            }
-            let inv = 1.0 / sum;
-            let iv = vdupq_n_f32(inv);
-            let mut j = 0usize;
-            while j + 16 <= n {
-                vst1q_f32(q.add(j), vmulq_f32(vld1q_f32(q.add(j)), iv));
-                vst1q_f32(q.add(j + 4), vmulq_f32(vld1q_f32(q.add(j + 4)), iv));
-                vst1q_f32(q.add(j + 8), vmulq_f32(vld1q_f32(q.add(j + 8)), iv));
-                vst1q_f32(q.add(j + 12), vmulq_f32(vld1q_f32(q.add(j + 12)), iv));
-                j += 16;
-            }
-            while j + 4 <= n {
-                vst1q_f32(q.add(j), vmulq_f32(vld1q_f32(q.add(j)), iv));
-                j += 4;
-            }
-            while j < n {
-                *q.add(j) *= inv;
-                j += 1;
-            }
+            i += 1;
+        }
+        // Exponentials (4 independent polynomial chains per iteration).
+        let mv = vdupq_n_f32(m);
+        let mut s0 = vdupq_n_f32(0.0);
+        let mut s1 = s0;
+        let mut s2 = s0;
+        let mut s3 = s0;
+        i = 0;
+        while i + 16 <= n {
+            let e0 = exp_vec(vsubq_f32(vld1q_f32(p.add(i)), mv));
+            let e1 = exp_vec(vsubq_f32(vld1q_f32(p.add(i + 4)), mv));
+            let e2 = exp_vec(vsubq_f32(vld1q_f32(p.add(i + 8)), mv));
+            let e3 = exp_vec(vsubq_f32(vld1q_f32(p.add(i + 12)), mv));
+            vst1q_f32(p.add(i), e0);
+            vst1q_f32(p.add(i + 4), e1);
+            vst1q_f32(p.add(i + 8), e2);
+            vst1q_f32(p.add(i + 12), e3);
+            s0 = vaddq_f32(s0, e0);
+            s1 = vaddq_f32(s1, e1);
+            s2 = vaddq_f32(s2, e2);
+            s3 = vaddq_f32(s3, e3);
+            i += 16;
+        }
+        s0 = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+        let mut sum = vaddvq_f32(s0);
+        while i + 4 <= n {
+            let e = exp_vec(vsubq_f32(vld1q_f32(p.add(i)), mv));
+            vst1q_f32(p.add(i), e);
+            sum += vaddvq_f32(e);
+            i += 4;
+        }
+        while i < n {
+            let e = fast_exp(*p.add(i) - m);
+            *p.add(i) = e;
+            sum += e;
+            i += 1;
+        }
+        let inv = 1.0 / sum;
+        let iv = vdupq_n_f32(inv);
+        let mut j = 0usize;
+        while j + 16 <= n {
+            vst1q_f32(p.add(j), vmulq_f32(vld1q_f32(p.add(j)), iv));
+            vst1q_f32(p.add(j + 4), vmulq_f32(vld1q_f32(p.add(j + 4)), iv));
+            vst1q_f32(p.add(j + 8), vmulq_f32(vld1q_f32(p.add(j + 8)), iv));
+            vst1q_f32(p.add(j + 12), vmulq_f32(vld1q_f32(p.add(j + 12)), iv));
+            j += 16;
+        }
+        while j + 4 <= n {
+            vst1q_f32(p.add(j), vmulq_f32(vld1q_f32(p.add(j)), iv));
+            j += 4;
+        }
+        while j < n {
+            *p.add(j) *= inv;
+            j += 1;
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    for r in 0..rows {
-        let row = &x[r * n..(r + 1) * n];
-        let orow = &mut out[r * n..(r + 1) * n];
+    {
         let mut m = f32::NEG_INFINITY;
-        for &v in row {
+        for &v in row.iter() {
             if v > m {
                 m = v;
             }
         }
         let mut sum = 0f32;
-        for (o, &v) in orow.iter_mut().zip(row.iter()) {
-            let e = fast_exp(v - m);
-            *o = e;
+        for v in row.iter_mut() {
+            let e = fast_exp(*v - m);
+            *v = e;
             sum += e;
         }
         let inv = 1.0 / sum;
-        for o in orow.iter_mut() {
-            *o *= inv;
+        for v in row.iter_mut() {
+            *v *= inv;
         }
     }
+}
+
+pub(crate) fn softmax_last(x: &[f32], rows: usize, n: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(rows * n);
+    unsafe {
+        out.set_len(rows * n);
+    }
+    if n == 0 {
+        return out;
+    }
+    for r in 0..rows {
+        let src = &x[r * n..(r + 1) * n];
+        let dst = &mut out[r * n..(r + 1) * n];
+        dst.copy_from_slice(src);
+        softmax_row_inplace(dst);
+    }
     out
+}
+
+/// Scalar reference attention (also used on non-aarch64 hosts).
+#[allow(clippy::too_many_arguments)]
+fn attention_scalar(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    batch: usize,
+    sq: usize,
+    sk: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+    head_major: bool,
+    scores: &mut [f32],
+) {
+    let hid = heads * head_dim;
+    for bi in 0..batch {
+        let qb = &q[bi * sq * hid..(bi + 1) * sq * hid];
+        let kb = &k[bi * sk * hid..(bi + 1) * sk * hid];
+        let vb = &v[bi * sk * hid..(bi + 1) * sk * hid];
+        let ob = &mut out[bi * sq * hid..(bi + 1) * sq * hid];
+        for h in 0..heads {
+            let ho = h * head_dim;
+            let (kh, vh): (&[f32], &[f32]) = if head_major {
+                (
+                    &k[h * sk * head_dim..(h + 1) * sk * head_dim],
+                    &v[h * sk * head_dim..(h + 1) * sk * head_dim],
+                )
+            } else {
+                (kb, vb)
+            };
+            let kstride = if head_major { head_dim } else { hid };
+            let kbase = if head_major { 0 } else { ho };
+            for s in 0..sq {
+                let qrow = &qb[s * hid + ho..s * hid + ho + head_dim];
+                let srow = &mut scores[s * sk..(s + 1) * sk];
+                for t in 0..sk {
+                    let krow = &kh[t * kstride + kbase..t * kstride + kbase + head_dim];
+                    let mut acc = 0f32;
+                    for d in 0..head_dim {
+                        acc += (qrow[d] * scale) * krow[d];
+                    }
+                    srow[t] = acc;
+                }
+                softmax_row_inplace(srow);
+            }
+            for s in 0..sq {
+                let srow = &scores[s * sk..(s + 1) * sk];
+                let orow = &mut ob[s * hid + ho..s * hid + ho + head_dim];
+                for c in 0..head_dim {
+                    let mut acc = 0f32;
+                    for t in 0..sk {
+                        acc += srow[t] * vh[t * kstride + kbase + c];
+                    }
+                    orow[c] = acc;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attention_neon(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    batch: usize,
+    sq: usize,
+    sk: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+    head_major: bool,
+    scores: &mut [f32],
+) {
+    unsafe {
+
+    use std::arch::aarch64::*;
+    let hid = heads * head_dim;
+    const NB: usize = 16;
+    let mut qh = vec![0f32; sq * head_dim];
+    let mut kt = vec![0f32; head_dim * NB];
+    let kb_rows = (4096 / head_dim.max(1)).clamp(1, 64);
+    let mut vtmp = vec![0f32; kb_rows * head_dim];
+    let qhp = qh.as_mut_ptr();
+    let ktp = kt.as_mut_ptr();
+    let vtp = vtmp.as_mut_ptr();
+    let scp = scores.as_mut_ptr();
+    let outp = out.as_mut_ptr();
+    for bi in 0..batch {
+        let qb = q.as_ptr().add(bi * sq * hid);
+        let kb = k.as_ptr().add(bi * sk * hid);
+        let vb = v.as_ptr().add(bi * sk * hid);
+        let ob = outp.add(bi * sq * hid);
+        for h in 0..heads {
+            let ho = h * head_dim;
+            // K/V are either row-major [seq][heads*dim] or pre-permuted to
+            // head-major [heads][seq][dim] during the MatMul readout.
+            let (kbase, vbase, kstride, vstride, kho) = if head_major {
+                (
+                    kb.add(h * sk * head_dim),
+                    vb.add(h * sk * head_dim),
+                    head_dim,
+                    head_dim,
+                    0usize,
+                )
+            } else {
+                (kb, vb, hid, hid, ho)
+            };
+            let scv = vdupq_n_f32(scale);
+            for s in 0..sq {
+                let src = qb.add(s * hid + ho);
+                let dst = qhp.add(s * head_dim);
+                let mut d = 0usize;
+                while d + 4 <= head_dim {
+                    vst1q_f32(dst.add(d), vmulq_f32(vld1q_f32(src.add(d)), scv));
+                    d += 4;
+                }
+                while d < head_dim {
+                    *dst.add(d) = *src.add(d) * scale;
+                    d += 1;
+                }
+            }
+            // QK^T, transposing NB key rows at a time into L1-resident kt.
+            let mut t0 = 0usize;
+            while t0 < sk {
+                let nb = NB.min(sk - t0);
+                let n4 = nb / 4 * 4;
+                let mut tj = 0usize;
+                while tj < n4 {
+                    let mut d0 = 0usize;
+                    while d0 + 4 <= head_dim {
+                        let r0 = vld1q_f32(kbase.add((t0 + tj) * kstride + kho + d0));
+                        let r1 = vld1q_f32(kbase.add((t0 + tj + 1) * kstride + kho + d0));
+                        let r2 = vld1q_f32(kbase.add((t0 + tj + 2) * kstride + kho + d0));
+                        let r3 = vld1q_f32(kbase.add((t0 + tj + 3) * kstride + kho + d0));
+                        let (o0, o1, o2, o3) = transpose4x4_f32(r0, r1, r2, r3);
+                        vst1q_f32(ktp.add(d0 * NB + tj), o0);
+                        vst1q_f32(ktp.add((d0 + 1) * NB + tj), o1);
+                        vst1q_f32(ktp.add((d0 + 2) * NB + tj), o2);
+                        vst1q_f32(ktp.add((d0 + 3) * NB + tj), o3);
+                        d0 += 4;
+                    }
+                    while d0 < head_dim {
+                        for r in 0..4 {
+                            *ktp.add(d0 * NB + tj + r) =
+                                *kbase.add((t0 + tj + r) * kstride + kho + d0);
+                        }
+                        d0 += 1;
+                    }
+                    tj += 4;
+                }
+                while tj < nb {
+                    for d in 0..head_dim {
+                        *ktp.add(d * NB + tj) =
+                            *kbase.add((t0 + tj) * kstride + kho + d);
+                    }
+                    tj += 1;
+                }
+                // scores[:, t0..t0+nb] = qh * kt
+                let mut i0 = 0usize;
+                while i0 + 4 <= sq {
+                    let mut j = 0usize;
+                    while j + 8 <= nb {
+                        let mut c00 = vdupq_n_f32(0.0);
+                        let mut c01 = c00;
+                        let mut c10 = c00;
+                        let mut c11 = c00;
+                        let mut c20 = c00;
+                        let mut c21 = c00;
+                        let mut c30 = c00;
+                        let mut c31 = c00;
+                        let a0 = qhp.add(i0 * head_dim);
+                        let a1 = a0.add(head_dim);
+                        let a2 = a0.add(2 * head_dim);
+                        let a3 = a0.add(3 * head_dim);
+                        let mut kk = 0usize;
+                        while kk < head_dim {
+                            let bp = ktp.add(kk * NB + j);
+                            let b0 = vld1q_f32(bp);
+                            let b1 = vld1q_f32(bp.add(4));
+                            let av0 = *a0.add(kk);
+                            let av1 = *a1.add(kk);
+                            let av2 = *a2.add(kk);
+                            let av3 = *a3.add(kk);
+                            c00 = vfmaq_n_f32(c00, b0, av0);
+                            c01 = vfmaq_n_f32(c01, b1, av0);
+                            c10 = vfmaq_n_f32(c10, b0, av1);
+                            c11 = vfmaq_n_f32(c11, b1, av1);
+                            c20 = vfmaq_n_f32(c20, b0, av2);
+                            c21 = vfmaq_n_f32(c21, b1, av2);
+                            c30 = vfmaq_n_f32(c30, b0, av3);
+                            c31 = vfmaq_n_f32(c31, b1, av3);
+                            kk += 1;
+                        }
+                        let d0 = scp.add(i0 * sk + t0 + j);
+                        vst1q_f32(d0, c00);
+                        vst1q_f32(d0.add(4), c01);
+                        let d1 = d0.add(sk);
+                        vst1q_f32(d1, c10);
+                        vst1q_f32(d1.add(4), c11);
+                        let d2 = d1.add(sk);
+                        vst1q_f32(d2, c20);
+                        vst1q_f32(d2.add(4), c21);
+                        let d3 = d2.add(sk);
+                        vst1q_f32(d3, c30);
+                        vst1q_f32(d3.add(4), c31);
+                        j += 8;
+                    }
+                    while j < nb {
+                        for r in 0..4 {
+                            let mut acc = 0f32;
+                            let ap = qhp.add((i0 + r) * head_dim);
+                            for kk in 0..head_dim {
+                                acc += *ap.add(kk) * *ktp.add(kk * NB + j);
+                            }
+                            *scp.add((i0 + r) * sk + t0 + j) = acc;
+                        }
+                        j += 1;
+                    }
+                    i0 += 4;
+                }
+                while i0 < sq {
+                    for j in 0..nb {
+                        let mut acc = 0f32;
+                        let ap = qhp.add(i0 * head_dim);
+                        for kk in 0..head_dim {
+                            acc += *ap.add(kk) * *ktp.add(kk * NB + j);
+                        }
+                        *scp.add(i0 * sk + t0 + j) = acc;
+                    }
+                    i0 += 1;
+                }
+                t0 += NB;
+            }
+            // Softmax each query row in place.
+            for s in 0..sq {
+                let row = std::slice::from_raw_parts_mut(scp.add(s * sk), sk);
+                softmax_row_inplace(row);
+            }
+            // PV: tile k into L1-resident V blocks to avoid strided-B cache
+            // conflicts when V is laid out [seq][heads][dim].
+            let mut pc = 0usize;
+            while pc < sk {
+                let nrows = kb_rows.min(sk - pc);
+                let vsrc = if head_major {
+                    vbase.add(pc * vstride)
+                } else {
+                    for r in 0..nrows {
+                        let src = vbase.add((pc + r) * vstride + ho);
+                        let dst = vtp.add(r * head_dim);
+                        let mut c = 0usize;
+                        while c + 8 <= head_dim {
+                            vst1q_f32(dst.add(c), vld1q_f32(src.add(c)));
+                            vst1q_f32(dst.add(c + 4), vld1q_f32(src.add(c + 4)));
+                            c += 8;
+                        }
+                        while c + 4 <= head_dim {
+                            vst1q_f32(dst.add(c), vld1q_f32(src.add(c)));
+                            c += 4;
+                        }
+                        while c < head_dim {
+                            *dst.add(c) = *src.add(c);
+                            c += 1;
+                        }
+                    }
+                    vtp
+                };
+                let first = pc == 0;
+                let jend = head_dim / 8 * 8;
+                let mut j0 = 0usize;
+                while j0 < jend {
+                    let mut i0 = 0usize;
+                    while i0 + 4 <= sq {
+                        let o0 = ob.add((i0 + 0) * hid + ho + j0);
+                        let o1 = o0.add(hid);
+                        let o2 = o1.add(hid);
+                        let o3 = o2.add(hid);
+                        let mut c00;
+                        let mut c01;
+                        let mut c10;
+                        let mut c11;
+                        let mut c20;
+                        let mut c21;
+                        let mut c30;
+                        let mut c31;
+                        if first {
+                            c00 = vdupq_n_f32(0.0);
+                            c01 = c00;
+                            c10 = c00;
+                            c11 = c00;
+                            c20 = c00;
+                            c21 = c00;
+                            c30 = c00;
+                            c31 = c00;
+                        } else {
+                            c00 = vld1q_f32(o0);
+                            c01 = vld1q_f32(o0.add(4));
+                            c10 = vld1q_f32(o1);
+                            c11 = vld1q_f32(o1.add(4));
+                            c20 = vld1q_f32(o2);
+                            c21 = vld1q_f32(o2.add(4));
+                            c30 = vld1q_f32(o3);
+                            c31 = vld1q_f32(o3.add(4));
+                        }
+                        let a0 = scp.add((i0 + 0) * sk + pc);
+                        let a1 = a0.add(sk);
+                        let a2 = a1.add(sk);
+                        let a3 = a2.add(sk);
+                        let mut kk = 0usize;
+                        while kk < nrows {
+                            let bp = vsrc.add(kk * head_dim + j0);
+                            let b0 = vld1q_f32(bp);
+                            let b1 = vld1q_f32(bp.add(4));
+                            let av0 = *a0.add(kk);
+                            let av1 = *a1.add(kk);
+                            let av2 = *a2.add(kk);
+                            let av3 = *a3.add(kk);
+                            c00 = vfmaq_n_f32(c00, b0, av0);
+                            c01 = vfmaq_n_f32(c01, b1, av0);
+                            c10 = vfmaq_n_f32(c10, b0, av1);
+                            c11 = vfmaq_n_f32(c11, b1, av1);
+                            c20 = vfmaq_n_f32(c20, b0, av2);
+                            c21 = vfmaq_n_f32(c21, b1, av2);
+                            c30 = vfmaq_n_f32(c30, b0, av3);
+                            c31 = vfmaq_n_f32(c31, b1, av3);
+                            kk += 1;
+                        }
+                        vst1q_f32(o0, c00);
+                        vst1q_f32(o0.add(4), c01);
+                        vst1q_f32(o1, c10);
+                        vst1q_f32(o1.add(4), c11);
+                        vst1q_f32(o2, c20);
+                        vst1q_f32(o2.add(4), c21);
+                        vst1q_f32(o3, c30);
+                        vst1q_f32(o3.add(4), c31);
+                        i0 += 4;
+                    }
+                    while i0 < sq {
+                        let orow = ob.add(i0 * hid + ho + j0);
+                        let ap = scp.add(i0 * sk + pc);
+                        for cc in 0..8 {
+                            let mut acc = if first { 0.0 } else { *orow.add(cc) };
+                            for kk in 0..nrows {
+                                acc += *ap.add(kk) * *vsrc.add(kk * head_dim + j0 + cc);
+                            }
+                            *orow.add(cc) = acc;
+                        }
+                        i0 += 1;
+                    }
+                    j0 += 8;
+                }
+                // Column tail (head_dim not a multiple of 8).
+                let mut j = jend;
+                while j < head_dim {
+                    for s in 0..sq {
+                        let mut acc = if first {
+                            0.0
+                        } else {
+                            *ob.add(s * hid + ho + j)
+                        };
+                        let ap = scp.add(s * sk + pc);
+                        for kk in 0..nrows {
+                            acc += *ap.add(kk) * *vsrc.add(kk * head_dim + j);
+                        }
+                        *ob.add(s * hid + ho + j) = acc;
+                    }
+                    j += 1;
+                }
+                pc += nrows;
+            }
+        }
+    }
+    }
+}
+
+/// Fused multi-head attention: q/k/v are row-major `[batch][seq][heads*dim]`
+/// and `out` has the same `[batch][sq][heads*dim]` layout. Scaling is applied
+/// once to q (combined q/k scale).
+pub(crate) fn attention_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    batch: usize,
+    sq: usize,
+    sk: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+    head_major: bool,
+) {
+    let hid = heads * head_dim;
+    if batch == 0 || sq == 0 || heads == 0 || head_dim == 0 {
+        return;
+    }
+    if sk == 0 {
+        out.fill(0.0);
+        return;
+    }
+    debug_assert_eq!(q.len(), batch * sq * hid);
+    debug_assert_eq!(k.len(), batch * sk * hid);
+    debug_assert_eq!(v.len(), batch * sk * hid);
+    debug_assert_eq!(out.len(), batch * sq * hid);
+    let mut scores = vec![0f32; sq * sk];
+    #[cfg(target_arch = "aarch64")]
+    if head_dim % 4 == 0 {
+        unsafe {
+            attention_neon(
+                q, k, v, out, batch, sq, sk, heads, head_dim, scale, head_major,
+                &mut scores,
+            );
+        }
+        return;
+    }
+    attention_scalar(
+        q, k, v, out, batch, sq, sk, heads, head_dim, scale, head_major, &mut scores,
+    );
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -3895,4 +4343,55 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn attention_matches_scalar_and_head_layout() {
+        for &(b, sq, sk, h, d, scale) in &[
+            (1usize, 3usize, 5usize, 2usize, 4usize, 0.3f32),
+            (1, 5, 17, 3, 8, 0.125),
+            (2, 4, 9, 2, 8, 0.2),
+        ] {
+            let hid = h * d;
+            let q: Vec<f32> = (0..b * sq * hid)
+                .map(|i| (((i * 37) % 101) as i64 - 50) as f32 / 50.0)
+                .collect();
+            let k: Vec<f32> = (0..b * sk * hid)
+                .map(|i| (((i * 53) % 97) as i64 - 48) as f32 / 48.0)
+                .collect();
+            let v: Vec<f32> = (0..b * sk * hid)
+                .map(|i| (((i * 71) % 89) as i64 - 44) as f32 / 44.0)
+                .collect();
+            let mut got = vec![0f32; b * sq * hid];
+            attention_f32(&q, &k, &v, &mut got, b, sq, sk, h, d, scale, false);
+            let mut scores = vec![0f32; sq * sk];
+            let mut want = vec![0f32; b * sq * hid];
+            attention_scalar(
+                &q, &k, &v, &mut want, b, sq, sk, h, d, scale, false, &mut scores,
+            );
+            let mut max_err = 0f32;
+            for (a, e) in got.iter().zip(want.iter()) {
+                max_err = max_err.max((a - e).abs());
+            }
+            assert!(max_err < 3e-4, "attention mismatch {max_err} for {:?}", (b, sq, sk, h, d));
+            if b == 1 {
+                let mut km = vec![0f32; k.len()];
+                let mut vm = vec![0f32; v.len()];
+                for hh in 0..h {
+                    for t in 0..sk {
+                        for c in 0..d {
+                            km[(hh * sk + t) * d + c] = k[t * hid + hh * d + c];
+                            vm[(hh * sk + t) * d + c] = v[t * hid + hh * d + c];
+                        }
+                    }
+                }
+                let mut gotm = vec![0f32; sq * hid];
+                attention_f32(&q, &km, &vm, &mut gotm, 1, sq, sk, h, d, scale, true);
+                let mut max_err = 0f32;
+                for (a, e) in gotm.iter().zip(want.iter()) {
+                    max_err = max_err.max((a - e).abs());
+                }
+                assert!(max_err < 3e-4, "head-major mismatch {max_err} for {:?}", (sq, sk, h, d));
+            }
+        }
+    }
+
 }
