@@ -272,8 +272,16 @@ pub struct Program {
     generic: std::sync::Mutex<Option<GenericPlan>>,
 }
 
+struct CvtPlan {
+    model: Box<ConvModel>,
+    out_c: usize,
+    in_h: usize,
+    in_w: usize,
+}
+
 struct GenericPlan {
     convs: Vec<Option<Box<ConvModel>>>,
+    cvts: Vec<Option<CvtPlan>>,
     small_gems: Vec<Option<Vec<f32>>>,
     seed: Vec<String>,
     move_inputs: HashSet<String>,
@@ -341,6 +349,104 @@ impl GenericPlan {
                 }
             }
         }
+        let cvts: Vec<Option<CvtPlan>> = layers
+            .iter()
+            .map(|layer| {
+                let LayerOp::Cpu {
+                    kind:
+                        CpuOp::ConvTranspose {
+                            weight,
+                            bias,
+                            groups,
+                            kh,
+                            kw,
+                            stride_h,
+                            stride_w,
+                            pad_top,
+                            pad_left,
+                            out_h: _,
+                            out_w: _,
+                        },
+                } = &layer.op
+                else {
+                    return None;
+                };
+                if *groups != 1
+                    || *kh != 2
+                    || *kw != 2
+                    || *stride_h != 2
+                    || *stride_w != 2
+                    || *pad_top != 0
+                    || *pad_left != 0
+                {
+                    return None;
+                }
+                let in_dims = prog.shapes.get(&layer.inputs[0])?;
+                let out_dims = prog.shapes.get(&layer.output)?;
+                if in_dims.len() != 4
+                    || out_dims.len() != 4
+                    || in_dims[0] != 1
+                    || out_dims[0] != 1
+                    || out_dims[2] != in_dims[2] * 2
+                    || out_dims[3] != in_dims[3] * 2
+                {
+                    return None;
+                }
+                let in_c = in_dims[1];
+                let out_c = out_dims[1];
+                let in_h = in_dims[2];
+                let in_w = in_dims[3];
+                if weight.len() != in_c * out_c * 4 {
+                    return None;
+                }
+                let mut w16 = vec![0u16; out_c * 4 * in_c];
+                for ic in 0..in_c {
+                    for oc in 0..out_c {
+                        for ky in 0..2 {
+                            for kx in 0..2 {
+                                let src = (((ic * out_c + oc) * 2 + ky) * 2 + kx);
+                                let tap = ky * 2 + kx;
+                                let v = tap * out_c + oc;
+                                w16[v * in_c + ic] = from_f32(weight[src]);
+                            }
+                        }
+                    }
+                }
+                let mut bias4 = vec![0f32; out_c * 4];
+                if let Some(b) = bias {
+                    for tap in 0..4 {
+                        for oc in 0..out_c {
+                            bias4[tap * out_c + oc] = b.get(oc).copied().unwrap_or(0.0);
+                        }
+                    }
+                }
+                let shape = Conv2dShape {
+                    in_c,
+                    in_h,
+                    in_w,
+                    out_c: out_c * 4,
+                    kh: 1,
+                    kw: 1,
+                    groups: 1,
+                    stride_h: 1,
+                    stride_w: 1,
+                    pad_top: 0,
+                    pad_left: 0,
+                    pad_bottom: 0,
+                    pad_right: 0,
+                };
+                if !conv_model_eligible(&shape) {
+                    return None;
+                }
+                let model = ConvModel::new_fused(dev, shape, &w16, Some(&bias4), None).ok()?;
+                Some(CvtPlan {
+                    model: Box::new(model),
+                    out_c,
+                    in_h,
+                    in_w,
+                })
+            })
+            .collect();
         let small_gems = layers
             .iter()
             .map(|layer| match &layer.op {
@@ -354,6 +460,7 @@ impl GenericPlan {
             .collect();
         GenericPlan {
             convs,
+            cvts,
             small_gems,
             seed,
             move_inputs,
@@ -2611,14 +2718,27 @@ impl<'a> Compiler<'a> {
                         return Ok(());
                     }
                 }
-                self.emit(
-                    LayerOp::Cpu {
-                        kind: CpuOp::Slice { starts, steps, rev },
-                    },
-                    vec![node.inputs[0].clone()],
-                    out0,
-                    out_dims,
-                );
+                if out_dims == d
+                    && starts.iter().all(|&v| v == 0)
+                    && steps.iter().all(|&v| v == 1)
+                    && rev.iter().all(|&v| !v)
+                {
+                    self.emit(
+                        LayerOp::Cpu { kind: CpuOp::Identity },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        out_dims,
+                    );
+                } else {
+                    self.emit(
+                        LayerOp::Cpu {
+                            kind: CpuOp::Slice { starts, steps, rev },
+                        },
+                        vec![node.inputs[0].clone()],
+                        out0,
+                        out_dims,
+                    );
+                }
             }
             "Split" => {
                 let d = self.dims(&node.inputs[0])?;
@@ -4071,11 +4191,11 @@ impl Program {
                     }
                     CpuOp::Sin => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        x.data.iter().map(|&v| v.sin()).collect()
+                        cpu_kernels::sin_slice(&x.data)
                     }
                     CpuOp::Cos => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        x.data.iter().map(|&v| v.cos()).collect()
+                        cpu_kernels::cos_slice(&x.data)
                     }
                     CpuOp::Tan => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
@@ -4923,47 +5043,10 @@ impl Program {
                     }
                     CpuOp::ResizeBilinear { out_h, out_w, half_pixel } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let n = x.dims[0];
-                        let c = x.dims[1];
-                        let h = x.dims[2];
-                        let w = x.dims[3];
-                        let mut out = vec![0f32; n * c * out_h * out_w];
-                        for ni in 0..n {
-                            for ch in 0..c {
-                                let ib = (ni * c + ch) * h * w;
-                                let ob = (ni * c + ch) * out_h * out_w;
-                                for oy in 0..*out_h {
-                                    let fy_coord = if *half_pixel {
-                                        (oy as f64 + 0.5) * h as f64 / *out_h as f64 - 0.5
-                                    } else {
-                                        oy as f64 * h as f64 / *out_h as f64
-                                    };
-                                    let fy_coord = fy_coord.clamp(0.0, (h - 1) as f64);
-                                    let y0 = fy_coord.floor() as usize;
-                                    let y1 = (y0 + 1).min(h - 1);
-                                    let wy = (fy_coord - y0 as f64) as f32;
-                                    for ox in 0..*out_w {
-                                        let fx_coord = if *half_pixel {
-                                            (ox as f64 + 0.5) * w as f64 / *out_w as f64 - 0.5
-                                        } else {
-                                            ox as f64 * w as f64 / *out_w as f64
-                                        };
-                                        let fx_coord = fx_coord.clamp(0.0, (w - 1) as f64);
-                                        let x0 = fx_coord.floor() as usize;
-                                        let x1 = (x0 + 1).min(w - 1);
-                                        let wx = (fx_coord - x0 as f64) as f32;
-                                        let p00 = x.data[ib + y0 * w + x0];
-                                        let p01 = x.data[ib + y0 * w + x1];
-                                        let p10 = x.data[ib + y1 * w + x0];
-                                        let p11 = x.data[ib + y1 * w + x1];
-                                        let top = p00 * (1.0 - wx) + p01 * wx;
-                                        let bot = p10 * (1.0 - wx) + p11 * wx;
-                                        out[ob + oy * out_w + ox] = top * (1.0 - wy) + bot * wy;
-                                    }
-                                }
-                            }
-                        }
-                        out
+                        let (n, c, h, w) = (x.dims[0], x.dims[1], x.dims[2], x.dims[3]);
+                        cpu_kernels::resize_bilinear(
+                            &x.data, n, c, h, w, *out_h, *out_w, *half_pixel,
+                        )
                     }
                     CpuOp::ConvTranspose {
                         weight,
@@ -4979,22 +5062,46 @@ impl Program {
                         out_w,
                     } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        cpu_kernels::conv_transpose_f32(
-                            &x.data,
-                            &x.dims,
-                            weight,
-                            bias.as_deref(),
-                            *groups,
-                            *kh,
-                            *kw,
-                            *stride_h,
-                            *stride_w,
-                            *pad_top,
-                            *pad_left,
-                            *out_h,
-                            *out_w,
-                            &out_dims,
-                        )
+                        let use_npu = x.dims.len() == 4
+                            && x.dims[0] == 1
+                            && generic_guard
+                                .as_ref()
+                                .and_then(|p| p.cvts.get(layer_idx))
+                                .and_then(|c| c.as_ref())
+                                .map(|c| {
+                                    x.dims[1] == c.model.shape.in_c
+                                        && x.dims[2] == c.in_h
+                                        && x.dims[3] == c.in_w
+                                })
+                                .unwrap_or(false);
+                        if use_npu {
+                            let cvt = generic_guard
+                                .as_mut()
+                                .and_then(|p| p.cvts.get_mut(layer_idx))
+                                .and_then(|c| c.as_mut())
+                                .unwrap();
+                            cvt.model
+                                .fill_from_nchw_f32(&x.data, cvt.in_h, cvt.in_w, None)?;
+                            cvt.model.submit_with_sync(dev, true)?;
+                            cvt.model.read_out_f32_shuffle2x2(cvt.out_c)
+                        } else {
+                            cpu_kernels::conv_transpose_f32(
+                                &x.data,
+                                &x.dims,
+                                weight,
+                                bias.as_deref(),
+                                *groups,
+                                *kh,
+                                *kw,
+                                *stride_h,
+                                *stride_w,
+                                *pad_top,
+                                *pad_left,
+                                *out_h,
+                                *out_w,
+                                &out_dims,
+                            )
+                        }
                     }
                     CpuOp::MaxEl => {
                         let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
@@ -5139,6 +5246,9 @@ impl Program {
                     }
                     CpuOp::Tile { repeats } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                        if repeats.iter().all(|&r| r == 1) {
+                            return Ok(x.data.clone());
+                        }
                         let rank = out_dims.len();
                         let mut src_st = vec![1usize; rank];
                         for i in (0..rank.saturating_sub(1)).rev() {
@@ -5224,18 +5334,56 @@ impl Program {
                         if out_strides_ok {
                             return Ok(x.data.clone());
                         }
-                        if rank == 3 && perm[0] == 1 && perm[1] == 2 && perm[2] == 0 {
-                            let d0 = x.dims[0];
-                            let d1 = x.dims[1];
-                            let d2 = x.dims[2];
+                        if rank == 3 && (perm == &[1, 2, 0] || perm == &[2, 0, 1]) {
                             let mut out = vec![0f32; total];
-                            for j in 0..d1 {
-                                for k in 0..d2 {
-                                    let ob = (j * d2 + k) * d0;
-                                    for i in 0..d0 {
-                                        out[ob + i] = x.data[(i * d1 + j) * d2 + k];
+                            if perm == &[2, 0, 1] {
+                                let r = x.dims[0] * x.dims[1];
+                                let c = x.dims[2];
+                                cpu_kernels::transpose_2d_tiled(&x.data, &mut out, r, c);
+                            } else {
+                                let (d0, d1, d2) = (x.dims[0], x.dims[1], x.dims[2]);
+                                // input [d0][d1][d2] -> out [d1][d2][d0]
+                                for j in 0..d1 {
+                                    for k in 0..d2 {
+                                        let ob = (j * d2 + k) * d0;
+                                        for i in 0..d0 {
+                                            out[ob + i] = x.data[(i * d1 + j) * d2 + k];
+                                        }
                                     }
                                 }
+                            }
+                            return Ok(out);
+                        }
+                        if rank == 4 && perm == &[0, 2, 1, 3] {
+                            let (d0, d1, d2, d3) =
+                                (x.dims[0], x.dims[1], x.dims[2], x.dims[3]);
+                            let mut out = vec![0f32; total];
+                            for o in 0..d0 {
+                                for j in 0..d2 {
+                                    for i in 0..d1 {
+                                        let sb = ((o * d1 + i) * d2 + j) * d3;
+                                        let db = ((o * d2 + j) * d1 + i) * d3;
+                                        out[db..db + d3]
+                                            .copy_from_slice(&x.data[sb..sb + d3]);
+                                    }
+                                }
+                            }
+                            return Ok(out);
+                        }
+                        if rank == 4 && perm == &[0, 2, 3, 1] {
+                            let (d0, d1, d2, d3) =
+                                (x.dims[0], x.dims[1], x.dims[2], x.dims[3]);
+                            let mut out = vec![0f32; total];
+                            let cols = d2 * d3;
+                            for o in 0..d0 {
+                                let sb = o * d1 * cols;
+                                let db = o * cols * d1;
+                                cpu_kernels::transpose_2d_tiled(
+                                    &x.data[sb..sb + d1 * cols],
+                                    &mut out[db..db + cols * d1],
+                                    d1,
+                                    cols,
+                                );
                             }
                             return Ok(out);
                         }
@@ -5269,12 +5417,12 @@ impl Program {
                             for o in 0..outer {
                                 let ib = o * r * c;
                                 let ob = o * c * r;
-                                for i in 0..r {
-                                    let src = &x.data[ib + i * c..ib + (i + 1) * c];
-                                    for j in 0..c {
-                                        out[ob + j * r + i] = src[j];
-                                    }
-                                }
+                                cpu_kernels::transpose_2d_tiled(
+                                    &x.data[ib..ib + r * c],
+                                    &mut out[ob..ob + c * r],
+                                    r,
+                                    c,
+                                );
                             }
                             return Ok(out);
                         }

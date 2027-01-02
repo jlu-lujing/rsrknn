@@ -3502,6 +3502,74 @@ impl ConvModel {
         self.out_ws
     }
 
+    /// Read a 1x1 4-tap conv output (`out_c*4` channels) directly into a
+    /// stride-2 pixel-shuffled `[out_c][2h][2w]` f32 tensor.
+    pub fn read_out_f32_shuffle2x2(&self, out_c: usize) -> Vec<f32> {
+        let raw = self.out_buf.as_slice();
+        let in_plane = self.out_h * self.out_w;
+        let out_h = self.out_h * 2;
+        let out_w = self.out_w * 2;
+        let plane = out_h * out_w;
+        let mut out = vec![0f32; out_c * plane];
+        let c2 = 8usize;
+        let vtot = out_c * 4;
+        let c1n = vtot.div_ceil(c2);
+        let raw_ptr = raw.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let mut cmap: Vec<(usize, usize, usize)> = Vec::with_capacity(vtot);
+        for v in 0..vtot {
+            let tap = v / out_c;
+            let oc = v % out_c;
+            cmap.push((oc, (tap >> 1) * out_w + (tap & 1), oc * plane));
+        }
+        for c1 in 0..c1n {
+            let vbase = c1 * c2;
+            let lanes = c2.min(out_c * 4 - vbase);
+            let cstate = c1 * self.out_ws * c2;
+            for y in 0..self.out_h {
+                let atom_row = cstate + y * self.out_w * c2;
+                for x in 0..self.out_w {
+                    let atom = atom_row + x * c2;
+                    if self.hw_out_fp16 {
+                        let src = unsafe { (raw_ptr as *const u16).add(atom) };
+                        let mut tmp = [0f32; 8];
+                        if lanes == 8 {
+                            #[cfg(target_arch = "aarch64")]
+                            unsafe {
+                                f16x8_to_f32x8(src, tmp.as_mut_ptr());
+                            }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            for (l, t) in tmp.iter_mut().enumerate() {
+                                *t = half::to_f32(unsafe { *src.add(l) });
+                            }
+                        } else {
+                            for l in 0..lanes {
+                                tmp[l] = half::to_f32(unsafe { *src.add(l) });
+                            }
+                        }
+                        for l in 0..lanes {
+                            let (_oc, off, ob) = cmap[vbase + l];
+                            unsafe {
+                                *out_ptr.add(ob + y * 2 * out_w + x * 2 + off) = tmp[l];
+                            }
+                        }
+                    } else {
+                        let src = unsafe { (raw_ptr as *const u32).add(atom) };
+                        for l in 0..lanes {
+                            let (_oc, off, ob) = cmap[vbase + l];
+                            unsafe {
+                                *out_ptr.add(ob + y * 2 * out_w + x * 2 + off) =
+                                    f32::from_bits(*src.add(l));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = in_plane;
+        out
+    }
+
     pub fn read_out_f32(&self) -> Vec<f32> {
         let raw = self.out_buf.as_slice();
         let plane = self.out_h * self.out_w;

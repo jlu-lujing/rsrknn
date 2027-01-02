@@ -11,6 +11,106 @@ use std::path::PathBuf;
 
 use rsrknn::onnx;
 use rsrknn::program::{compile_with_input_values, Tensor};
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const POOL_SLOTS: usize = 256;
+const POOL_MIN: usize = 32 * 1024;
+const POOL_MAX_TOTAL: usize = 512 * 1024 * 1024;
+
+struct RawPool {
+    ptrs: [*mut u8; POOL_SLOTS],
+    sizes: [usize; POOL_SLOTS],
+    aligns: [usize; POOL_SLOTS],
+}
+
+static mut RAW_POOL: RawPool = RawPool {
+    ptrs: [std::ptr::null_mut(); POOL_SLOTS],
+    sizes: [0; POOL_SLOTS],
+    aligns: [0; POOL_SLOTS],
+};
+static POOL_LOCK: AtomicBool = AtomicBool::new(false);
+static mut POOL_TOTAL: usize = 0;
+
+struct CachingAlloc;
+
+impl CachingAlloc {
+    #[inline]
+    fn lock() {
+        while POOL_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+    }
+    #[inline]
+    fn unlock() {
+        POOL_LOCK.store(false, Ordering::Release);
+    }
+}
+
+unsafe impl GlobalAlloc for CachingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() >= POOL_MIN {
+            Self::lock();
+            let pool = unsafe { &mut *std::ptr::addr_of_mut!(RAW_POOL) };
+            let mut found = None;
+            for i in 0..POOL_SLOTS {
+                if !pool.ptrs[i].is_null()
+                    && pool.sizes[i] == layout.size()
+                    && pool.aligns[i] == layout.align()
+                {
+                    found = Some((i, pool.ptrs[i], pool.sizes[i]));
+                    pool.ptrs[i] = std::ptr::null_mut();
+                    break;
+                }
+            }
+            if let Some((_, p, sz)) = found {
+                unsafe {
+                    let tot = &mut *std::ptr::addr_of_mut!(POOL_TOTAL);
+                    *tot = tot.saturating_sub(sz);
+                }
+                Self::unlock();
+                return p;
+            }
+            Self::unlock();
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if layout.size() >= POOL_MIN {
+            Self::lock();
+            let pool = unsafe { &mut *std::ptr::addr_of_mut!(RAW_POOL) };
+            let tot = unsafe { &mut *std::ptr::addr_of_mut!(POOL_TOTAL) };
+            if *tot + layout.size() <= POOL_MAX_TOTAL {
+                let mut slot = None;
+                for i in 0..POOL_SLOTS {
+                    if pool.ptrs[i].is_null() {
+                        slot = Some(i);
+                        break;
+                    }
+                }
+                if let Some(i) = slot {
+                    pool.ptrs[i] = ptr;
+                    pool.sizes[i] = layout.size();
+                    pool.aligns[i] = layout.align();
+                    *tot += layout.size();
+                    Self::unlock();
+                    return;
+                }
+            }
+            Self::unlock();
+        }
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: CachingAlloc = CachingAlloc;
+
 use rsrknn::Device;
 
 fn main() -> std::process::ExitCode {
