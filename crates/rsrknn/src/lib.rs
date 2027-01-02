@@ -17,4 +17,4 @@ mod buffer;
 mod device;
 
 pub use buffer::Buffer;
-pub use device::{Device, DeviceInfo};
+pub use device::{Device, DeviceInfo, Soc};

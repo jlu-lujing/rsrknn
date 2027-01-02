@@ -385,6 +385,12 @@ unsafe fn gap_sum8_neon(block: &[u16], plane: usize) -> [f32; 8] {
 
 impl FastPlan {
     pub fn build(prog: &Program, dev: &Device) -> Option<FastPlan> {
+        if dev.is_rk356x() {
+            // FastPlan encodes RK3588-only register programs (C2=8 atoms,
+            // 12 CBUF banks, 3-core task split).  RK356x uses the generic
+            // layer runner, which dispatches to the RK356x op backends.
+            return None;
+        }
         if prog.inputs.len() != 1 {
             return None;
         }

@@ -658,6 +658,10 @@ impl Int8Plan {
     /// provided input sample. Returns `None` if the graph does not fit the
     /// supported template.
     pub fn build(prog: &Program, dev: &Device, calib: &[f32]) -> Option<Int8Plan> {
+        if dev.is_rk356x() {
+            // The int8 plan targets RK3588 CNA/DPU encodings only.
+            return None;
+        }
         if prog.inputs.len() != 1 || calib.len() != prog.input_dims.iter().product::<usize>() {
             return None;
         }

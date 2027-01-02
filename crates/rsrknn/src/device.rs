@@ -4,6 +4,109 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Rockchip SoC / NPU generation the device belongs to.
+///
+/// The RK3566 and RK3568 share the single-core RKNPU1 block; the RK3588 has
+/// the three-core RKNPU2 block with a different register layout.  Detection is
+/// driven by the device-tree `compatible` string and can be checked against the
+/// hardware version register returned by the driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Soc {
+    #[default]
+    Unknown,
+    Rk3566,
+    Rk3568,
+    Rk3588,
+}
+
+impl Soc {
+    /// Detect the SoC from the device-tree compatible string.
+    pub fn detect() -> Self {
+        for path in [
+            "/proc/device-tree/compatible",
+            "/sys/firmware/devicetree/base/compatible",
+        ] {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            if bytes.windows(b"rockchip,rk3588".len()).any(|w| w == b"rockchip,rk3588") {
+                return Soc::Rk3588;
+            }
+            if bytes.windows(b"rockchip,rk3568".len()).any(|w| w == b"rockchip,rk3568") {
+                return Soc::Rk3568;
+            }
+            if bytes.windows(b"rockchip,rk3566".len()).any(|w| w == b"rockchip,rk3566") {
+                return Soc::Rk3566;
+            }
+        }
+        Soc::Unknown
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Soc::Rk3566 => "rk3566",
+            Soc::Rk3568 => "rk3568",
+            Soc::Rk3588 => "rk3588",
+            Soc::Unknown => "unknown",
+        }
+    }
+
+    /// RK3566/RK3568 share the single-core, `pc_data_amount_scale = 1` NPU.
+    pub fn is_rk356x(self) -> bool {
+        matches!(self, Soc::Rk3566 | Soc::Rk3568)
+    }
+
+    pub fn is_rk3588(self) -> bool {
+        self == Soc::Rk3588
+    }
+
+    /// Number of NPU cores exposed by the vendor driver.
+    pub fn npu_cores(self) -> u32 {
+        match self {
+            Soc::Rk3566 | Soc::Rk3568 => 1,
+            Soc::Rk3588 => 3,
+            Soc::Unknown => 1,
+        }
+    }
+
+    /// Unit of `PC_REGISTER_AMOUNTS`: RK356x counts single 64-bit entries,
+    /// RK3588 counts pairs of entries.  Mirrors `pc_data_amount_scale` in the
+    /// kernel's per-SoC `rknpu_config`.
+    pub fn pc_data_amount_scale(self) -> u32 {
+        match self {
+            Soc::Rk3566 | Soc::Rk3568 => 1,
+            Soc::Rk3588 => 2,
+            Soc::Unknown => 2,
+        }
+    }
+
+    /// Number of 32 KiB CBUF banks.
+    pub fn cbuf_banks(self) -> u32 {
+        match self {
+            Soc::Rk3566 | Soc::Rk3568 => 8,
+            Soc::Rk3588 => 12,
+            Soc::Unknown => 12,
+        }
+    }
+
+    /// Memory allocation flags used by the vendor runtime for data buffers.
+    pub fn data_alloc_flags(self) -> u32 {
+        match self {
+            Soc::Rk3566 | Soc::Rk3568 => {
+                RKNPU_MEM_NON_CONTIGUOUS
+                    | RKNPU_MEM_CACHEABLE
+                    | RKNPU_MEM_IOMMU_LIMIT_IOVA_ALIGNMENT
+            }
+            _ => RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU,
+        }
+    }
+
+    /// Memory allocation flags for task descriptor buffers.
+    pub fn task_alloc_flags(self) -> u32 {
+        self.data_alloc_flags() | RKNPU_MEM_KERNEL_MAPPING
+    }
+}
+
 use crate::buffer::Buffer;
 use crate::ioctl::*;
 
@@ -22,6 +125,11 @@ pub struct DeviceInfo {
     pub driver_version: u32,
     pub hw_version: u32,
     pub iommu_enabled: bool,
+    /// SoC/NPU generation detected from the device tree.
+    pub soc: Soc,
+    pub npu_cores: u32,
+    pub pc_data_amount_scale: u32,
+    pub cbuf_banks: u32,
 }
 
 impl DeviceInfo {
@@ -35,6 +143,7 @@ impl DeviceInfo {
 struct Inner {
     file: File,
     path: PathBuf,
+    soc: Soc,
 }
 
 /// Handle to a DRM device node of the `rknpu` driver.
@@ -49,12 +158,21 @@ impl Device {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new().read(true).write(true).open(&path)?;
         Ok(Self {
-            inner: Arc::new(Inner { file, path }),
+            inner: Arc::new(Inner {
+                file,
+                path,
+                soc: Soc::detect(),
+            }),
         })
     }
 
     /// Open the first DRM node whose driver reports itself as `rknpu`.
+    ///
+    /// On RK356x the vendor runtime uses the primary DRM card node; render
+    /// nodes can get stuck after a failed job.  Keep the historical render
+    /// node preference on RK3588.
     pub fn open_default() -> io::Result<Self> {
+        let prefer_card = Soc::detect().is_rk356x();
         let mut candidates: Vec<PathBuf> = Vec::new();
         for entry in std::fs::read_dir("/dev/dri")? {
             let entry = entry?;
@@ -69,7 +187,15 @@ impl Device {
                 .file_name()
                 .map(|x| x.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            (if n.starts_with("render") { 0 } else { 1 }, n)
+            let is_card = n.starts_with("card");
+            let card_rank = if prefer_card {
+                if is_card { 0 } else { 1 }
+            } else if n.starts_with("render") {
+                0
+            } else {
+                1
+            };
+            (card_rank, n)
         });
         let mut last_err = None;
         for path in candidates {
@@ -88,6 +214,39 @@ impl Device {
 
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// SoC / NPU generation detected when the node was opened.
+    pub fn soc(&self) -> Soc {
+        self.inner.soc
+    }
+
+    pub fn is_rk356x(&self) -> bool {
+        self.inner.soc.is_rk356x()
+    }
+
+    pub fn is_rk3588(&self) -> bool {
+        self.inner.soc.is_rk3588()
+    }
+
+    /// Profile-specific flags for NPU data buffers.
+    pub fn data_alloc_flags(&self) -> u32 {
+        self.inner.soc.data_alloc_flags()
+    }
+
+    /// Profile-specific flags for task descriptor buffers.
+    pub fn task_alloc_flags(&self) -> u32 {
+        self.inner.soc.task_alloc_flags()
+    }
+
+    /// Unit of `PC_REGISTER_AMOUNTS` for this SoC (1 on RK356x, 2 on RK3588).
+    pub fn pc_data_amount_scale(&self) -> u32 {
+        self.inner.soc.pc_data_amount_scale()
+    }
+
+    /// Number of NPU cores configured for this SoC.
+    pub fn npu_cores(&self) -> u32 {
+        self.inner.soc.npu_cores()
     }
 
     pub(crate) fn fd(&self) -> i32 {
@@ -181,6 +340,10 @@ impl Device {
             driver_version: self.driver_version().unwrap_or(0),
             hw_version: self.hw_version().unwrap_or(0),
             iommu_enabled: self.iommu_enabled().unwrap_or(false),
+            soc: self.inner.soc,
+            npu_cores: self.inner.soc.npu_cores(),
+            pc_data_amount_scale: self.inner.soc.pc_data_amount_scale(),
+            cbuf_banks: self.inner.soc.cbuf_banks(),
         })
     }
 
@@ -280,4 +443,25 @@ pub struct DrmVersionInfo {
     pub name: String,
     pub date: String,
     pub desc: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soc_profiles() {
+        assert_eq!(Soc::Rk3566.name(), "rk3566");
+        assert_eq!(Soc::Rk3588.name(), "rk3588");
+        assert!(Soc::Rk3566.is_rk356x());
+        assert!(!Soc::Rk3566.is_rk3588());
+        assert_eq!(Soc::Rk3566.npu_cores(), 1);
+        assert_eq!(Soc::Rk3588.npu_cores(), 3);
+        assert_eq!(Soc::Rk3566.pc_data_amount_scale(), 1);
+        assert_eq!(Soc::Rk3588.pc_data_amount_scale(), 2);
+        assert_eq!(Soc::Rk3566.cbuf_banks(), 8);
+        assert_eq!(Soc::Rk3588.cbuf_banks(), 12);
+        assert_eq!(Soc::Rk3566.data_alloc_flags(), 0x403);
+        assert_eq!(Soc::Rk3566.task_alloc_flags(), 0x40b);
+    }
 }

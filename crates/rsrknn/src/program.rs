@@ -3183,6 +3183,11 @@ impl Program {
     }
 
     fn ensure_plans(&self, dev: &Device, input: &[f32]) {
+        // Fast/int8 plans are RK3588-only register programs.  On RK356x the
+        // generic runner dispatches conv/gemm/eltwise to the RK356x backends.
+        if dev.is_rk356x() {
+            return;
+        }
         let mut cache = self.fast.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*cache, crate::fast::FastCache::Unbuilt) {
             let mut built_i8 = false;

@@ -220,6 +220,12 @@ pub fn pool_f16(
     method: PoolMethod,
     input: &[u16],
 ) -> io::Result<Vec<u16>> {
+    if dev.is_rk356x() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pool_f16: RK3588 PPU plan is unsupported on RK356x (not yet ported)",
+        ));
+    }
     assert_eq!(input.len(), shape.in_h * shape.in_w * ATOM_CHANNELS);
     assert!(shape.channels <= ATOM_CHANNELS);
     let out_atoms = shape.out_h * shape.out_w;

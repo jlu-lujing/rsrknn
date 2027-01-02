@@ -15,6 +15,9 @@ pub mod conv_i8;
 pub mod eltwise;
 pub mod gemm;
 pub mod pool;
+pub(crate) mod rk356x_conv;
+pub(crate) mod rk356x_eltwise;
+pub(crate) mod rk356x_gemm;
 
 const FAMILY_NONE: u8 = 0;
 pub(crate) const FAMILY_CNA: u8 = 1;

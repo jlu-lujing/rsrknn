@@ -376,6 +376,12 @@ pub fn build_merged_pair(
     e_idx: usize,
     d_idx: usize,
 ) -> io::Result<Option<MergedConvPair>> {
+    if dev.is_rk356x() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "merged conv pair is an RK3588 plan",
+        ));
+    }
     let me = &models[e_idx];
     let md = &models[d_idx];
     let se = &me.shape;
@@ -1135,6 +1141,12 @@ pub fn conv2d_f16_raw(
     input: &[u16],
     weight: &[u16],
 ) -> io::Result<Conv2dRaw> {
+    if dev.is_rk356x() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "conv2d_f16_raw: RK356x uses conv2d_f16_rk356x; raw RK3588 plan is unsupported",
+        ));
+    }
     assert_eq!(input.len(), s.in_c * s.in_h * s.in_w);
     assert_eq!(weight.len(), s.weight_len());
     let pg = conv_params(&s);
@@ -1475,6 +1487,9 @@ pub fn conv2d_f16(
             io::ErrorKind::InvalidInput,
             format!("conv2d_f16: invalid groups {} for {:?}", s.groups, s),
         ));
+    }
+    if dev.is_rk356x() {
+        return super::rk356x_conv::conv2d_f16_rk356x(dev, s, input, weight);
     }
     // The CNA_CONV_CON3 stride fields are 3 bits wide (max stride 7); larger
     // strides such as CLIP's 32x32 patch embedding truncate in hardware.
@@ -2390,6 +2405,12 @@ impl ConvModel {
         direct: Option<DirectInput>,
         add: Option<DpuAdd>,
     ) -> io::Result<ConvModel> {
+        if dev.is_rk356x() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "ConvModel: RK3588 persistent plan is unsupported on RK356x (use conv2d_f16)",
+            ));
+        }
         assert_eq!(weight.len(), s.weight_len());
         if s.stride_h > 7 || s.stride_w > 7 {
             return Err(io::Error::new(

@@ -344,6 +344,9 @@ pub fn gemm_f16(
 ) -> io::Result<Vec<f32>> {
     assert_eq!(a.len(), m * k);
     assert_eq!(b.len(), k * n);
+    if dev.is_rk356x() {
+        return super::rk356x_gemm::gemm_f16_rk356x(dev, m, n, k, a, b);
+    }
     let GemmLayout {
         align_in,
         align_out,
@@ -481,20 +484,36 @@ pub fn gemm_f16(
 pub struct GemmModel {
     pub n: usize,
     pub k: usize,
-    align_in: usize,
-    align_out: usize,
-    input: Buffer,
-    weight: Buffer,
-    output: Buffer,
-    regcmd: Buffer,
-    tasks: Buffer,
-    n_tasks: usize,
+    backend: GemmBackend,
+}
+
+enum GemmBackend {
+    Rk3588 {
+        align_in: usize,
+        align_out: usize,
+        input: Buffer,
+        weight: Buffer,
+        output: Buffer,
+        regcmd: Buffer,
+        tasks: Buffer,
+        n_tasks: usize,
+    },
+    Rk356x {
+        b: Vec<u16>,
+    },
 }
 
 impl GemmModel {
     /// Build from B in row-major `[k][n]` fp16 (already transposed if needed).
     pub fn new(dev: &Device, n: usize, k: usize, b: &[u16]) -> io::Result<GemmModel> {
         assert_eq!(b.len(), k * n);
+        if dev.is_rk356x() {
+            return Ok(GemmModel {
+                n,
+                k,
+                backend: GemmBackend::Rk356x { b: b.to_vec() },
+            });
+        }
         let GemmLayout {
             align_in,
             align_out,
@@ -502,12 +521,12 @@ impl GemmModel {
         } = gemm_layout(1, n, k);
         let input_row_bytes = align_in * FP16_BYTES;
         let row_stride_bytes = align_out * FP32_BYTES;
-        let m_tile = if align_in <= GEMM_MAX_ALIGN_IN {
+        let _m_tile = if align_in <= GEMM_MAX_ALIGN_IN {
             (GEMM_INPUT_BANKS * CBUF_BANK_SIZE / input_row_bytes).max(1)
         } else {
             1
         };
-        let n_tasks = 1usize;
+        let _n_tasks = 1usize;
 
         let data_flags = RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU;
         let task_flags = data_flags | RKNPU_MEM_KERNEL_MAPPING;
@@ -627,32 +646,49 @@ impl GemmModel {
         Ok(GemmModel {
             n,
             k,
-            align_in,
-            align_out,
-            input,
-            weight,
-            output,
-            regcmd,
-            tasks,
-            n_tasks: num_tasks,
+            backend: GemmBackend::Rk3588 {
+                align_in,
+                align_out,
+                input,
+                weight,
+                output,
+                regcmd,
+                tasks,
+                n_tasks: num_tasks,
+            },
         })
     }
 
     /// Run m=1 GEMM: `a` has `k` fp16 words; returns `n` f32 outputs.
     pub fn run(&self, dev: &Device, a: &[u16]) -> io::Result<Vec<f32>> {
         assert_eq!(a.len(), self.k);
-        // the buffer is not &mut through &self; use a raw write
-        let ptr = self.input.as_slice().as_ptr() as *mut u8;
-        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, self.align_in * FP16_BYTES) };
+        let (align_in, align_out, input, tasks, n_tasks) = match &self.backend {
+            GemmBackend::Rk356x { b } => {
+                return super::rk356x_gemm::gemm_f16_rk356x(dev, 1, self.n, self.k, a, b);
+            }
+            GemmBackend::Rk3588 {
+                align_in,
+                align_out,
+                input,
+                output: _,
+                regcmd: _,
+                weight: _,
+                tasks,
+                n_tasks,
+            } => (*align_in, *align_out, input, tasks, *n_tasks),
+        };
+        // The buffer is not &mut through &self; use a raw write.
+        let ptr = input.as_slice().as_ptr() as *mut u8;
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, align_in * FP16_BYTES) };
         let bytes = unsafe { std::slice::from_raw_parts(a.as_ptr() as *const u8, self.k * 2) };
         dst[..bytes.len()].copy_from_slice(bytes);
         for v in dst[self.k * 2..].iter_mut() {
             *v = 0;
         }
-        self.input.sync_to_device()?;
+        input.sync_to_device()?;
         super::ensure_family(dev, super::FAMILY_CNA)?;
-        let n_tasks_u32 = self.n_tasks as u32;
-        let multi = self.n_tasks > 1;
+        let n_tasks_u32 = n_tasks as u32;
+        let multi = n_tasks > 1;
         let mut subcore = [
             RknpuSubcoreTask::default(),
             RknpuSubcoreTask::default(),
@@ -661,7 +697,7 @@ impl GemmModel {
             RknpuSubcoreTask::default(),
         ];
         let core_mask = if multi {
-            for ci in 0..self.n_tasks {
+            for ci in 0..n_tasks {
                 subcore[2 + ci] = RknpuSubcoreTask {
                     task_start: ci as u32,
                     task_number: 1,
@@ -682,7 +718,7 @@ impl GemmModel {
             task_number: n_tasks_u32,
             task_counter: 0,
             priority: 0,
-            task_obj_addr: self.tasks.obj_addr(),
+            task_obj_addr: tasks.obj_addr(),
             iommu_domain_id: 0,
             reserved: 0,
             task_base_addr: 0,
@@ -692,10 +728,14 @@ impl GemmModel {
             subcore_task: subcore,
         };
         dev.submit(&mut submit)?;
-        self.output.sync_from_device()?;
-        let raw = self.output.as_slice();
+        let output = match &self.backend {
+            GemmBackend::Rk3588 { output, .. } => output,
+            GemmBackend::Rk356x { .. } => unreachable!(),
+        };
+        output.sync_from_device()?;
+        let raw = output.as_slice();
         let words32 = unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u32, raw.len() / 4) };
-        let _ = self.align_out;
+        let _ = align_out;
         Ok(words32[..self.n].iter().map(|&w| f32::from_bits(w)).collect())
     }
 }

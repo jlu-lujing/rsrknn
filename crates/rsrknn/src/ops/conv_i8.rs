@@ -590,6 +590,12 @@ pub fn conv2d_i8_with(
     q: &I8Quant,
     hw_pad: bool,
 ) -> io::Result<Vec<i8>> {
+    if dev.is_rk356x() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "conv_i8: RK3588 CNA/DPU int8 plan is unsupported on RK356x",
+        ));
+    }
     check_shape(s)?;
     if hw_pad && q.w_zp != 0 {
         return Err(io::Error::new(
@@ -779,6 +785,12 @@ pub fn conv2d_dw_i8(
     bias: &[i32],
     q: &I8Quant,
 ) -> io::Result<Vec<i8>> {
+    if dev.is_rk356x() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "conv2d_dw_i8: RK3588 plan is unsupported on RK356x",
+        ));
+    }
     if !s.is_depthwise() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

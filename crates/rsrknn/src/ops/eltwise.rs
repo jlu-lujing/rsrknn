@@ -111,6 +111,9 @@ pub fn eltwise_f16(
     assert_eq!(a.len(), b.len());
     let n = a.len();
     assert!(n > 0, "empty eltwise");
+    if dev.is_rk356x() {
+        return super::rk356x_eltwise::eltwise_f16_rk356x(dev, op, a, b);
+    }
     let padded = (n + 7) & !7;
 
     let data_flags = RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU;
