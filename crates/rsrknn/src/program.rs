@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::device::Device;
 use crate::half::{from_f32, to_f32};
 use crate::onnx::{Attr, DType, Model, Tensor as OnnxTensor, ValueInfo};
-use crate::ops::conv::{conv2d_f16, conv_model_eligible, direct_input_c1, Conv2dShape, ConvModel, DirectInput};
+use crate::ops::conv::{conv2d_f16, conv_model_eligible, direct_input_c1, Conv2dShape, ConvModel, DirectInput, HSwishAct};
 use crate::ops::eltwise::EltwiseOp;
 use crate::ops::pool::{pool_f16, PoolMethod};
 use crate::ops::gemm::gemm_f16;
@@ -165,6 +165,13 @@ pub enum CpuOp {
         alpha: f32,
         beta: f32,
     },
+    /// Constant left operand MatMul: `A (m x k, const) * B (k x n)` -> `(m x n)`.
+    MatMulConstLeft {
+        a: Arc<Vec<f32>>,
+        m: usize,
+        k: usize,
+        n: usize,
+    },
     Pow,
     Square,
     Div,
@@ -241,6 +248,18 @@ pub enum CpuOp {
     Tile { repeats: Vec<usize> },
     Floor,
     Reciprocal,
+    /// Fused affine HardSwish block from Paddle models:
+    /// `((x*a+b) * clamp(x*a+b+shift, lo, hi) / div)*c + d`.
+    HardSwishAffine {
+        mul_in: f32,
+        add_in: f32,
+        shift: f32,
+        lo: f32,
+        hi: f32,
+        div: f32,
+        mul_out: f32,
+        add_out: f32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +313,15 @@ struct NpuMatMul {
     m: usize,
     k: usize,
     n: usize,
+    tiles: Vec<NpuTile>,
+}
+
+/// NPU plan for a constant-left MatMul `C[M,N] = A[M,K] @ B[K,N]`, executed
+/// as the transposed 1x1 conv `B^T[N,K] @ A^T[K,M]` then transposed back.
+struct NpuMatMulLeft {
+    rows: usize,
+    k: usize,
+    out_rows: usize,
     tiles: Vec<NpuTile>,
 }
 
@@ -368,6 +396,7 @@ impl ValueLayout {
 enum NativeAct {
     Leaky(f32),
     Clip { min: f32, max: f32 },
+    HardSwish(HSwishAct),
 }
 
 #[derive(Clone, Debug)]
@@ -410,6 +439,7 @@ struct GenericPlan {
     direct_models: Vec<Option<Vec<Option<Box<ConvModel>>>>>,
     cvts: Vec<Option<CvtPlan>>,
     npu_mm: Vec<Option<NpuMatMul>>,
+    npu_mm_left: Vec<Option<NpuMatMulLeft>>,
     small_gems: Vec<Option<Vec<f32>>>,
     seed: Vec<String>,
     move_inputs: HashSet<String>,
@@ -788,6 +818,116 @@ impl GenericPlan {
                 })
             })
             .collect();
+        let min_mac: usize = std::env::var("RSRCNN_NPU_MM_MIN_MAC")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50_000_000);
+        let npu_mm_left: Vec<Option<NpuMatMulLeft>> = layers
+            .iter()
+            .map(|layer| {
+                if !npu_mm_enabled {
+                    return None;
+                }
+                let LayerOp::Cpu {
+                    kind: CpuOp::MatMulConstLeft { a, m, k, n },
+                } = &layer.op
+                else {
+                    return None;
+                };
+                if *m == 0 || *k == 0 || *n == 0 {
+                    return None;
+                }
+                let mac = m.saturating_mul(*k).saturating_mul(*n);
+                if mac < min_mac {
+                    return None;
+                }
+                // Transposed view: rows = N (from B^T), output cols = M (from A^T).
+                let rows_total = *n;
+                let mut tile_w = rows_total.min(128);
+                loop {
+                    let probe_shape = Conv2dShape {
+                        in_c: *k,
+                        in_h: 1,
+                        in_w: tile_w,
+                        out_c: 16.min(*m),
+                        kh: 1,
+                        kw: 1,
+                        groups: 1,
+                        stride_h: 1,
+                        stride_w: 1,
+                        pad_top: 0,
+                        pad_left: 0,
+                        pad_bottom: 0,
+                        pad_right: 0,
+                    };
+                    if conv_model_eligible(&probe_shape) || tile_w <= 1 {
+                        break;
+                    }
+                    tile_w /= 2;
+                }
+                let col_chunk = 4096usize.min(*m);
+                let mut tiles: Vec<NpuTile> = Vec::new();
+                let mut col0 = 0usize;
+                while col0 < *m {
+                    let cols = col_chunk.min(*m - col0);
+                    let mut w16 = vec![0u16; cols * *k];
+                    for oc_l in 0..cols {
+                        let src = (col0 + oc_l) * *k;
+                        for ic in 0..*k {
+                            w16[oc_l * *k + ic] = from_f32(a[src + ic]);
+                        }
+                    }
+                    let mut row0 = 0usize;
+                    let mut ok = true;
+                    while row0 < rows_total {
+                        let rows = tile_w.min(rows_total - row0);
+                        let shape = Conv2dShape {
+                            in_c: *k,
+                            in_h: 1,
+                            in_w: rows,
+                            out_c: cols,
+                            kh: 1,
+                            kw: 1,
+                            groups: 1,
+                            stride_h: 1,
+                            stride_w: 1,
+                            pad_top: 0,
+                            pad_left: 0,
+                            pad_bottom: 0,
+                            pad_right: 0,
+                        };
+                        if !conv_model_eligible(&shape) {
+                            ok = false;
+                            break;
+                        }
+                        let model = match ConvModel::new_fused(dev, shape, &w16, None, None) {
+                            Ok(m) => Box::new(m),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        };
+                        tiles.push(NpuTile {
+                            model,
+                            row0,
+                            rows,
+                            col0,
+                        });
+                        row0 += rows;
+                    }
+                    if !ok {
+                        return None;
+                    }
+                    col0 += cols;
+                }
+                Some(NpuMatMulLeft {
+                    rows: rows_total,
+                    k: *k,
+                    out_rows: *m,
+                    tiles,
+                })
+            })
+            .collect();
         let small_gems = layers
             .iter()
             .map(|layer| match &layer.op {
@@ -901,6 +1041,7 @@ impl GenericPlan {
             direct_models,
             cvts,
             npu_mm,
+            npu_mm_left,
             small_gems,
             seed,
             move_inputs,
@@ -922,6 +1063,28 @@ fn build_native_groups(
         match &l.op {
             LayerOp::Cpu { kind: CpuOp::LeakyRelu { alpha } } => Some(NativeAct::Leaky(*alpha)),
             LayerOp::Clip { min, max } => Some(NativeAct::Clip { min: *min, max: *max }),
+            LayerOp::Cpu {
+                kind:
+                    CpuOp::HardSwishAffine {
+                        mul_in,
+                        add_in,
+                        shift,
+                        lo,
+                        hi,
+                        div,
+                        mul_out,
+                        add_out,
+                    },
+            } => Some(NativeAct::HardSwish(HSwishAct {
+                mul_in: *mul_in,
+                add_in: *add_in,
+                shift: *shift,
+                lo: *lo,
+                hi: *hi,
+                div: *div,
+                mul_out: *mul_out,
+                add_out: *add_out,
+            })),
             _ => None,
         }
     };
@@ -931,12 +1094,14 @@ fn build_native_groups(
             && b.in_c == a.out_c
             && crate::ops::conv::native_input_layout_ok(b)
     };
-    let batch1 = |name: &str| -> bool {
-        prog.shapes
-            .get(name)
-            .and_then(|d| d.first().copied())
-            .map(|b| b == 1)
-            .unwrap_or(false)
+    let batch_of = |name: &str| -> Option<usize> {
+        prog.shapes.get(name).and_then(|d| {
+            if d.len() == 4 && d[0] > 0 {
+                Some(d[0])
+            } else {
+                None
+            }
+        })
     };
     let mut i = 0usize;
     while i < n {
@@ -949,7 +1114,11 @@ fn build_native_groups(
             .and_then(|c| c.as_ref())
             .map(|m| m.hw_out_fp16)
             .unwrap_or(false);
-        if !model_ok || !batch1(&layers[i].output) {
+        let Some(start_batch) = batch_of(&layers[i].output) else {
+            i += 1;
+            continue;
+        };
+        if !model_ok {
             i += 1;
             continue;
         }
@@ -993,7 +1162,7 @@ fn build_native_groups(
                     let mut next_shape = None;
                     if follow < n
                         && convs.get(follow).and_then(|c| c.as_ref()).is_some()
-                        && batch1(&layers[follow].output)
+                        && batch_of(&layers[follow].output) == Some(start_batch)
                     {
                         if let LayerOp::Conv { shape: ns, .. } = &layers[follow].op {
                             if layers[follow].inputs.len() == 1
@@ -1030,7 +1199,7 @@ fn build_native_groups(
             let mut cont = false;
             if next < n
                 && convs.get(next).and_then(|c| c.as_ref()).is_some()
-                && batch1(&layers[next].output)
+                && batch_of(&layers[next].output) == Some(start_batch)
             {
                 if let LayerOp::Conv { shape: ns, .. } = &layers[next].op {
                     if layers[next].inputs.len() == 1
@@ -1089,25 +1258,11 @@ fn apply_native_act(data: &mut [f32], act: NativeAct) {
                 *v = v.clamp(min, max);
             }
         }
-    }
-}
-
-fn emit_materialize_for_op(
-    group: &NativeGroup,
-    entries: &[(usize, Option<usize>, Box<ConvModel>)],
-    slots: &mut [Option<Tensor>],
-    k: usize,
-) {
-    for mr in &group.materialize {
-        if mr.from_op == k {
-            let mut d = entries[k].2.read_out_f32();
-            if let Some(act) = mr.act {
-                apply_native_act(&mut d, act);
-            }
-            slots[mr.slot] = Some(Tensor {
-                dims: mr.dims.clone(),
-                data: d,
-            });
+        NativeAct::HardSwish(p) => {
+            let y = cpu_kernels::hardswish_affine(
+                data, p.mul_in, p.add_in, p.shift, p.lo, p.hi, p.div, p.mul_out, p.add_out,
+            );
+            data.copy_from_slice(&y);
         }
     }
 }
@@ -1152,55 +1307,109 @@ fn run_native_group(
         entries.push((op.layer, slot_idx, m));
     }
     let res = (|| -> io::Result<Tensor> {
-        {
-            let x = slots[input_slot]
-                .as_ref()
-                .ok_or_else(|| err("missing input"))?;
-            if x.dims.is_empty() || x.dims[0] != 1 {
-                return Err(err("native chain requires batch 1"));
-            }
-            let m = &mut entries[0].2;
-            m.fill_from_nchw_f32(&x.data, m.in_h, m.in_w, None)?;
+        let x = slots[input_slot]
+            .as_ref()
+            .ok_or_else(|| err("missing input"))?;
+        if x.dims.len() != 4 || x.dims[0] == 0 {
+            return Err(err("native chain requires rank-4 input"));
         }
+        let batch = x.dims[0];
+        if group.out_dims.first().copied() != Some(batch) {
+            return Err(err("native chain batch mismatch"));
+        }
+        let first = &entries[0].2;
+        let in_plane = first.in_c * first.in_h * first.in_w;
+        if x.data.len() != batch * in_plane {
+            return Err(err("native chain input size mismatch"));
+        }
+        let final_item: usize = group.out_dims[1..].iter().product();
+        let mut final_data: Vec<f32> = Vec::with_capacity(batch * final_item);
+        let mut mats: Vec<Vec<f32>> = group
+            .materialize
+            .iter()
+            .map(|mr| vec![0f32; mr.dims.iter().product()])
+            .collect();
         let n_ops = entries.len();
-        for k in 0..n_ops {
-            if k > 0 && !group.ops[k].direct {
-                let pre = group.ops[k].pre_act;
-                let (clamp, leaky) = match pre {
-                    Some(NativeAct::Clip { min, max }) => (Some((min, max)), None),
-                    Some(NativeAct::Leaky(a)) => (None, Some(a)),
-                    None => (None, None),
-                };
-                let (left, right) = entries.split_at_mut(k);
-                let prev = &left[k - 1].2;
-                let cur = &mut right[0].2;
-                let src = prev.out_native();
-                cur.fill_from_native(
-                    src,
-                    prev.out_h,
-                    prev.out_w,
-                    prev.out_ws,
-                    None,
-                    clamp,
-                    leaky,
-                )?;
+        for bi in 0..batch {
+            {
+                let m = &mut entries[0].2;
+                let src = &x.data[bi * in_plane..(bi + 1) * in_plane];
+                m.fill_from_nchw_f32(src, m.in_h, m.in_w, None)?;
             }
-            let is_last = k + 1 == n_ops;
-            let has_mat = group.materialize.iter().any(|m| m.from_op == k);
-            let need_sync = is_last
-                || has_mat
-                || (!is_last && !group.ops[k + 1].direct);
-            entries[k].2.submit_with_sync(dev, need_sync)?;
-            emit_materialize_for_op(group, &entries, slots, k);
+            for k in 0..n_ops {
+                if k > 0 && !group.ops[k].direct {
+                    let pre = group.ops[k].pre_act;
+                    let (clamp, leaky, hswish) = match pre {
+                        Some(NativeAct::Clip { min, max }) => (Some((min, max)), None, None),
+                        Some(NativeAct::Leaky(a)) => (None, Some(a), None),
+                        Some(NativeAct::HardSwish(p)) => (None, None, Some(p)),
+                        None => (None, None, None),
+                    };
+                    let (left, right) = entries.split_at_mut(k);
+                    let prev = &left[k - 1].2;
+                    let cur = &mut right[0].2;
+                    let src = prev.out_native();
+                    if let Some(p) = hswish {
+                        cur.fill_from_native_hswish(
+                            src,
+                            prev.out_h,
+                            prev.out_w,
+                            prev.out_ws,
+                            p,
+                        )?;
+                    } else {
+                        cur.fill_from_native(
+                            src,
+                            prev.out_h,
+                            prev.out_w,
+                            prev.out_ws,
+                            None,
+                            clamp,
+                            leaky,
+                        )?;
+                    }
+                }
+                let is_last = k + 1 == n_ops;
+                let has_mat = group.materialize.iter().any(|m| m.from_op == k);
+                let need_sync = is_last
+                    || has_mat
+                    || (!is_last && !group.ops[k + 1].direct);
+                entries[k].2.submit_with_sync(dev, need_sync)?;
+                if has_mat {
+                    for (mi, mr) in group.materialize.iter().enumerate() {
+                        if mr.from_op == k {
+                            let mut d = entries[k].2.read_out_f32();
+                            if let Some(act) = mr.act {
+                                apply_native_act(&mut d, act);
+                            }
+                            let item: usize = mr.dims[1..].iter().product();
+                            if d.len() != item || mats[mi].len() != batch * item {
+                                return Err(err("native chain materialize shape mismatch"));
+                            }
+                            mats[mi][bi * item..(bi + 1) * item].copy_from_slice(&d);
+                        }
+                    }
+                }
+            }
+            let last = &entries.last().unwrap().2;
+            let mut d = last.read_out_f32();
+            if let Some(act) = group.final_act {
+                apply_native_act(&mut d, act);
+            }
+            if d.len() != final_item {
+                return Err(err("native chain output size mismatch"));
+            }
+            final_data.extend_from_slice(&d);
         }
-        let last = &entries.last().unwrap().2;
-        let mut data = last.read_out_f32();
-        if let Some(act) = group.final_act {
-            apply_native_act(&mut data, act);
+        for (mr, data) in group.materialize.iter().zip(mats.into_iter()) {
+            slots[mr.slot] = Some(Tensor {
+                dims: mr.dims.clone(),
+                data,
+            });
         }
         Ok(Tensor {
             dims: group.out_dims.clone(),
-            data,
+            data: final_data,
         })
     })();
     for (idx, dslot, m) in entries {
@@ -2701,6 +2910,30 @@ impl<'a> Compiler<'a> {
                 }
                 out_dims.push(m);
                 out_dims.push(n);
+                let a_is_const = self.graph.initializers.contains_key(&node.inputs[0])
+                    || self.fconsts.contains_key(&node.inputs[0]);
+                let b_is_const = self.graph.initializers.contains_key(&node.inputs[1])
+                    || self.fconsts.contains_key(&node.inputs[1]);
+                if a_is_const && rb == 2 && ra >= 2 && !b_is_const {
+                    let af = self.const_f32(&node.inputs[0])?;
+                    let m_total: usize = ad[..ra - 1].iter().product();
+                    if m_total > 0 && af.len() == m_total * k {
+                        self.emit(
+                            LayerOp::Cpu {
+                                kind: CpuOp::MatMulConstLeft {
+                                    a: Arc::new(af),
+                                    m: m_total,
+                                    k,
+                                    n,
+                                },
+                            },
+                            vec![node.inputs[1].clone()],
+                            out0,
+                            out_dims,
+                        );
+                        return Ok(());
+                    }
+                }
                 if ra == 2 && rb == 2 && m == 1 {
                     let bf = self.const_f32(&node.inputs[1])?;
                     let mut wt = vec![0u16; k * n];
@@ -4041,6 +4274,190 @@ fn fuse_matmul_bias(
     *layers = out;
 }
 
+/// Fuse the 8-layer Paddle HardSwish block emitted by PP-OCR (`Mul(c0,x)`,
+/// `Add(.,c1)`, `Add(.,shift)`, `Clip`, `Mul(.,clip)`, `Div(.,div)`,
+/// `Mul(c4,.)`, `Add(.,c5)`) into one `HardSwishAffine` CPU kernel.
+fn fuse_hardswish_blocks(
+    layers: &mut Vec<Layer>,
+    shapes: &HashMap<String, Vec<usize>>,
+    consts: &HashMap<String, Tensor>,
+    inits: &HashMap<String, OnnxTensor>,
+    graph_outputs: &HashSet<String>,
+) {
+    let scalar_of = |name: &str| -> Option<f32> {
+        if let Some(t) = consts.get(name) {
+            if t.data.len() == 1 {
+                return Some(t.data[0]);
+            }
+        }
+        if let Some(t) = inits.get(name) {
+            if let Ok(v) = t.as_f32() {
+                if v.len() == 1 {
+                    return Some(v[0]);
+                }
+            }
+        }
+        None
+    };
+    let elt = |l: &Layer, want: EltwiseOp| -> Option<(String, String)> {
+        match &l.op {
+            LayerOp::Eltwise { op }
+                if matches!(
+                    (op, &want),
+                    (EltwiseOp::Mul, EltwiseOp::Mul)
+                        | (EltwiseOp::Add, EltwiseOp::Add)
+                        | (EltwiseOp::Sub, EltwiseOp::Sub)
+                        | (EltwiseOp::Max, EltwiseOp::Max)
+                ) && l.inputs.len() == 2 =>
+            {
+                Some((l.inputs[0].clone(), l.inputs[1].clone()))
+            }
+            _ => None,
+        }
+    };
+    // extract (runtime_input, scalar_const) from either operand order
+    let split_scalar = |a: &str, b: &str| -> Option<(String, f32)> {
+        if let Some(s) = scalar_of(a) {
+            if scalar_of(b).is_none() {
+                return Some((b.to_string(), s));
+            }
+        }
+        if let Some(s) = scalar_of(b) {
+            if scalar_of(a).is_none() {
+                return Some((a.to_string(), s));
+            }
+        }
+        None
+    };
+    loop {
+        let mut uses: HashMap<&str, usize> = HashMap::new();
+        for l in layers.iter() {
+            for inp in &l.inputs {
+                *uses.entry(inp.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut found = None;
+        let n = layers.len();
+        let mut i = 0usize;
+        while i + 7 < n {
+            let l0 = &layers[i];
+            let l1 = &layers[i + 1];
+            let l2 = &layers[i + 2];
+            let l3 = &layers[i + 3];
+            let l4 = &layers[i + 4];
+            let l5 = &layers[i + 5];
+            let l6 = &layers[i + 6];
+            let l7 = &layers[i + 7];
+            let ok = (|| -> Option<(String, f32, f32, f32, f32, f32, f32, f32, f32, String)> {
+                let (a0, b0) = elt(l0, EltwiseOp::Mul)?;
+                let (x_name, mul_in) = split_scalar(&a0, &b0)?;
+                let (a1, b1) = elt(l1, EltwiseOp::Add)?;
+                let (t1, add_in) = split_scalar(&a1, &b1)?;
+                if t1 != l0.output {
+                    return None;
+                }
+                let (a2, b2) = elt(l2, EltwiseOp::Add)?;
+                let (t2, shift) = split_scalar(&a2, &b2)?;
+                if t2 != l1.output {
+                    return None;
+                }
+                let LayerOp::Clip { min, max } = l3.op else {
+                    return None;
+                };
+                if l3.inputs.len() != 1 || l3.inputs[0] != l2.output {
+                    return None;
+                }
+                let (a4, b4) = elt(l4, EltwiseOp::Mul)?;
+                if !((a4 == l1.output && b4 == l3.output)
+                    || (a4 == l3.output && b4 == l1.output))
+                {
+                    return None;
+                }
+                let LayerOp::Cpu {
+                    kind: CpuOp::Div,
+                } = l5.op
+                else {
+                    return None;
+                };
+                if l5.inputs.len() != 2 || l5.inputs[0] != l4.output {
+                    return None;
+                }
+                let div = scalar_of(&l5.inputs[1])?;
+                let (a6, b6) = elt(l6, EltwiseOp::Mul)?;
+                let (t6, mul_out) = split_scalar(&a6, &b6)?;
+                if t6 != l5.output {
+                    return None;
+                }
+                let (a7, b7) = elt(l7, EltwiseOp::Add)?;
+                let (t7, add_out) = split_scalar(&a7, &b7)?;
+                if t7 != l6.output {
+                    return None;
+                }
+                let outs = [
+                    &l0.output, &l1.output, &l2.output, &l3.output, &l4.output, &l5.output,
+                    &l6.output,
+                ];
+                let exp_uses = [1usize, 2, 1, 1, 1, 1, 1];
+                for (o, eu) in outs.iter().zip(exp_uses.iter()) {
+                    if uses.get(o.as_str()).copied().unwrap_or(0) != *eu {
+                        return None;
+                    }
+                    if graph_outputs.contains(o.as_str()) {
+                        return None;
+                    }
+                }
+                let xs = shapes.get(&x_name)?;
+                for k in 0..8 {
+                    if shapes.get(&layers[i + k].output) != Some(xs) {
+                        return None;
+                    }
+                }
+                Some((
+                    x_name,
+                    mul_in,
+                    add_in,
+                    shift,
+                    min,
+                    max,
+                    div,
+                    mul_out,
+                    add_out,
+                    l7.output.clone(),
+                ))
+            })();
+            if let Some((x_name, mul_in, add_in, shift, lo, hi, div, mul_out, add_out, out_name)) =
+                ok
+            {
+                found = Some((i, x_name, mul_in, add_in, shift, lo, hi, div, mul_out, add_out, out_name));
+                break;
+            }
+            i += 1;
+        }
+        let Some((i, x_name, mul_in, add_in, shift, lo, hi, div, mul_out, add_out, out_name)) =
+            found
+        else {
+            break;
+        };
+        layers[i] = Layer {
+            op: LayerOp::Cpu {
+                kind: CpuOp::HardSwishAffine {
+                    mul_in,
+                    add_in,
+                    shift,
+                    lo,
+                    hi,
+                    div,
+                    mul_out,
+                    add_out,
+                },
+            },
+            inputs: vec![x_name],
+            output: out_name,
+        };
+        layers.drain(i + 1..i + 8);
+    }
+}
+
 fn fuse_layernorm_patterns(
     layers: &mut Vec<Layer>,
     shapes: &HashMap<String, Vec<usize>>,
@@ -4416,6 +4833,17 @@ pub fn compile_with_input_values(
         &g.initializers,
         &graph_out_names,
     );
+    if std::env::var("RSRCNN_NO_HSWISH_FUSE").as_deref() != Ok("1")
+        && std::env::var("RSRCNN_INT8").as_deref() != Ok("1")
+    {
+        fuse_hardswish_blocks(
+            &mut c.layers,
+            &c.shapes,
+            &c.fconsts,
+            &g.initializers,
+            &graph_out_names,
+        );
+    }
     let conv_relux = if std::env::var("RSRCNN_INT8").as_deref() == Ok("1") {
         HashMap::new()
     } else {
@@ -5359,28 +5787,7 @@ impl Program {
                     }
                     CpuOp::Pad { pads } => {
                         let x = tget!(0);
-                        let rank = x.dims.len();
-                        let mut out = vec![0f32; out_dims.iter().product()];
-                        let mut out_strides = vec![1usize; rank];
-                        for i in (0..rank.saturating_sub(1)).rev() {
-                            out_strides[i] = out_strides[i + 1] * out_dims[i + 1];
-                        }
-                        let mut cnt = vec![0usize; rank];
-                        for &v in &x.data {
-                            let mut oi = 0usize;
-                            for i in 0..rank {
-                                oi += (cnt[i] + pads[i]) * out_strides[i];
-                            }
-                            out[oi] = v;
-                            for i in (0..rank).rev() {
-                                cnt[i] += 1;
-                                if cnt[i] < x.dims[i] {
-                                    break;
-                                }
-                                cnt[i] = 0;
-                            }
-                        }
-                        out
+                        cpu_kernels::pad_zero_f32(&x.data, &x.dims, pads, &out_dims)
                     }
                     CpuOp::Slice { starts, steps, rev } => {
                         let x = tget!(0);
@@ -6211,6 +6618,22 @@ impl Program {
                         let x = tget!(0);
                         x.data.iter().map(|&v| v.floor()).collect()
                     }
+                    CpuOp::HardSwishAffine {
+                        mul_in,
+                        add_in,
+                        shift,
+                        lo,
+                        hi,
+                        div,
+                        mul_out,
+                        add_out,
+                    } => {
+                        let x = tget!(0);
+                        cpu_kernels::hardswish_affine(
+                            &x.data, *mul_in, *add_in, *shift, *lo, *hi, *div, *mul_out,
+                            *add_out,
+                        )
+                    }
                     CpuOp::Reciprocal => {
                         let x = tget!(0);
                         x.data.iter().map(|&v| 1.0 / v).collect()
@@ -6691,6 +7114,53 @@ impl Program {
                         } else {
                             let b = bias.as_deref().unwrap_or(&[]);
                             cpu_kernels::matmul_q8(&a.data, m, bq, scales, *k, *n, b)
+                        }
+                    }
+                    CpuOp::MatMulConstLeft { a, m, k, n } => {
+                        let x = tget!(0);
+                        if x.data.len() != *k * *n {
+                            return Err(err("MatMulConstLeft input size mismatch"));
+                        }
+                        let use_npu = generic_guard
+                            .as_ref()
+                            .and_then(|p| p.npu_mm_left.get(layer_idx))
+                            .and_then(|mm| mm.as_ref())
+                            .map(|mm| mm.rows == *n && mm.k == *k && mm.out_rows == *m)
+                            .unwrap_or(false);
+                        if use_npu {
+                            let mm = generic_guard
+                                .as_mut()
+                                .and_then(|p| p.npu_mm_left.get_mut(layer_idx))
+                                .and_then(|mm| mm.as_mut())
+                                .unwrap();
+                            let mut bt = vec![0f32; *n * *k];
+                            cpu_kernels::transpose_2d_tiled(&x.data, &mut bt, *k, *n);
+                            let mut out_t = vec![0f32; *n * *m];
+                            for tile in mm.tiles.iter_mut() {
+                                tile.model.fill_from_rows_f32(
+                                    &bt, *n, *k, tile.row0, tile.rows,
+                                )?;
+                                tile.model.submit_with_sync(dev, true)?;
+                                tile.model.read_out_rows_f32_into(
+                                    &mut out_t[tile.row0 * *m..],
+                                    *m,
+                                    tile.col0,
+                                )?;
+                            }
+                            let mut out = vec![0f32; *m * *n];
+                            cpu_kernels::transpose_2d_tiled(&out_t, &mut out, *n, *m);
+                            out
+                        } else {
+                            let mut out = vec![0f32; *m * *n];
+                            cpu_kernels::matmul_f32_add(
+                                &a[..*m * *k],
+                                &x.data[..*k * *n],
+                                &mut out,
+                                *m,
+                                *k,
+                                *n,
+                            );
+                            out
                         }
                     }
                     CpuOp::MatMulBiasW { b, k, n, bias, alpha, beta } => {

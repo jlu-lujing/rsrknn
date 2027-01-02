@@ -311,39 +311,129 @@ pub(crate) fn binary_same(op: BinOp, a: &[f32], b: &[f32], o: &mut [f32]) {
 
 pub(crate) fn binary_scalar_right(op: BinOp, a: &[f32], s: f32, o: &mut [f32]) {
     let n = o.len();
-    let mut i = 0usize;
-    while i + 8 <= n {
-        match op {
-            BinOp::Add => for k in 0..8 { o[i + k] = a[i + k] + s; },
-            BinOp::Sub => for k in 0..8 { o[i + k] = a[i + k] - s; },
-            BinOp::Mul => for k in 0..8 { o[i + k] = a[i + k] * s; },
-            BinOp::Max => for k in 0..8 { o[i + k] = a[i + k].max(s); },
-            BinOp::Div => for k in 0..8 { o[i + k] = a[i + k] / s; },
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let ap = a.as_ptr();
+        let op_ptr = o.as_mut_ptr();
+        let sv = vdupq_n_f32(s);
+        let inv = 1.0 / s;
+        let invv = vdupq_n_f32(inv);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let a0 = vld1q_f32(ap.add(i));
+            let a1 = vld1q_f32(ap.add(i + 4));
+            let (r0, r1) = match op {
+                BinOp::Add => (vaddq_f32(a0, sv), vaddq_f32(a1, sv)),
+                BinOp::Sub => (vsubq_f32(a0, sv), vsubq_f32(a1, sv)),
+                BinOp::Mul => (vmulq_f32(a0, sv), vmulq_f32(a1, sv)),
+                BinOp::Max => (vmaxq_f32(a0, sv), vmaxq_f32(a1, sv)),
+                BinOp::Div => (vmulq_f32(a0, invv), vmulq_f32(a1, invv)),
+            };
+            vst1q_f32(op_ptr.add(i), r0);
+            vst1q_f32(op_ptr.add(i + 4), r1);
+            i += 8;
         }
-        i += 8;
+        while i + 4 <= n {
+            let a0 = vld1q_f32(ap.add(i));
+            let r0 = match op {
+                BinOp::Add => vaddq_f32(a0, sv),
+                BinOp::Sub => vsubq_f32(a0, sv),
+                BinOp::Mul => vmulq_f32(a0, sv),
+                BinOp::Max => vmaxq_f32(a0, sv),
+                BinOp::Div => vmulq_f32(a0, invv),
+            };
+            vst1q_f32(op_ptr.add(i), r0);
+            i += 4;
+        }
+        while i < n {
+            let v = *ap.add(i);
+            *op_ptr.add(i) = match op {
+                BinOp::Div => v * inv,
+                _ => scalar_bin(op, v, s),
+            };
+            i += 1;
+        }
+        return;
     }
-    while i < n {
-        o[i] = scalar_bin(op, a[i], s);
-        i += 1;
+    #[allow(unreachable_code)]
+    {
+        let mut i = 0usize;
+        while i + 8 <= n {
+            match op {
+                BinOp::Add => for k in 0..8 { o[i + k] = a[i + k] + s; },
+                BinOp::Sub => for k in 0..8 { o[i + k] = a[i + k] - s; },
+                BinOp::Mul => for k in 0..8 { o[i + k] = a[i + k] * s; },
+                BinOp::Max => for k in 0..8 { o[i + k] = a[i + k].max(s); },
+                BinOp::Div => for k in 0..8 { o[i + k] = a[i + k] * (1.0 / s); },
+            }
+            i += 8;
+        }
+        while i < n {
+            o[i] = scalar_bin(op, a[i], s);
+            i += 1;
+        }
     }
 }
 
 pub(crate) fn binary_scalar_left(op: BinOp, s: f32, b: &[f32], o: &mut [f32]) {
     let n = o.len();
-    let mut i = 0usize;
-    while i + 8 <= n {
-        match op {
-            BinOp::Add => for k in 0..8 { o[i + k] = s + b[i + k]; },
-            BinOp::Sub => for k in 0..8 { o[i + k] = s - b[i + k]; },
-            BinOp::Mul => for k in 0..8 { o[i + k] = s * b[i + k]; },
-            BinOp::Max => for k in 0..8 { o[i + k] = s.max(b[i + k]); },
-            BinOp::Div => for k in 0..8 { o[i + k] = s / b[i + k]; },
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let bp = b.as_ptr();
+        let op_ptr = o.as_mut_ptr();
+        let sv = vdupq_n_f32(s);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let b0 = vld1q_f32(bp.add(i));
+            let b1 = vld1q_f32(bp.add(i + 4));
+            let (r0, r1) = match op {
+                BinOp::Add => (vaddq_f32(sv, b0), vaddq_f32(sv, b1)),
+                BinOp::Sub => (vsubq_f32(sv, b0), vsubq_f32(sv, b1)),
+                BinOp::Mul => (vmulq_f32(sv, b0), vmulq_f32(sv, b1)),
+                BinOp::Max => (vmaxq_f32(sv, b0), vmaxq_f32(sv, b1)),
+                BinOp::Div => (vdivq_f32(sv, b0), vdivq_f32(sv, b1)),
+            };
+            vst1q_f32(op_ptr.add(i), r0);
+            vst1q_f32(op_ptr.add(i + 4), r1);
+            i += 8;
         }
-        i += 8;
+        while i + 4 <= n {
+            let b0 = vld1q_f32(bp.add(i));
+            let r0 = match op {
+                BinOp::Add => vaddq_f32(sv, b0),
+                BinOp::Sub => vsubq_f32(sv, b0),
+                BinOp::Mul => vmulq_f32(sv, b0),
+                BinOp::Max => vmaxq_f32(sv, b0),
+                BinOp::Div => vdivq_f32(sv, b0),
+            };
+            vst1q_f32(op_ptr.add(i), r0);
+            i += 4;
+        }
+        while i < n {
+            *op_ptr.add(i) = scalar_bin(op, s, *bp.add(i));
+            i += 1;
+        }
+        return;
     }
-    while i < n {
-        o[i] = scalar_bin(op, s, b[i]);
-        i += 1;
+    #[allow(unreachable_code)]
+    {
+        let mut i = 0usize;
+        while i + 8 <= n {
+            match op {
+                BinOp::Add => for k in 0..8 { o[i + k] = s + b[i + k]; },
+                BinOp::Sub => for k in 0..8 { o[i + k] = s - b[i + k]; },
+                BinOp::Mul => for k in 0..8 { o[i + k] = s * b[i + k]; },
+                BinOp::Max => for k in 0..8 { o[i + k] = s.max(b[i + k]); },
+                BinOp::Div => for k in 0..8 { o[i + k] = s / b[i + k]; },
+            }
+            i += 8;
+        }
+        while i < n {
+            o[i] = scalar_bin(op, s, b[i]);
+            i += 1;
+        }
     }
 }
 
@@ -504,6 +594,132 @@ pub(crate) fn clip_slice(x: &[f32], lo: f32, hi: f32) -> Vec<f32> {
     }
     #[allow(unreachable_code)]
     x.iter().map(|&v| v.clamp(lo, hi)).collect()
+}
+
+/// Fused Paddle HardSwish block:
+/// `y = ((x * mul_in + add_in) * clamp(x * mul_in + add_in + shift, lo, hi) / div) * mul_out + add_out`.
+/// Evaluated with the same per-operation fp32 rounding order as the unfused
+/// scalar ops (reciprocal multiply for the constant divisor).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hardswish_affine(
+    x: &[f32],
+    mul_in: f32,
+    add_in: f32,
+    shift: f32,
+    lo: f32,
+    hi: f32,
+    div: f32,
+    mul_out: f32,
+    add_out: f32,
+) -> Vec<f32> {
+    let n = x.len();
+    let mut out = vec![0f32; n];
+    let inv_div = 1.0 / div;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let p = x.as_ptr();
+        let q = out.as_mut_ptr();
+        let va = vdupq_n_f32(mul_in);
+        let vb = vdupq_n_f32(add_in);
+        let vs = vdupq_n_f32(shift);
+        let vlo = vdupq_n_f32(lo);
+        let vhi = vdupq_n_f32(hi);
+        let vinv = vdupq_n_f32(inv_div);
+        let vc = vdupq_n_f32(mul_out);
+        let vd = vdupq_n_f32(add_out);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let x0 = vld1q_f32(p.add(i));
+            let x1 = vld1q_f32(p.add(i + 4));
+            let x2 = vld1q_f32(p.add(i + 8));
+            let x3 = vld1q_f32(p.add(i + 12));
+            let v0 = vaddq_f32(vmulq_f32(x0, va), vb);
+            let v1 = vaddq_f32(vmulq_f32(x1, va), vb);
+            let v2 = vaddq_f32(vmulq_f32(x2, va), vb);
+            let v3 = vaddq_f32(vmulq_f32(x3, va), vb);
+            let t0 = vminq_f32(vmaxq_f32(vaddq_f32(v0, vs), vlo), vhi);
+            let t1 = vminq_f32(vmaxq_f32(vaddq_f32(v1, vs), vlo), vhi);
+            let t2 = vminq_f32(vmaxq_f32(vaddq_f32(v2, vs), vlo), vhi);
+            let t3 = vminq_f32(vmaxq_f32(vaddq_f32(v3, vs), vlo), vhi);
+            let r0 = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v0, t0), vinv), vc), vd);
+            let r1 = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v1, t1), vinv), vc), vd);
+            let r2 = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v2, t2), vinv), vc), vd);
+            let r3 = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v3, t3), vinv), vc), vd);
+            vst1q_f32(q.add(i), r0);
+            vst1q_f32(q.add(i + 4), r1);
+            vst1q_f32(q.add(i + 8), r2);
+            vst1q_f32(q.add(i + 12), r3);
+            i += 16;
+        }
+        while i + 4 <= n {
+            let v = vaddq_f32(vmulq_f32(vld1q_f32(p.add(i)), va), vb);
+            let t = vminq_f32(vmaxq_f32(vaddq_f32(v, vs), vlo), vhi);
+            let r = vaddq_f32(vmulq_f32(vmulq_f32(vmulq_f32(v, t), vinv), vc), vd);
+            vst1q_f32(q.add(i), r);
+            i += 4;
+        }
+        while i < n {
+            let v = *p.add(i) * mul_in + add_in;
+            let t = (v + shift).clamp(lo, hi);
+            *q.add(i) = ((v * t) * inv_div) * mul_out + add_out;
+            i += 1;
+        }
+        return out;
+    }
+    #[allow(unreachable_code)]
+    for (o, &xv) in out.iter_mut().zip(x.iter()) {
+        let v = xv * mul_in + add_in;
+        let t = (v + shift).clamp(lo, hi);
+        *o = ((v * t) * inv_div) * mul_out + add_out;
+    }
+    out
+}
+
+/// Constant-zero ONNX Pad with contiguous inner-dimension row copies.
+pub(crate) fn pad_zero_f32(
+    x: &[f32],
+    dims: &[usize],
+    pads: &[usize],
+    out_dims: &[usize],
+) -> Vec<f32> {
+    let rank = dims.len();
+    let total_out: usize = out_dims.iter().product();
+    let mut out = vec![0f32; total_out];
+    if rank == 0 || x.is_empty() {
+        return out;
+    }
+    let outer = dims[..rank - 1].iter().product::<usize>().max(1);
+    let inner = dims[rank - 1];
+    let inner_pad = pads[rank - 1];
+    let mut src_st = vec![1usize; rank];
+    let mut dst_st = vec![1usize; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        src_st[i] = src_st[i + 1] * dims[i + 1];
+        dst_st[i] = dst_st[i + 1] * out_dims[i + 1];
+    }
+    if rank == 1 {
+        out[inner_pad..inner_pad + inner].copy_from_slice(x);
+        return out;
+    }
+    let mut cnt = vec![0usize; rank - 1];
+    for _ in 0..outer {
+        let mut sb = 0usize;
+        let mut db = inner_pad;
+        for d in 0..rank - 1 {
+            sb += cnt[d] * src_st[d];
+            db += (cnt[d] + pads[d]) * dst_st[d];
+        }
+        out[db..db + inner].copy_from_slice(&x[sb..sb + inner]);
+        for d in (0..rank - 1).rev() {
+            cnt[d] += 1;
+            if cnt[d] < dims[d] {
+                break;
+            }
+            cnt[d] = 0;
+        }
+    }
+    out
 }
 
 pub(crate) fn leaky_relu(x: &[f32], alpha: f32) -> Vec<f32> {
@@ -681,6 +897,78 @@ pub(crate) fn matmul_f32_add(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: u
                                 }
                             }
                             i += 4;
+                        }
+                        while i + 2 <= i_end {
+                            #[cfg(target_arch = "aarch64")]
+                            unsafe {
+                                use std::arch::aarch64::*;
+                                let cp0 = c.as_mut_ptr().add(i * n + jc);
+                                let cp1 = cp0.add(n);
+                                let mut c00 = vld1q_f32(cp0);
+                                let mut c01 = vld1q_f32(cp0.add(4));
+                                let mut c10 = vld1q_f32(cp1);
+                                let mut c11 = vld1q_f32(cp1.add(4));
+                                let ap = a.as_ptr();
+                                let bp = b.as_ptr();
+                                for kk in pc..k_end {
+                                    let bv = bp.add(kk * n + jc);
+                                    let b0 = vld1q_f32(bv);
+                                    let b1 = vld1q_f32(bv.add(4));
+                                    let av0 = *ap.add(i * k + kk);
+                                    let av1 = *ap.add((i + 1) * k + kk);
+                                    c00 = vfmaq_n_f32(c00, b0, av0);
+                                    c01 = vfmaq_n_f32(c01, b1, av0);
+                                    c10 = vfmaq_n_f32(c10, b0, av1);
+                                    c11 = vfmaq_n_f32(c11, b1, av1);
+                                }
+                                vst1q_f32(cp0, c00);
+                                vst1q_f32(cp0.add(4), c01);
+                                vst1q_f32(cp1, c10);
+                                vst1q_f32(cp1.add(4), c11);
+                            }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            {
+                                for r in 0..2 {
+                                    for t in 0..8 {
+                                        let mut s = c[(i + r) * n + jc + t];
+                                        for kk in pc..k_end {
+                                            s += a[(i + r) * k + kk] * b[kk * n + jc + t];
+                                        }
+                                        c[(i + r) * n + jc + t] = s;
+                                    }
+                                }
+                            }
+                            i += 2;
+                        }
+                        while i < i_end {
+                            #[cfg(target_arch = "aarch64")]
+                            unsafe {
+                                use std::arch::aarch64::*;
+                                let cp0 = c.as_mut_ptr().add(i * n + jc);
+                                let mut c00 = vld1q_f32(cp0);
+                                let mut c01 = vld1q_f32(cp0.add(4));
+                                let ap = a.as_ptr();
+                                let bp = b.as_ptr();
+                                for kk in pc..k_end {
+                                    let bv = bp.add(kk * n + jc);
+                                    let av0 = *ap.add(i * k + kk);
+                                    c00 = vfmaq_n_f32(c00, vld1q_f32(bv), av0);
+                                    c01 = vfmaq_n_f32(c01, vld1q_f32(bv.add(4)), av0);
+                                }
+                                vst1q_f32(cp0, c00);
+                                vst1q_f32(cp0.add(4), c01);
+                            }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            {
+                                for t in 0..8 {
+                                    let mut s = c[i * n + jc + t];
+                                    for kk in pc..k_end {
+                                        s += a[i * k + kk] * b[kk * n + jc + t];
+                                    }
+                                    c[i * n + jc + t] = s;
+                                }
+                            }
+                            i += 1;
                         }
                     } else if cols >= 4 {
                         while i + 4 <= i_end {
