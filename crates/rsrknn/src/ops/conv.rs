@@ -1454,6 +1454,29 @@ fn conv2d_f16_cpu_stride(s: &Conv2dShape, input: &[u16], weight: &[u16]) -> Vec<
     out
 }
 
+/// Whether a shape can execute through the persistent [`ConvModel`] path
+/// unchanged: standard dense/depthwise kernel, no stride truncation, width
+/// within one CNA tile, and dense input channels fitting the CBUF weight bank
+/// budget (no `dense_ic_chunk` summation needed).
+pub(crate) fn conv_model_eligible(s: &Conv2dShape) -> bool {
+    if !(s.groups == 1 || s.is_depthwise()) {
+        return false;
+    }
+    if s.stride_h > 7 || s.stride_w > 7 || s.kw > MAX_CNA_KERNEL_W {
+        return false;
+    }
+    if s.out_w() > max_width_tile_out(s) {
+        return false;
+    }
+    if s.groups == 1 {
+        let p = conv_params(s);
+        if dense_ic_chunk(s, &p) < s.in_c {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn conv2d_f16(
     dev: &Device,
     s: Conv2dShape,
@@ -1768,36 +1791,52 @@ pub fn conv2d_f16(
     let data_flags = RKNPU_MEM_NON_CONTIGUOUS | RKNPU_MEM_CACHEABLE | RKNPU_MEM_IOMMU;
     let task_flags = data_flags | RKNPU_MEM_KERNEL_MAPPING;
 
-    // Pack every (channel job x row tile) input slice into one buffer.
-    let mut in_offs_tmp: Vec<usize> = Vec::new();
+    // Pack every unique (input-channel chunk x row tile) input slice once;
+    // output-channel tiles sharing that input chunk reference the same slice.
     struct Slice {
+        packed: Vec<u16>,
+    }
+    struct Job {
         chan: usize,
         oy0: usize,
         m: usize,
-        packed: Vec<u16>,
+        slice: usize,
     }
     let mut slices: Vec<Slice> = Vec::new();
-    let mut in_total = 0usize;
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut slice_map: std::collections::HashMap<(usize, usize, usize, usize), usize> =
+        std::collections::HashMap::new();
+    let is_dw = s.is_depthwise();
     for (ci, cj) in chan_jobs.iter().enumerate() {
-        for &(oy0, m) in &row_tiles {
-            let packed = pack_tile_input(&s, input, cj, oy0, m);
-            in_total += align_up(packed.len() * FP16_BYTES, 16);
-            slices.push(Slice {
-                chan: ci,
-                oy0,
-                m,
-                packed,
-            });
+        for (rt, &(oy0, m)) in row_tiles.iter().enumerate() {
+            let key = (
+                if is_dw { cj.c0 } else { cj.ic0 },
+                cj.sub.in_c,
+                if is_dw { cj.sub.groups } else { 0 },
+                rt,
+            );
+            let si = if let Some(&idx) = slice_map.get(&key) {
+                idx
+            } else {
+                let packed = pack_tile_input(&s, input, cj, oy0, m);
+                let idx = slices.len();
+                slices.push(Slice { packed });
+                slice_map.insert(key, idx);
+                idx
+            };
+            jobs.push(Job { chan: ci, oy0, m, slice: si });
         }
     }
-    let mut input_buf = dev.alloc(in_total.max(256), data_flags)?;
-    let mut off = 0usize;
-    for sl in slices.iter_mut() {
-        sl_in_offs_push(&mut in_offs_tmp, off);
-        write_u16_slice_at(&mut input_buf, off, &sl.packed);
-        off = align_up(off + sl.packed.len() * FP16_BYTES, 16);
+    let mut slice_offs = vec![0usize; slices.len()];
+    let mut in_total = 0usize;
+    for (si, sl) in slices.iter().enumerate() {
+        slice_offs[si] = in_total;
+        in_total += align_up(sl.packed.len() * FP16_BYTES, 16);
     }
-    let in_offs = std::mem::take(&mut in_offs_tmp);
+    let mut input_buf = dev.alloc(in_total.max(256), data_flags)?;
+    for (si, sl) in slices.iter().enumerate() {
+        write_u16_slice_at(&mut input_buf, slice_offs[si], &sl.packed);
+    }
     input_buf.sync_to_device()?;
 
     let mut w_offs = vec![0usize; chan_jobs.len()];
@@ -1809,7 +1848,7 @@ pub fn conv2d_f16(
     for b in weight_buf.as_mut_slice()[w_total.max(256)..].iter_mut() {
         *b = 0;
     }
-    off = 0;
+    let mut off = 0usize;
     for (ci, cj) in chan_jobs.iter().enumerate() {
         w_offs[ci] = off;
         write_u16_slice_at(&mut weight_buf, off, &cj.weight);
@@ -1817,7 +1856,7 @@ pub fn conv2d_f16(
     }
     weight_buf.sync_to_device()?;
 
-    let jobs = &slices[..];
+    let jobs = &jobs[..];
     let n = jobs.len();
 
     // Per-job register programs (addresses known now that buffers exist).
@@ -1860,7 +1899,7 @@ pub fn conv2d_f16(
             cj,
             j.oy0,
             j.m,
-            input_buf.dma_addr() + in_offs[ji] as u64,
+            input_buf.dma_addr() + slice_offs[j.slice] as u64,
             weight_buf.dma_addr() + w_offs[j.chan] as u64,
             out_dma,
             hw_out_fp16,
@@ -1870,6 +1909,18 @@ pub fn conv2d_f16(
             ows: ows_vec[ji],
             regs,
         });
+    }
+    let multicore = n >= 3 && std::env::var("RSRCNN_MULTICORE").as_deref() != Ok("0");
+    let mut segs = [(0usize, 0usize); 3];
+    if multicore {
+        let base = n / 3;
+        let rem = n % 3;
+        let mut st = 0usize;
+        for ci in 0..3 {
+            let cnt = base + if ci < rem { 1 } else { 0 };
+            segs[ci] = (st, cnt);
+            st += cnt;
+        }
     }
     let mut bases = Vec::with_capacity(n);
     let mut regcmd_words = 0usize;
@@ -1882,11 +1933,18 @@ pub fn conv2d_f16(
     let mut words = vec![0u64; regcmd_words];
     let tsize = std::mem::size_of::<RknpuTask>();
     let enable = e(T_PC, PC_OPERATION_ENABLE, (6 << 1) | 1);
+    let is_seg_end = |ji: usize| -> bool {
+        if !multicore {
+            ji + 1 == n
+        } else {
+            segs.iter().any(|&(st, cnt)| cnt > 0 && ji + 1 == st + cnt)
+        }
+    };
     for (ji, jr) in job_regs.iter().enumerate() {
         let base = bases[ji];
         let regs = &jr.regs;
         words[base..base + regs.len()].copy_from_slice(regs);
-        let tail: [u64; 4] = if ji + 1 < n {
+        let tail: [u64; 4] = if !is_seg_end(ji) {
             let next_off = bases[ji + 1];
             let next_addr = regcmd_buf.dma_addr() + (next_off * 8) as u64;
             let next_len = job_regs[ji + 1].regs.len();
@@ -1938,11 +1996,22 @@ pub fn conv2d_f16(
         RknpuSubcoreTask::default(),
         RknpuSubcoreTask::default(),
     ];
-    subcore[0] = RknpuSubcoreTask {
-        task_start: 0,
-        task_number: n as u32,
+    let core_mask = if multicore {
+        for ci in 0..3 {
+            let (st, cnt) = segs[ci];
+            subcore[2 + ci] = RknpuSubcoreTask {
+                task_start: st as u32,
+                task_number: cnt as u32,
+            };
+        }
+        0x7u32
+    } else {
+        subcore[0] = RknpuSubcoreTask {
+            task_start: 0,
+            task_number: n as u32,
+        };
+        1u32
     };
-    let core_mask = 1u32;
     let mut submit = RknpuSubmit {
         flags: RKNPU_JOB_PC | RKNPU_JOB_BLOCK,
         timeout: 6000,
@@ -3358,25 +3427,34 @@ impl ConvModel {
 
     pub fn read_out_f32(&self) -> Vec<f32> {
         let raw = self.out_buf.as_slice();
-        let mut out = vec![0f32; self.out_c * self.out_h * self.out_w];
-        for c in 0..self.out_c {
-            let c1_idx = c / self.out_c2;
-            let lane = c % self.out_c2;
+        let plane = self.out_h * self.out_w;
+        let c2 = self.out_c2;
+        let c1n = self.out_c.div_ceil(c2);
+        let mut out = vec![0f32; self.out_c * plane];
+        for c1 in 0..c1n {
+            let lanes = c2.min(self.out_c - c1 * c2);
+            let cbase = c1 * self.out_ws * c2;
             for y in 0..self.out_h {
+                let atom_row = cbase + y * self.out_w * c2;
                 for x in 0..self.out_w {
-                    let atom = y * self.out_w + x;
-                    let idx = (c1_idx * self.out_ws + atom) * self.out_c2 + lane;
-                    out[(c * self.out_h + y) * self.out_w + x] = if self.hw_out_fp16 {
+                    let atom = atom_row + x * c2;
+                    let pos = y * self.out_w + x;
+                    if self.hw_out_fp16 {
                         let w16 = unsafe {
                             std::slice::from_raw_parts(raw.as_ptr() as *const u16, raw.len() / 2)
                         };
-                        half::to_f32(w16[idx])
+                        for lane in 0..lanes {
+                            out[(c1 * c2 + lane) * plane + pos] = half::to_f32(w16[atom + lane]);
+                        }
                     } else {
                         let w32 = unsafe {
                             std::slice::from_raw_parts(raw.as_ptr() as *const u32, raw.len() / 4)
                         };
-                        f32::from_bits(w32[idx])
-                    };
+                        for lane in 0..lanes {
+                            out[(c1 * c2 + lane) * plane + pos] =
+                                f32::from_bits(w32[atom + lane]);
+                        }
+                    }
                 }
             }
         }

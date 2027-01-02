@@ -7,11 +7,12 @@ use std::io;
 use crate::device::Device;
 use crate::half::{from_f32, to_f32};
 use crate::onnx::{Attr, DType, Model, Tensor as OnnxTensor, ValueInfo};
-use crate::ops::conv::{conv2d_f16, Conv2dShape};
+use crate::ops::conv::{conv2d_f16, conv_model_eligible, Conv2dShape, ConvModel};
 use crate::ops::eltwise::EltwiseOp;
 use crate::ops::pool::{pool_f16, PoolMethod};
 use crate::ops::gemm::gemm_f16;
 use crate::ops::pool::PoolShape;
+use crate::cpu_kernels::{self, BinOp};
 
 /// Runtime tensor: fp32 values with ONNX-style dims (batch included).
 #[derive(Debug, Clone)]
@@ -228,6 +229,34 @@ pub struct Program {
     /// Compiler-folded Constant nodes needed at runtime (exact f32 values).
     pub constants: HashMap<String, Tensor>,
     pub fast: std::sync::Mutex<crate::fast::FastCache>,
+    /// Lazy persistent cache for the generic (non-fast) executor: prepared
+    /// ConvModels save per-run weight packing and device buffer allocation.
+    generic: std::sync::Mutex<Option<GenericPlan>>,
+}
+
+struct GenericPlan {
+    convs: Vec<Option<Box<ConvModel>>>,
+}
+
+impl std::fmt::Debug for GenericPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenericPlan").field("convs", &self.convs.len()).finish()
+    }
+}
+
+impl GenericPlan {
+    fn build(dev: &Device, layers: &[Layer]) -> GenericPlan {
+        let convs = layers
+            .iter()
+            .map(|layer| match &layer.op {
+                LayerOp::Conv { shape, weight, .. } if conv_model_eligible(shape) => {
+                    ConvModel::new(dev, *shape, weight).ok().map(Box::new)
+                }
+                _ => None,
+            })
+            .collect();
+        GenericPlan { convs }
+    }
 }
 
 fn err(msg: impl Into<String>) -> io::Error {
@@ -489,18 +518,6 @@ fn scalar_f32(graph: &crate::onnx::Graph, name: &str) -> io::Result<f32> {
             .ok_or_else(|| err(format!("empty scalar initializer {name}")));
     }
     Err(err(format!("missing scalar initializer {name}")))
-}
-
-fn erf_f32(x: f32) -> f32 {
-    // Abramowitz & Stegun 7.1.26 (|error| < 1.5e-7).
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * ax);
-    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736)
-        * t
-        + 0.254829592)
-        * t;
-    sign * (1.0 - poly * (-ax * ax).exp())
 }
 
 fn broadcast_dims(a: &[usize], b: &[usize]) -> io::Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
@@ -1702,7 +1719,7 @@ impl<'a> Compiler<'a> {
                         out0,
                         vec![1, n],
                     );
-                } else if ra == 2 && rb == 2
+                } else if rb == 2
                     && (self.graph.initializers.contains_key(&node.inputs[1])
                         || self.fconsts.contains_key(&node.inputs[1]))
                 {
@@ -3145,6 +3162,7 @@ pub fn compile_with_input_values(
         constants: c.fconsts,
         inputs,
         fast: std::sync::Mutex::new(crate::fast::FastCache::Unbuilt),
+        generic: std::sync::Mutex::new(None),
     })
 }
 
@@ -3487,14 +3505,22 @@ impl Program {
                 }
             }
         }
-        // Seed runtime constants (folded Constant nodes) and initializers.
+        // Seed only runtime constants/initializers that a layer actually reads.
+        // Large model weights are embedded in LayerOp (Conv/MatMulW) and must
+        // not be re-decoded into f32 tensors on every inference.
+        let mut needed: HashSet<&str> = HashSet::new();
+        for layer in &self.layers {
+            for inp in &layer.inputs {
+                needed.insert(inp.as_str());
+            }
+        }
         for (name, t) in &self.constants {
-            if !vals.contains_key(name) {
+            if needed.contains(name.as_str()) && !vals.contains_key(name) {
                 vals.insert(name.clone(), t.clone());
             }
         }
         for (name, t) in &self.initializers {
-            if vals.contains_key(name) {
+            if !needed.contains(name.as_str()) || vals.contains_key(name) {
                 continue;
             }
             let data = match t.as_f32() {
@@ -3513,6 +3539,10 @@ impl Program {
             );
         }
 
+        let mut generic_guard = self.generic.lock().unwrap_or_else(|e| e.into_inner());
+        if generic_guard.is_none() {
+            *generic_guard = Some(GenericPlan::build(dev, &self.layers));
+        }
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let out_dims = self
                 .shapes
@@ -3526,23 +3556,47 @@ impl Program {
                     let in_plane = shape.in_c * shape.in_h * shape.in_w;
                     let out_plane = shape.out_c * shape.out_h() * shape.out_w();
                     let mut out = Vec::with_capacity(batch * out_plane);
-                    for bi in 0..batch {
-                        let inp16: Vec<u16> = x.data[bi * in_plane..(bi + 1) * in_plane]
-                            .iter()
-                            .map(|&v| from_f32(v))
-                            .collect();
-                        let mut part = conv2d_f16(dev, *shape, &inp16, weight)?;
-                        if let Some(b) = bias {
-                            let out_c = shape.out_c;
-                            let atoms = part.len() / out_c;
-                            for c in 0..out_c {
-                                let bv = b[c];
-                                for a in 0..atoms {
-                                    part[c * atoms + a] += bv;
+                    let cached = generic_guard
+                        .as_mut()
+                        .and_then(|p| p.convs.get_mut(layer_idx))
+                        .and_then(|c| c.as_mut());
+                    if let Some(cm) = cached {
+                        for bi in 0..batch {
+                            let src = &x.data[bi * in_plane..(bi + 1) * in_plane];
+                            cm.fill_from_nchw_f32(src, shape.in_h, shape.in_w, None)?;
+                            cm.submit_with_sync(dev, true)?;
+                            let mut part = cm.read_out_f32();
+                            if let Some(b) = bias {
+                                let out_c = shape.out_c;
+                                let atoms = part.len() / out_c;
+                                for c in 0..out_c {
+                                    let bv = b[c];
+                                    for a in 0..atoms {
+                                        part[c * atoms + a] += bv;
+                                    }
                                 }
                             }
+                            out.extend_from_slice(&part);
                         }
-                        out.extend_from_slice(&part);
+                    } else {
+                        for bi in 0..batch {
+                            let inp16: Vec<u16> = x.data[bi * in_plane..(bi + 1) * in_plane]
+                                .iter()
+                                .map(|&v| from_f32(v))
+                                .collect();
+                            let mut part = conv2d_f16(dev, *shape, &inp16, weight)?;
+                            if let Some(b) = bias {
+                                let out_c = shape.out_c;
+                                let atoms = part.len() / out_c;
+                                for c in 0..out_c {
+                                    let bv = b[c];
+                                    for a in 0..atoms {
+                                        part[c * atoms + a] += bv;
+                                    }
+                                }
+                            }
+                            out.extend_from_slice(&part);
+                        }
                     }
                     out
                 }
@@ -3555,36 +3609,13 @@ impl Program {
                     // between CNA and DPU-EW families needs a ~107 ms reset.
                     let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                     let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
-                    let apply = |x: f32, y: f32| match op {
-                        EltwiseOp::Add => x + y,
-                        EltwiseOp::Sub => x - y,
-                        EltwiseOp::Mul => x * y,
-                        EltwiseOp::Max => x.max(y),
+                    let bop = match op {
+                        EltwiseOp::Add => BinOp::Add,
+                        EltwiseOp::Sub => BinOp::Sub,
+                        EltwiseOp::Mul => BinOp::Mul,
+                        EltwiseOp::Max => BinOp::Max,
                     };
-                    if a.dims == b.dims {
-                        a.data
-                            .iter()
-                            .zip(b.data.iter())
-                            .map(|(&x, &y)| apply(x, y))
-                            .collect()
-                    } else {
-                        let (od, ast, bst) = broadcast_dims(&a.dims, &b.dims)?;
-                        let total: usize = od.iter().product();
-                        let mut out = Vec::with_capacity(total);
-                        for idx in 0..total {
-                            let mut rem = idx;
-                            let mut ai = 0usize;
-                            let mut bi = 0usize;
-                            for d in (0..od.len()).rev() {
-                                let c = rem % od[d];
-                                rem /= od[d];
-                                ai += c * ast[d];
-                                bi += c * bst[d];
-                            }
-                            out.push(apply(a.data[ai], b.data[bi]));
-                        }
-                        out
-                    }
+                    cpu_kernels::binary_broadcast(bop, &a.data, &a.dims, &b.data, &b.dims)?
                 }
                 LayerOp::GlobalAveragePool => {
                     // CPU: global average is a cheap reduction; the NPU path
@@ -3675,47 +3706,27 @@ impl Program {
                         .iter()
                         .map(|n| vals.get(n).ok_or_else(|| err("missing input")))
                         .collect::<Result<Vec<_>, _>>()?;
-                    let mut out = vec![0f32; out_dims.iter().product()];
-                    let rank = out_dims.len();
-                    let mut offset = [0usize; 8];
+                    let outer: usize = out_dims[..*axis].iter().product();
+                    let inner: usize = out_dims[*axis + 1..].iter().product();
+                    let out_c = out_dims[*axis];
+                    let mut out = vec![0f32; outer * out_c * inner];
+                    let mut off = 0usize;
                     for t in &tens {
-                        // iterate row-major over t.dims
-                        let mut counters = vec![0usize; rank];
-                        let total: usize = t.dims.iter().product();
-                        for _ in 0..total {
-                            let src = counters
-                                .iter()
-                                .enumerate()
-                                .fold(0usize, |acc, (i, &c)| acc * t.dims[i] + c);
-                            let mut dst = 0usize;
-                            for i in 0..rank {
-                                let ci = if i == *axis {
-                                    offset[i] + counters[i]
-                                } else {
-                                    counters[i]
-                                };
-                                dst = dst * out_dims[i] + ci;
-                            }
-                            out[dst] = t.data[src];
-                            // increment counters
-                            for i in (0..rank).rev() {
-                                counters[i] += 1;
-                                if counters[i] < t.dims[i] {
-                                    break;
-                                }
-                                counters[i] = 0;
-                            }
+                        let tc = t.dims[*axis];
+                        for o in 0..outer {
+                            let sb = o * tc * inner;
+                            let db = (o * out_c + off) * inner;
+                            out[db..db + tc * inner]
+                                .copy_from_slice(&t.data[sb..sb + tc * inner]);
                         }
-                        for i in 0..rank {
-                            offset[i] += t.dims[i];
-                        }
+                        off += tc;
                     }
                     out
                 }
                 LayerOp::Cpu { kind } => match kind {
                     CpuOp::Sigmoid => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        x.data.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect()
+                        cpu_kernels::sigmoid_slice(&x.data)
                     }
                     CpuOp::HardSigmoid { alpha, beta } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
@@ -3726,7 +3737,7 @@ impl Program {
                     }
                     CpuOp::Erf => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        x.data.iter().map(|&v| erf_f32(v)).collect()
+                        cpu_kernels::erf_slice(&x.data)
                     }
                     CpuOp::Sin => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
@@ -3750,7 +3761,7 @@ impl Program {
                     }
                     CpuOp::Exp => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        x.data.iter().map(|&v| v.exp()).collect()
+                        cpu_kernels::exp_slice(&x.data)
                     }
                     CpuOp::Abs => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
@@ -3762,36 +3773,38 @@ impl Program {
                     }
                     CpuOp::LeakyRelu { alpha } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        x.data
-                            .iter()
-                            .map(|&v| if v < 0.0 { *alpha * v } else { v })
-                            .collect()
+                        cpu_kernels::leaky_relu(&x.data, *alpha)
                     }
                     CpuOp::Softmax { axis } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                         let outer: usize = x.dims[..*axis].iter().product();
                         let n: usize = x.dims[*axis];
                         let inner: usize = x.dims[*axis + 1..].iter().product();
-                        let mut out = x.data.clone();
-                        for o in 0..outer {
-                            for i in 0..inner {
-                                let base = (o * n) * inner + i;
-                                let mut m = f32::NEG_INFINITY;
-                                for j in 0..n {
-                                    m = m.max(x.data[base + j * inner]);
-                                }
-                                let mut sum = 0f32;
-                                for j in 0..n {
-                                    let e = (x.data[base + j * inner] - m).exp();
-                                    out[base + j * inner] = e;
-                                    sum += e;
-                                }
-                                for j in 0..n {
-                                    out[base + j * inner] /= sum;
+                        if inner == 1 {
+                            cpu_kernels::softmax_last(&x.data, outer, n)
+                        } else {
+                            let mut out = x.data.clone();
+                            for o in 0..outer {
+                                for i in 0..inner {
+                                    let base = (o * n) * inner + i;
+                                    let mut m = f32::NEG_INFINITY;
+                                    for j in 0..n {
+                                        m = m.max(x.data[base + j * inner]);
+                                    }
+                                    let mut sum = 0f32;
+                                    for j in 0..n {
+                                        let e =
+                                            cpu_kernels::fast_exp(x.data[base + j * inner] - m);
+                                        out[base + j * inner] = e;
+                                        sum += e;
+                                    }
+                                    for j in 0..n {
+                                        out[base + j * inner] /= sum;
+                                    }
                                 }
                             }
+                            out
                         }
-                        out
                     }
                     CpuOp::BatchNorm { g, b, m, v, eps } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
@@ -4173,6 +4186,70 @@ impl Program {
                         out
                     }
                     CpuOp::Einsum { equation } => {
+                        if equation == "bchw,bkc->bkhw" {
+                            let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                            let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                            if a.dims.len() == 4 && b.dims.len() == 3 {
+                                let (bb, cc, hh, ww) =
+                                    (a.dims[0], a.dims[1], a.dims[2], a.dims[3]);
+                                let kk = b.dims[1];
+                                if b.dims[0] == bb && b.dims[2] == cc {
+                                    let p = hh * ww;
+                                    let mut out = vec![0f32; bb * kk * p];
+                                    for bi in 0..bb {
+                                        let bm = &b.data[bi * kk * cc..(bi + 1) * kk * cc];
+                                        let xs = &a.data[bi * cc * p..(bi + 1) * cc * p];
+                                        let os = &mut out[bi * kk * p..(bi + 1) * kk * p];
+                                        cpu_kernels::matmul_f32_add(bm, xs, os, kk, cc, p);
+                                    }
+                                    return Ok(out);
+                                }
+                            }
+                        } else if equation == "bmchw,bnmc->bmhwn" {
+                            let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
+                            let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                            if a.dims.len() == 5 && b.dims.len() == 4 {
+                                let (bb, mm, cc, hh, ww) = (
+                                    a.dims[0],
+                                    a.dims[1],
+                                    a.dims[2],
+                                    a.dims[3],
+                                    a.dims[4],
+                                );
+                                let nn = b.dims[1];
+                                if b.dims[0] == bb && b.dims[2] == mm && b.dims[3] == cc {
+                                    let p = hh * ww;
+                                    let mut out = vec![0f32; bb * mm * p * nn];
+                                    let mut bm_buf = vec![0f32; nn * cc];
+                                    for bi in 0..bb {
+                                        for mi in 0..mm {
+                                            for ni in 0..nn {
+                                                let src = ((bi * nn + ni) * mm + mi) * cc;
+                                                bm_buf[ni * cc..(ni + 1) * cc]
+                                                    .copy_from_slice(&b.data[src..src + cc]);
+                                            }
+                                            let xs = &a.data
+                                                [(bi * mm + mi) * cc * p..((bi * mm + mi) + 1) * cc * p];
+                                            let y = cpu_kernels::matmul_f32(
+                                                &bm_buf,
+                                                xs,
+                                                nn,
+                                                cc,
+                                                p,
+                                            );
+                                            let os = &mut out
+                                                [(bi * mm + mi) * p * nn..((bi * mm + mi) + 1) * p * nn];
+                                            for pi in 0..p {
+                                                for ni in 0..nn {
+                                                    os[pi * nn + ni] = y[ni * p + pi];
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return Ok(out);
+                                }
+                            }
+                        }
                         let (pats, rhs) = parse_einsum_eq(equation)?;
                         if pats.len() != layer.inputs.len() {
                             return Err(err("Einsum runtime input mismatch"));
@@ -4414,91 +4491,46 @@ impl Program {
                         out_w,
                     } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
-                        let n = x.dims[0];
-                        let in_c = x.dims[1];
-                        let (in_h, in_w) = if x.dims.len() == 3 {
-                            (1usize, x.dims[2])
-                        } else {
-                            (x.dims[2], x.dims[3])
-                        };
-                        let out_c = out_dims[1];
-                        let in_per_g = in_c / *groups;
-                        let out_per_g = out_c / *groups;
-                        let mut out = vec![0f32; n * out_c * out_h * out_w];
-                        for ni in 0..n {
-                            for ic in 0..in_c {
-                                let gidx = ic / in_per_g;
-                                for iy in 0..in_h {
-                                    for ix in 0..in_w {
-                                        let xv = x.data[((ni * in_c + ic) * in_h + iy) * in_w + ix];
-                                        for ky in 0..*kh {
-                                            let oy = iy * *stride_h + ky;
-                                            if oy < *pad_top {
-                                                continue;
-                                            }
-                                            let oy = oy - *pad_top;
-                                            if oy >= *out_h {
-                                                continue;
-                                            }
-                                            for kx in 0..*kw {
-                                                let ox = ix * *stride_w + kx;
-                                                if ox < *pad_left {
-                                                    continue;
-                                                }
-                                                let ox = ox - *pad_left;
-                                                if ox >= *out_w {
-                                                    continue;
-                                                }
-                                                for oc in 0..out_per_g {
-                                                    let ocg = gidx * out_per_g + oc;
-                                                    let wv = weight[((ic * out_per_g + oc) * kh + ky) * kw + kx];
-                                                    out[((ni * out_c + ocg) * out_h + oy) * out_w + ox]
-                                                        += xv * wv;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(b) = bias {
-                                for oc in 0..out_c {
-                                    let bv = b.get(oc).copied().unwrap_or(0.0);
-                                    let base = (ni * out_c + oc) * out_h * out_w;
-                                    for v in &mut out[base..base + out_h * out_w] {
-                                        *v += bv;
-                                    }
-                                }
-                            }
-                        }
-                        out
+                        cpu_kernels::conv_transpose_f32(
+                            &x.data,
+                            &x.dims,
+                            weight,
+                            bias.as_deref(),
+                            *groups,
+                            *kh,
+                            *kw,
+                            *stride_h,
+                            *stride_w,
+                            *pad_top,
+                            *pad_left,
+                            *out_h,
+                            *out_w,
+                            &out_dims,
+                        )
                     }
                     CpuOp::MaxEl => {
                         let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                         let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
-                        if a.dims == b.dims {
-                            a.data.iter().zip(b.data.iter()).map(|(x, y)| x.max(*y)).collect()
-                        } else {
-                            let (od, ast, bst) = broadcast_dims(&a.dims, &b.dims)?;
-                            let total: usize = od.iter().product();
-                            let mut out = Vec::with_capacity(total);
-                            for idx in 0..total {
-                                let mut rem = idx;
-                                let mut ai = 0usize;
-                                let mut bi = 0usize;
-                                for d in (0..od.len()).rev() {
-                                    let c = rem % od[d];
-                                    rem /= od[d];
-                                    ai += c * ast[d];
-                                    bi += c * bst[d];
-                                }
-                                out.push(a.data[ai].max(b.data[bi]));
-                            }
-                            out
-                        }
+                        cpu_kernels::binary_broadcast(
+                            BinOp::Max,
+                            &a.data,
+                            &a.dims,
+                            &b.data,
+                            &b.dims,
+                        )?
                     }
                     CpuOp::Pow | CpuOp::Div | CpuOp::IntDiv => {
                         let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                         let b = vals.get(&layer.inputs[1]).ok_or_else(|| err("missing input"))?;
+                        if matches!(kind, CpuOp::Div) {
+                            return Ok(cpu_kernels::binary_broadcast(
+                                BinOp::Div,
+                                &a.data,
+                                &a.dims,
+                                &b.data,
+                                &b.dims,
+                            )?);
+                        }
                         let pow = matches!(kind, CpuOp::Pow);
                         let idiv = matches!(kind, CpuOp::IntDiv);
                         let div = |x: f32, y: f32| {
@@ -4674,25 +4706,25 @@ impl Program {
                     CpuOp::Transpose { perm } => {
                         let x = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                         let rank = x.dims.len();
-                        let mut out = vec![0f32; x.data.len()];
-                        let mut counters = vec![0usize; rank];
                         let total: usize = x.dims.iter().product();
-                        for _ in 0..total {
-                            let src = counters
-                                .iter()
-                                .enumerate()
-                                .fold(0usize, |acc, (i, &c)| acc * x.dims[i] + c);
-                            let mut dst = 0usize;
-                            for i in 0..rank {
-                                dst = dst * out_dims[i] + counters[perm[i]];
-                            }
+                        let mut out = vec![0f32; total];
+                        let mut in_st = vec![1usize; rank];
+                        for i in (0..rank.saturating_sub(1)).rev() {
+                            in_st[i] = in_st[i + 1] * x.dims[i + 1];
+                        }
+                        let step: Vec<usize> = (0..rank).map(|d| in_st[perm[d]]).collect();
+                        let mut cnt = vec![0usize; rank];
+                        let mut src = 0usize;
+                        for dst in 0..total {
                             out[dst] = x.data[src];
-                            for i in (0..rank).rev() {
-                                counters[i] += 1;
-                                if counters[i] < x.dims[i] {
+                            for d in (0..rank).rev() {
+                                cnt[d] += 1;
+                                src += step[d];
+                                if cnt[d] < out_dims[d] {
                                     break;
                                 }
-                                counters[i] = 0;
+                                cnt[d] = 0;
+                                src -= out_dims[d] * step[d];
                             }
                         }
                         out
@@ -4762,22 +4794,16 @@ impl Program {
                         let nn = *n;
                         let batch: usize = ad[..rank - 2].iter().product();
                         assert_eq!(kk, ad[rank - 1]);
-                        let mut out = vec![0f32; batch * m * nn];
-                        for bi in 0..batch {
-                            let ab = bi * m * kk;
-                            let ob = bi * m * nn;
-                            for i in 0..m {
-                                let arow = &a.data[ab + i * kk..ab + (i + 1) * kk];
-                                let orow = &mut out[ob + i * nn..ob + (i + 1) * nn];
-                                for t in 0..kk {
-                                    let av = arow[t];
-                                    let brow = &b[t * nn..(t + 1) * nn];
-                                    for (o, &bv) in orow.iter_mut().zip(brow.iter()) {
-                                        *o += av * bv;
-                                    }
-                                }
-                            }
-                        }
+                        let total_m = batch * m;
+                        let mut out = vec![0f32; total_m * nn];
+                        cpu_kernels::matmul_f32_add(
+                            &a.data[..total_m * kk],
+                            &b[..kk * nn],
+                            &mut out[..total_m * nn],
+                            total_m,
+                            kk,
+                            nn,
+                        );
                         out
                     }
                     CpuOp::MatMul => {
@@ -4802,64 +4828,101 @@ impl Program {
                             out_batch[i] = ab[i].max(bb[i]);
                         }
                         let batch: usize = out_batch.iter().product();
-                        let mut a_str = vec![0usize; brank];
-                        let mut b_str = vec![0usize; brank];
-                        let mut sa = 1usize;
-                        let mut sb = 1usize;
-                        for i in (0..brank).rev() {
-                            a_str[i] = if ab[i] == 1 { 0 } else { sa };
-                            b_str[i] = if bb[i] == 1 { 0 } else { sb };
-                            sa *= ab[i];
-                            sb *= bb[i];
-                        }
-                        let mut out = vec![0f32; batch * m * n];
-                        let mut cnt = vec![0usize; brank];
-                        for bi in 0..batch {
-                            let mut aoff = 0usize;
-                            let mut boff = 0usize;
-                            for d in 0..brank {
-                                aoff += cnt[d] * a_str[d];
-                                boff += cnt[d] * b_str[d];
+                        if rb == 2 {
+                            let total_m = batch * m;
+                            let mut out = vec![0f32; total_m * n];
+                            cpu_kernels::matmul_f32_add(
+                                &a.data[..total_m * k],
+                                &b.data[..k * n],
+                                &mut out[..total_m * n],
+                                total_m,
+                                k,
+                                n,
+                            );
+                            out
+                        } else if batch == 1 {
+                            let mut out = vec![0f32; m * n];
+                            cpu_kernels::matmul_f32_add(
+                                &a.data[..m * k],
+                                &b.data[..k * n],
+                                &mut out,
+                                m,
+                                k,
+                                n,
+                            );
+                            out
+                        } else if ab == bb && ab == out_batch {
+                            let mut out = vec![0f32; batch * m * n];
+                            for bi in 0..batch {
+                                let abase = bi * m * k;
+                                let bbase = bi * k * n;
+                                let obase = bi * m * n;
+                                cpu_kernels::matmul_f32_add(
+                                    &a.data[abase..abase + m * k],
+                                    &b.data[bbase..bbase + k * n],
+                                    &mut out[obase..obase + m * n],
+                                    m,
+                                    k,
+                                    n,
+                                );
                             }
-                            let abase = aoff * m * k;
-                            let bbase = boff * k * n;
-                            let obase = bi * m * n;
-                            for i in 0..m {
-                                let a_row = &a.data[abase + i * k..abase + (i + 1) * k];
-                                let out_row = &mut out[obase + i * n..obase + (i + 1) * n];
-                                for t in 0..k {
-                                    let av = a_row[t];
-                                    let b_row = &b.data[bbase + t * n..bbase + (t + 1) * n];
-                                    for j in 0..n {
-                                        out_row[j] += av * b_row[j];
+                            out
+                        } else {
+                            let mut a_str = vec![0usize; brank];
+                            let mut b_str = vec![0usize; brank];
+                            let mut sa = 1usize;
+                            let mut sb = 1usize;
+                            for i in (0..brank).rev() {
+                                a_str[i] = if ab[i] == 1 { 0 } else { sa };
+                                b_str[i] = if bb[i] == 1 { 0 } else { sb };
+                                sa *= ab[i];
+                                sb *= bb[i];
+                            }
+                            let mut out = vec![0f32; batch * m * n];
+                            let mut cnt = vec![0usize; brank];
+                            for bi in 0..batch {
+                                let mut aoff = 0usize;
+                                let mut boff = 0usize;
+                                for d in 0..brank {
+                                    aoff += cnt[d] * a_str[d];
+                                    boff += cnt[d] * b_str[d];
+                                }
+                                let abase = aoff * m * k;
+                                let bbase = boff * k * n;
+                                let obase = bi * m * n;
+                                cpu_kernels::matmul_f32_add(
+                                    &a.data[abase..abase + m * k],
+                                    &b.data[bbase..bbase + k * n],
+                                    &mut out[obase..obase + m * n],
+                                    m,
+                                    k,
+                                    n,
+                                );
+                                for d in (0..brank).rev() {
+                                    cnt[d] += 1;
+                                    if cnt[d] < out_batch[d] {
+                                        break;
                                     }
+                                    cnt[d] = 0;
                                 }
                             }
-                            for d in (0..brank).rev() {
-                                cnt[d] += 1;
-                                if cnt[d] < out_batch[d] {
-                                    break;
-                                }
-                                cnt[d] = 0;
-                            }
+                            out
                         }
-                        let _ = out_dims;
-                        out
                     }
                     CpuOp::MatMulBiasW { b, k, n, bias, alpha, beta } => {
                         let a = vals.get(&layer.inputs[0]).ok_or_else(|| err("missing input"))?;
                         let m = a.data.len() / *k;
                         let mut out = vec![0f32; m * *n];
+                        cpu_kernels::matmul_f32_add(
+                            &a.data[..m * *k],
+                            &b[..*k * *n],
+                            &mut out[..m * *n],
+                            m,
+                            *k,
+                            *n,
+                        );
                         for i in 0..m {
-                            let row = &a.data[i * *k..(i + 1) * *k];
                             let orow = &mut out[i * *n..(i + 1) * *n];
-                            for t in 0..*k {
-                                let av = row[t];
-                                let brow = &b[t * *n..(t + 1) * *n];
-                                for (o, &bv) in orow.iter_mut().zip(brow.iter()) {
-                                    *o += av * bv;
-                                }
-                            }
                             for j in 0..*n {
                                 let mut v = orow[j] * *alpha;
                                 if let Some(bs) = bias {

@@ -14,6 +14,7 @@ pub mod ops;
 pub mod program;
 
 mod buffer;
+mod cpu_kernels;
 mod device;
 
 pub use buffer::Buffer;
