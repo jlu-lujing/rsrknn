@@ -2415,6 +2415,48 @@ fn epilogue_u16_slice(
     leaky: Option<f32>,
 ) {
     let n = src.len();
+    if bias.is_none() && clamp.is_none() {
+        if let Some(alpha) = leaky {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::uint64x2_t;
+                let ah = half::from_f32(alpha);
+                let av: uint64x2_t = std::mem::transmute([ah; 8]);
+                let zv: uint64x2_t = std::mem::transmute([0u16; 8]);
+                let mut i = 0usize;
+                while i + 8 <= n {
+                    let raw = std::ptr::read_unaligned(
+                        src.as_ptr().add(i) as *const uint64x2_t
+                    );
+                    let out: uint64x2_t;
+                    std::arch::asm!(
+                        ".arch_extension fp16",
+                        "fmax {p:v}.8h, {x:v}.8h, {z:v}.8h",
+                        "fmin {m:v}.8h, {x:v}.8h, {z:v}.8h",
+                        "fmul {m:v}.8h, {m:v}.8h, {a:v}.8h",
+                        "fadd {o:v}.8h, {p:v}.8h, {m:v}.8h",
+                        x = in(vreg) raw,
+                        a = in(vreg) av,
+                        z = in(vreg) zv,
+                        p = out(vreg) _,
+                        m = out(vreg) _,
+                        o = out(vreg) out,
+                    );
+                    std::ptr::write_unaligned(
+                        dst.as_mut_ptr().add(i) as *mut uint64x2_t,
+                        out,
+                    );
+                    i += 8;
+                }
+                while i < n {
+                    let v = half::to_f32(src[i]);
+                    dst[i] = half::from_f32(if v < 0.0 { v * alpha } else { v });
+                    i += 1;
+                }
+                return;
+            }
+        }
+    }
     let lo = clamp.map(|c| c.0).unwrap_or(f32::NEG_INFINITY);
     let hi = clamp.map(|c| c.1).unwrap_or(f32::INFINITY);
     let am1 = leaky.map(|a| a - 1.0).unwrap_or(0.0);

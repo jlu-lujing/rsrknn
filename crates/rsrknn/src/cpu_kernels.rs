@@ -1668,6 +1668,69 @@ pub(crate) fn maxpool_f32(
     pt: usize,
     pl: usize,
 ) -> Vec<f32> {
+    if kh == 3 && kw == 3 && sh == 1 && sw == 1 && pt == 0 && pl == 0 && h >= 3 && w >= 3 {
+        let mut out = vec![f32::NEG_INFINITY; c * oh * ow];
+        let mut hbuf = vec![f32::NEG_INFINITY; h * ow];
+        for ch in 0..c {
+            for y in 0..h {
+                let row = &x[(ch * h + y) * w..(ch * h + y + 1) * w];
+                let hr = &mut hbuf[y * ow..(y + 1) * ow];
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let mut i = 0usize;
+                    while i + 4 <= ow {
+                        let a = vld1q_f32(row.as_ptr().add(i));
+                        let b = vld1q_f32(row.as_ptr().add(i + 1));
+                        let cc = vld1q_f32(row.as_ptr().add(i + 2));
+                        vst1q_f32(
+                            hr.as_mut_ptr().add(i),
+                            vmaxq_f32(vmaxq_f32(a, b), cc),
+                        );
+                        i += 4;
+                    }
+                    while i < ow {
+                        hr[i] = row[i].max(row[i + 1]).max(row[i + 2]);
+                        i += 1;
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for i in 0..ow {
+                    hr[i] = row[i].max(row[i + 1]).max(row[i + 2]);
+                }
+            }
+            for oy in 0..oh {
+                let orow = &mut out[(ch * oh + oy) * ow..(ch * oh + oy + 1) * ow];
+                let r0 = &hbuf[oy * ow..(oy + 1) * ow];
+                let r1 = &hbuf[(oy + 1) * ow..(oy + 2) * ow];
+                let r2 = &hbuf[(oy + 2) * ow..(oy + 3) * ow];
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let mut i = 0usize;
+                    while i + 4 <= ow {
+                        let a = vld1q_f32(r0.as_ptr().add(i));
+                        let b = vld1q_f32(r1.as_ptr().add(i));
+                        let cc = vld1q_f32(r2.as_ptr().add(i));
+                        vst1q_f32(
+                            orow.as_mut_ptr().add(i),
+                            vmaxq_f32(vmaxq_f32(a, b), cc),
+                        );
+                        i += 4;
+                    }
+                    while i < ow {
+                        orow[i] = r0[i].max(r1[i]).max(r2[i]);
+                        i += 1;
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for i in 0..ow {
+                    orow[i] = r0[i].max(r1[i]).max(r2[i]);
+                }
+            }
+        }
+        return out;
+    }
     let mut out = vec![f32::NEG_INFINITY; c * oh * ow];
     let mut hbuf = vec![f32::NEG_INFINITY; h * ow];
     for ch in 0..c {
